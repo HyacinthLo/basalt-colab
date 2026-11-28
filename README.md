@@ -87,22 +87,35 @@ Once G4 is running, `http://127.0.0.1:18080/` proxies directly to Basalt's nativ
 ```mermaid
 flowchart LR
   subgraph Local["Your Machine"]
-    Clients["Coding Agents & Browser"]
-    Gateway["Local Gateway :18080"]
+    Clients(["Coding Agents & Browser"])
+    Gateway("Local Gateway :18080")
     Clients <--> Gateway
   end
 
   subgraph G4["Google Colab G4 VM"]
-    Basalt["gate.py -> Basalt v0.6.0"]
+    Basalt("gate.py -> Basalt v0.6.0")
     VRAM["96 GB VRAM · Hot Experts + FP8 KV"]
     RAM["176 GB RAM · Remaining Experts + Engram"]
-    SSD["SSD · 32 GiB Conv Cache + Cold Engram Tail"]
+    SSD[("SSD · 32 GiB Conv Cache + Cold Engram Tail")]
     Basalt --> VRAM
     Basalt --> RAM
     Basalt -.-> SSD
   end
 
   Gateway <-->|"SSH Tunnel"| Basalt
+
+  classDef svc fill:transparent,stroke:#58a6ff,stroke-width:1.6px
+  classDef vram fill:transparent,stroke:#2ea043,stroke-width:2px
+  classDef ram fill:transparent,stroke:#3b82f6,stroke-width:2px
+  classDef ssd fill:transparent,stroke:#d29922,stroke-width:1.8px,stroke-dasharray:5 3
+
+  class Clients,Gateway,Basalt svc
+  class VRAM vram
+  class RAM ram
+  class SSD ssd
+
+  style Local fill:transparent,stroke:#6e7681,stroke-width:1.2px,stroke-dasharray:4 4
+  style G4 fill:transparent,stroke:#6e7681,stroke-width:1.2px,stroke-dasharray:4 4
 ```
 
 - **Local gateway & SSH tunnel:** Serves `/_console`, Basalt's native Web UI (`/`), and OpenAI/Anthropic `/v1/*` endpoints on `:18080`, forwarding over an authenticated `google-colab-cli` SSH tunnel to `gate.py` -> Basalt `v0.6.0`.
