@@ -86,17 +86,28 @@ Once G4 is running, `http://127.0.0.1:18080/` proxies directly to Basalt's nativ
 
 ```mermaid
 flowchart LR
-  Clients["Coding Agents & Browser"]
-  Proxy["Local Gateway :18080"]
-  Tunnel["SSH Tunnel"]
-  VM["Colab G4 · Basalt v0.6.0"]
+  subgraph Local["Your Machine"]
+    Clients["Coding Agents & Browser"]
+    Gateway["Local Gateway :18080"]
+    Clients <--> Gateway
+  end
 
-  Clients <--> Proxy <--> Tunnel <--> VM
+  subgraph G4["Google Colab G4 VM"]
+    Basalt["gate.py -> Basalt v0.6.0"]
+    VRAM["96 GB VRAM · Hot Experts + FP8 KV"]
+    RAM["176 GB RAM · Remaining Experts + Engram"]
+    SSD["SSD · 32 GiB Conv Cache + Cold Engram Tail"]
+    Basalt --> VRAM
+    Basalt --> RAM
+    Basalt -.-> SSD
+  end
+
+  Gateway <-->|"SSH Tunnel"| Basalt
 ```
 
-- **Zero-SSD-expert staging:** Hot experts live in 96 GB VRAM and the remaining complement lives in pinned host RAM (0 routed experts on SSD). Punch-on-read reclaims `/mnt/ram/model.basalt` down to `~1.6 GiB` before streaming Engram into RAM windows.
-- **No-compile cold starts:** Uses a SHA-256 verified GitHub Actions prebuilt `sm_120` binary (`prebuilt-v0.6.0`, ready in ~6–14s) with automatic source-build fallback (`--basalt-ref`).
-- **In-place abliteration:** Applies mrfakename's 43 KB rank-2 edit across all 62 target tensors in ~3s with zero decode overhead (tunable via `--uncensor-scale`).
+- **Local gateway & SSH tunnel:** Serves `/_console`, Basalt's native Web UI (`/`), and OpenAI/Anthropic `/v1/*` endpoints on `:18080`, forwarding over an authenticated `google-colab-cli` SSH tunnel to `gate.py` -> Basalt `v0.6.0`.
+- **Zero-SSD-expert memory tiers:** Hot experts and elastic FP8 KV stay in 96 GB VRAM, the remaining experts stay in pinned host RAM (0 routed experts spill to SSD), punch-on-read reclaims the tmpfs backbone to `~1.6 GiB`, and hybrid tiers keep hot Engram windows in RAM with only the cold tail + `32 GiB` conversation cache on SSD.
+- **Fast boot & in-place abliteration:** Uses a SHA-256 verified prebuilt `sm_120` binary (~6–14s, automatic `--basalt-ref` source fallback) and applies mrfakename's 43 KB rank-2 edit in place (~3s, zero decode overhead).
 
 See **[Architecture & Engineering](docs/architecture.md)** for staging tiers, lazy multi-window Engram, Basalt patches, and local development commands.
 
