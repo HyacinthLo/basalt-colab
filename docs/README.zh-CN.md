@@ -17,9 +17,9 @@
 </p>
 
 <p>
-  <a href="https://github.com/HyacinthLo/basalt-colab/actions/workflows/ci.yml"><img src="https://github.com/HyacinthLo/basalt-colab/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/HyacinthLo/basalt-colab/actions/workflows/test.yml"><img src="https://github.com/HyacinthLo/basalt-colab/actions/workflows/test.yml/badge.svg" alt="Test Suite"></a>
   <a href="https://github.com/HyacinthLo/basalt-colab/releases/tag/prebuilt-v0.6.0"><img src="https://img.shields.io/badge/Basalt-v0.6.0%20sm__120-2ea043" alt="Basalt v0.6.0"></a>
-  <img src="https://img.shields.io/badge/Python-3.11%2B%20(%E9%9B%B6%E4%BE%9D%E8%B5%96)-3776ab" alt="Python 3.11+ 零依赖">
+  <img src="https://img.shields.io/badge/Python-3.11%2B%20%28%E9%9B%B6%E4%BE%9D%E8%B5%96%29-3776ab" alt="Python 3.11+ 零依赖">
   <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-58a6ff" alt="Linux macOS Windows">
   <a href="../LICENSE"><img src="https://img.shields.io/badge/License-MIT-6e7681" alt="MIT License"></a>
 </p>
@@ -58,7 +58,7 @@ basalt-colab connect dsh           # 生成 DeepSeek Harness / Claude / Codex / 
 ```text
 basalt-colab 0.3.0 · DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS (Basalt v0.6.0)
 
-Starting a Colab G4 GPU · ~1.5-2.5 minutes (prebuilt binary)
+Starting a Colab G4 GPU · ~1.5-2 minutes (prebuilt binary)
 
    0:01  ✓  storage layout planned        (ram+hybrid · 0 专家落盘)
    0:05  ✓  abliteration edit downloaded  (43 KB)
@@ -66,7 +66,7 @@ Starting a Colab G4 GPU · ~1.5-2.5 minutes (prebuilt binary)
    1:20  ✓  Engram SSD tail downloaded    (22.75 GiB 稀疏盘段，并行隐藏)
    1:30  ✓  model backbone downloaded     (162.85 GiB -> /mnt/ram)
    1:33  ✓  abliteration baked into weights (62/62)
-   1:53  ✓  model loaded onto GPU + RAM   (14.6s · 211 VRAM + 205 RAM)
+   1:53  ✓  model loaded onto GPU + RAM   (14.6s · 179+32 VRAM + 205 RAM)
    1:54  ✓  backbone punched & reclaimed  (model.basalt -> 1.6 GiB)
    1:54  ✓  Engram RAM windows sized      (80.25 GiB 双窗口 · extra=0.00 GiB)
    2:36  ✓  Engram table loaded
@@ -79,11 +79,15 @@ Starting a Colab G4 GPU · ~1.5-2.5 minutes (prebuilt binary)
   Base URL   http://127.0.0.1:18080/v1
   API key    sk-ds41-...
   Model      DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS (effort high, uncensored)
-  Engine     UD-IQ2_XXS · 262K×2 FP8 KV · vision dynamic · route exact
+  Engine     UD-IQ2_XXS · 262K×2 FP8 KV · vision dynamic · route exact · ~141 tok/s
 
   Try it     basalt-colab ask "Hello!"
+  Console    basalt-colab console
   Agents     basalt-colab connect [dsh|claude|codex|opencode|openai]
+  Shell env  eval "$(basalt-colab env)"
   Stop       basalt-colab down
+
+  About 9 compute units/hr · stops after 30 min idle
 ```
 
 </details>
@@ -97,7 +101,7 @@ Starting a Colab G4 GPU · ~1.5-2.5 minutes (prebuilt binary)
 | 量化档（`--quant`） | 包体积 | G4 存储模式 | 精度（对比 BF16） | 无损 `exact` 速度 | 状态 |
 | --- | :---: | --- | --- | --- | --- |
 | **`ud-iq1_m`** *(默认)* | 260 GB | **`ram+ram`**（100% 驻留 RAM+VRAM，0 SSD I/O） | KLD `0.2779` · Top-1 `83.88%` | **148–193.8 tok/s** | 官方 HF 直链 |
-| **`ud-iq2_xxs`** | 285 GB | **`ram+hybrid`**（`211` VRAM + `205` RAM 专家；实测 **`80.25 GiB` 双窗口 RAM Engram** + `22.75 GiB` 稀疏 SSD + `4 GiB RowCache`） | KLD `0.2408` (**-13.4%**) · Top-1 `85.15%` | **100–141 tok/s**（代码段 **161.4**） | 官方 HF 直链 · G4 实测通过 |
+| **`ud-iq2_xxs`** | 285 GB | **`ram+hybrid`**（`179` VRAM 常驻 + `32` 动态 VRAM 扩展槽 + `205` RAM 常驻 = 全部 `384/384` 专家；实测 **`80.25 GiB` 双窗口 RAM Engram** + `22.75 GiB` 稀疏 SSD + `4 GiB RowCache`） | KLD `0.2408` (**-13.4%**) · Top-1 `85.15%` | **100–141 tok/s**（代码段 **161.4**） | 官方 HF 直链 · G4 实测通过 |
 | **`ud-q2_k_xl`** | 344 GB | **`wave+hybrid`**（Stage 1 微波流式加载：**0 字节 Backbone 落 SSD**，~20 GiB 分块拉取→加载→打洞；Layer 1 3/4-gram 进 RAM + 过滤 `RowCache`） | KLD `0.1501` (**-46.0%**) · Top-1 `88.42%` | **100–210 tok/s** *(上游参考)* | 已就绪，传 `--pack-url`（[自转脚本](../scripts/build_q2k_xl_pack.py)） |
 | `NVFP4` | 428 GB | **快速失败拦截**（0 CU 浪费） | — | — | Backbone（`~294 GiB`）超出 G4 RAM+VRAM |
 
@@ -120,7 +124,7 @@ Starting a Colab G4 GPU · ~1.5-2.5 minutes (prebuilt binary)
   <img src="assets/benchmarks.svg" width="900" alt="Colab G4 实测吞吐与量化精度对比图">
 </p>
 
-| 指标 | `UD-IQ1_M`（`ram+ram`） | `UD-IQ2_XXS`（`ram+hybrid`，`v0.6.0`） |
+| 指标 | `UD-IQ1_M`（`ram+ram`）<sup>1</sup> | `UD-IQ2_XXS`（`ram+hybrid`，`v0.6.0`） |
 | --- | --- | --- |
 | VM 冷启动（`prebuilt-v0.6.0` `sm_120`） | **~95–108s**（`build.sh` 6–14s） | **157s**（`build.sh` 14s，`/load` 14.6s） |
 | `/v1/chat/completions`（单流解码） | **148–160.4 tok/s** | **100–141.2 tok/s**（代码段峰值 **161.4 tok/s**） |
@@ -132,6 +136,8 @@ Starting a Colab G4 GPU · ~1.5-2.5 minutes (prebuilt binary)
 | 视觉能力（`dynamic` 模式） | **0 MiB 闲置显存 / 0 MiB 闲置内存**，发图按需编码 ~1.0–1.6s | 同左 |
 | 断连秒级中止（`MSG_PEEK`） | 客户端断开后 **0.48s** 中止远端 GPU 解码 | 同左 |
 
+<sub><sup>1</sup> `UD-IQ1_M` 吞吐基线测自 Colab G4 + Basalt `v0.5.7`（`v0.6.0` 叠加 `#802`/`#573` 预期持平或更快）；`UD-IQ2_XXS` 数据为 Basalt `v0.6.0`（`prebuilt-v0.6.0`）端到端真机实测。</sub>
+
 ---
 
 ## 工作原理
@@ -140,7 +146,7 @@ Starting a Colab G4 GPU · ~1.5-2.5 minutes (prebuilt binary)
   <img src="assets/architecture.svg" width="900" alt="basalt-colab 端到端架构图">
 </p>
 
-- **零 SSD 专家分层：** 热点专家常驻 96 GB Blackwell 显存（`UD-IQ2_XXS` 占 `211/384`），其余专家全部锁定在 `MADV_HUGEPAGE` 主机内存（`205/384`）；`/load` 期间通过 `FALLOC_FL_PUNCH_HOLE` 边读边打洞，将 `/mnt/ram/model.basalt` 回收至 **`1.6 GiB`**。
+- **零 SSD 专家分层：** 热点专家常驻 96 GB Blackwell 显存（`UD-IQ2_XXS` 占 `179` 常驻 + `32` 动态扩展槽 = `211/384`），其余 `205/384` 专家全部锁定在 `MADV_HUGEPAGE` 主机内存（合计覆盖全部 `384/384` 路由专家）；`/load` 期间通过 `FALLOC_FL_PUNCH_HOLE` 边读边打洞，将 `/mnt/ram/model.basalt` 回收至 **`1.6 GiB`**。
 - **多窗口懒加载 Engram（`BASALT_ENGRAM_LAZY_OPEN=1`）：** 混合模式下先在 `/load` 分配 `4 GiB RowCache`（`INFLIGHT=256`），打洞回收后读取真实 `MemAvailable` 定容紧凑 RAM 窗口（`UD-IQ2_XXS` 实测 `80.25 GiB` 双窗口覆盖 Layer 1 全部 + Layer 14 3/4-gram），稀疏 SSD 尾段早在 `t = 2s` 就已并行下载并加了 `+4 KiB` 跨页防零读保护。
 - **Stage 1 微波流式加载（`wave+hybrid`）：** 针对 Backbone 超出 tmpfs 的 `UD-Q2_K_XL`，`Loader::run()` 严格在 `[experts_lo, experts_hi)` 区间内通过零 fork 的 HTTP/1.1 `--keepalive` 按 ~20 GiB 升序微波拉取、加载并立刻打洞，峰值内存 ≤ 141 GiB，**0 字节 Backbone 写盘**。
 - **原地 Rank-2 去审查：** 用独立 OpenMP C 工具（`abliterate.c`）将 43 KB `abliteration-edit.npz` 以随机舍入原地写入全部 62/62 个目标张量（耗时 ~3s，解码零减速，支持 `--uncensor-scale` 调节强度）。
