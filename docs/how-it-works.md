@@ -2,6 +2,12 @@
 
 `basalt-colab` is engineered from first principles around **Basalt v0.6.0** and **DeepSeek-V4.1-Flash** (`UD-IQ1_M`, `UD-IQ2_XXS`, and `UD-Q2_K_XL`) on a single Google Colab G4 (RTX PRO 6000 Blackwell 96 GB VRAM, ~176 GiB usable host RAM, ~220 GiB local SSD).
 
+> **Navigation:** [README](../README.md) · [简体中文](README.zh-CN.md) · [Clients](clients.md) · [Configuration](configuration.md) · [Troubleshooting](troubleshooting.md) · [`UD-Q2_K_XL` Blueprint](q2k-xl-acceleration.md)
+
+<p align="center">
+  <img src="assets/architecture.svg" width="900" alt="End-to-end architecture of basalt-colab on Colab G4">
+</p>
+
 ## 1. Stage 0 Scratch Probe & Adaptive Storage Pipeline (`basalt_colab/vm/boot.sh`)
 
 Before planning storage, `boot.sh` runs a **Stage 0** probe over `/proc/mounts` for any writable local `ext4`/`xfs`/`btrfs` volume with `>= 120 GiB` free and `> 600 MiB/s` synced write throughput (setting `SSD_DIR` + `CONV_CACHE_DIR`; falling back cleanly to `/content` if absent).
