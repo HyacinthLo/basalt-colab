@@ -48,6 +48,13 @@ FAIL_COOLDOWN = 60
 KEEPALIVE_S = 5
 UPSTREAM_TIMEOUT = 3600
 
+# Permanent allocation errors that should abort --wait-gpu immediately.
+# Use non-hex lookarounds around HTTP 401/403 so random Colab notebook hashes (e.g. nbh=..._403cf...) never false-match.
+PERMANENT_ALLOC_ERR_RE = re.compile(
+    r"not logged in|oauth|unauthenticated|unauthorized|(?<![0-9a-fA-F_])(?:401|403)(?![0-9a-fA-F_])|forbidden|insufficient.*compute|no compute units|unknown flag|invalid argument",
+    re.I,
+)
+
 STEPS = (
     ("stage0", r"stage0: ", "fast local NVMe scratch detected"),
     ("plan", r"storage plan mode=", "storage layout planned"),
@@ -550,10 +557,6 @@ class Manager:
             max_attempts = 3
         delay_scale = min(1.0, poll_interval() / 15.0)
         out = ""
-        permanent_err_re = re.compile(
-            r"not logged in|oauth|unauthenticated|unauthorized|401|403|forbidden|insufficient.*compute|no compute units|unknown flag|invalid argument",
-            re.I,
-        )
         attempt = 0
         while True:
             rc, out = colab_run(["new", "-s", session, "--gpu", "G4"], 300)
@@ -565,7 +568,7 @@ class Manager:
             attempt += 1
             self.logger.log(f"allocation attempt {attempt} failed: {out.strip()[-300:]}")
             self._check_stop()
-            is_permanent = bool(permanent_err_re.search(out))
+            is_permanent = bool(PERMANENT_ALLOC_ERR_RE.search(out))
             hit_attempts = max_attempts is not None and attempt >= max_attempts
             hit_deadline = deadline is not None and time.time() >= deadline
             if is_permanent or hit_attempts or hit_deadline:

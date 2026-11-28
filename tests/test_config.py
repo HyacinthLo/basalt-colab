@@ -978,6 +978,14 @@ class ConfigAndUnitTests(unittest.TestCase):
             self.assertRegex("70s 00:01:10 engram done (/mnt/ram/engram.bin)", step_pats["engram"])
             self.assertRegex("85s 00:01:25 engram tail delta done (/content/engram_tail.bin)", step_pats["engram_delta"])
 
+            # Regression: random Colab notebook hashes containing hex '401'/'403' must NOT abort --wait-gpu
+            self.assertIsNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search(
+                "ColabRequestError: POST https://colab.research.google.com/tun/m/assign?nbh=9e66c08c_5bdd_4e29_ad50_403cfe4402db&accelerator=G4: Service Unavailable"
+            ))
+            self.assertIsNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search("assign?nbh=dead_401a_beef: 503 Service Unavailable"))
+            self.assertIsNotNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search("HTTP 403 Forbidden"))
+            self.assertIsNotNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search("status 401: Unauthorized"))
+
             # 7) End-to-end Linux test of wave_fetch.sh (--keepalive) across 20 disjoint expert spans:
             #    verifies persistent HTTP/1.1 Keep-Alive connection reuse, 503 retry, dense preservation, and BOOT_T0 timing.
             if sys.platform.startswith("linux"):
