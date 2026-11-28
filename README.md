@@ -65,12 +65,12 @@ Starting a Colab G4 GPU · ~1.5-2 minutes (prebuilt binary)
 
 | Metric | Measured (Basalt v0.6.0 + `UD-IQ1_M` / `UD-IQ2_XXS`) |
 | --- | --- |
-| VM cold start (prebuilt `sm_120` binary) | **~95–108s** (`build.sh` in **6s**, zero-GIL 128 MiB parallel download at **3.47 GB/s**) |
-| Solo decode (`/v1/chat/completions`) | **148–160+ tok/s** (`UD-IQ1_M`) · **94–125 tok/s** (`UD-IQ2_XXS`, 98.3% VRAM hit, 0.3% PCIe) |
-| OpenAI Responses (`/v1/responses`) | **193.8 tok/s** (DSpark speculative draft + 32 draft experts) |
-| Anthropic Messages (`/v1/messages`) | **152.5 tok/s** (native Claude Code compatible) |
+| VM cold start (prebuilt `sm_120` binary) | **~95–108s** (`UD-IQ1_M`) · **157s** (`UD-IQ2_XXS`, `prebuilt-v0.6.0` in **14s**, `POST /load` in **14.6s**, parallel SSD tail hidden behind backbone) |
+| Solo decode (`/v1/chat/completions`) | **148–160+ tok/s** (`UD-IQ1_M`) · **100–141 tok/s** (`UD-IQ2_XXS`, **161.4 tok/s** code phase, `95.2–97.1%` VRAM hit, `0.6–2.3%` PCIe, lossless `exact`) |
+| OpenAI Responses (`/v1/responses`) | **193.8 tok/s** (`UD-IQ1_M`) · **114.8 tok/s** (`UD-IQ2_XXS`, `96.4%` hit, `0.9%` PCIe, `0.4s` TTFT) |
+| Anthropic Messages (`/v1/messages`) | **152.5 tok/s** (`UD-IQ1_M`) · **100.4 tok/s** (`UD-IQ2_XXS`, `97.1%` hit, `0.6%` PCIe, `0.6s` TTFT) |
 | 2-stream concurrent decode | **159.0 tok/s aggregate** (`78.7 + 80.3 tok/s`, 94.1% hit, 0.8% PCIe) |
-| Context & KV cache | **Up to 1,048,576 (1M) per slot** via native shared KV pool (FP8 KV: 0.97 GiB @ 1M; FP16 optional) |
+| Context & KV cache | **Up to 1,048,576 (1M) per slot** via native shared KV pool (FP8 KV: 0.24 GiB @ 262K, 0.97 GiB @ 1M; FP16 optional) |
 | Disk Conversation Cache | **32 GiB** `/content/conv_cache` (99.8% KV restored in **0.5 ms** across rotated sessions) |
 | Vision (`dynamic` mode) | **0 MiB idle VRAM / 0 MiB idle RAM**, ~1.0–1.6s on-demand image encode |
 | Client-disconnect cancel (`MSG_PEEK`) | **0.48s** measured GPU decode abort after client hangup |
@@ -108,7 +108,7 @@ Starting a Colab G4 GPU · ~1.5-2 minutes (prebuilt binary)
 | Quant (`[basalt].quant`) | Pack Size | Storage Mode on G4 | Quality (vs BF16) | Notes |
 | --- | --- | --- | --- | --- |
 | **`ud-iq1_m`** *(default)* | 260 GB | **`ram+ram`** (100% RAM+VRAM) | KLD `0.2779` · Top-1 `83.88%` | Fastest (`150–190+ tok/s`), zero SSD I/O |
-| **`ud-iq2_xxs`** | 285 GB | **`ram+hybrid`** (Experts 100% RAM+VRAM; **~83–86 GiB Engram in 2 RAM windows** covering Layer 1 all + Layer 14 3/4-gram + **~17–20 GiB Layer 14 2-gram sparse SSD** + **4 GiB `RowCache`**) | KLD `0.2408` (**-13.4%**) · Top-1 `85.15%` | Official pack on `jesdga`; post-`/load` lazy sizing from real `MemAvailable` |
+| **`ud-iq2_xxs`** | 285 GB | **`ram+hybrid`** (Experts 100% RAM+VRAM: `211/384` VRAM + `205/384` RAM; measured **`80.25 GiB` Engram in 2 RAM windows** covering Layer 1 all + Layer 14 3/4-gram + **`22.75 GiB` sparse SSD** + **4 GiB `RowCache`**) | KLD `0.2408` (**-13.4%**) · Top-1 `85.15%` | Official pack on `jesdga`; verified on G4 (`157s` cold start, **`100–141 tok/s`**, peak **`161.4 tok/s`** code) |
 | **`ud-q2_k_xl`** *(ready via `--pack-url`)* | 344 GB (`320.14 GiB`) | **`wave+hybrid`** (**Stage 1 Micro-Wave zero-SSD backbone**: Wave 1 VRAM + Wave 2 ~20 GiB chunks → punch, **0 bytes backbone on SSD**; Layer 1 3/4-gram RAM window + `4 GiB` filtered `RowCache` + parallel sparse SSD Engram tail) | KLD `0.1501` (**-46%**) · Top-1 `88.42%` | Natively supported in Basalt `v0.6.0` (PR `#481`); supply `--pack-url` built via `scripts/build_q2k_xl_pack.py` until official HF pack is posted |
 | `NVFP4` *(unsupported)* | 428 GB | **Rejected fail-fast** | — | Backbone (`~294 GiB`) > G4 VRAM+RAM (`~272 GiB`); Basalt requires ≥320 GB RAM |
 
