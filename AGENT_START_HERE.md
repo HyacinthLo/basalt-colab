@@ -43,7 +43,7 @@ clients / browser --HTTP--> basalt-colab :18080 (/_console, /_control/*, /v1/*, 
 - [`basalt_colab/proxy.py`](basalt_colab/proxy.py) + [`basalt_colab/console.py`](basalt_colab/console.py) + [`basalt_colab/web/console.html`](basalt_colab/web/console.html): HTTP proxy, CORS, `rewrite_request`, zero-polling `selectors` client-disconnect cancel, SSE `/_control/events`, `/_control/*`, and static Control Console asset.
 - [`basalt_colab/term.py`](basalt_colab/term.py) + [`basalt_colab/cli.py`](basalt_colab/cli.py): terminal UI helpers and strict `argparse` CLI entrypoint (`basalt-colab` / `python3 -m basalt_colab`).
 - [`basalt_colab/vm/`](basalt_colab/vm/): packaged VM scripts (`boot.sh` with Stage 0 NVMe probe & Stage 1 `wave+hybrid`, `wave_fetch.sh`, `build.sh`, `serve.sh`, `patch_basalt.py` with Stage 1 Micro-Wave loader + multi-window lazy Engram + `RowCache` filter + `INFLIGHT=256`, `basalt_jobs.py`, `abliterate_basalt.py`, `abliterate.c`, `pfetch.py` with `--keepalive`, `gate.py`).
-- [`docs/`](docs/): user & engineering docs ([`README.zh-CN.md`](docs/README.zh-CN.md), [`clients.md`](docs/clients.md), [`configuration.md`](docs/configuration.md), [`troubleshooting.md`](docs/troubleshooting.md), [`how-it-works.md`](docs/how-it-works.md), [`q2k-xl-acceleration.md`](docs/q2k-xl-acceleration.md), and SVG diagrams under `docs/assets/`).
+- [`docs/`](docs/): English user & engineering docs ([`guide.md`](docs/guide.md) for console/clients/config/troubleshooting, [`architecture.md`](docs/architecture.md) for storage tiers, Stage 1 `wave+hybrid`, Engram optimization, Basalt patches & dev verification).
 
 ## Upstream Version Governance
 
