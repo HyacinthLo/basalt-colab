@@ -43,14 +43,14 @@ Useful flags: `--raw` (snippet body only), `--json`, `--sh` (POSIX shell exports
 
 ### Shell Environment Exports (`basalt-colab env`)
 
-Export `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and `BASALT_API_KEY` into your current shell in one line:
+Export `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, and `BASALT_API_KEY` into your current shell in one line (or filter to one tool with `--dsh`, `--claude`, `--codex`, or `--opencode`):
 
 ```bash
 # Linux / macOS / WSL2 / Git Bash
 eval "$(basalt-colab env)"
 
 # Windows PowerShell
-basalt-colab env --powershell | Invoke-Expression
+basalt-colab env --powershell | Out-String | Invoke-Expression
 ```
 
 ---
@@ -90,7 +90,7 @@ Targets Basalt's native OpenAI Responses API (`wire_api = "responses"`, `193.8 t
 basalt-colab connect opencode --write
 ```
 
-Writes `~/.local/state/basalt-colab/opencode.json` using `{env:OPENAI_API_KEY}` (never embeds plaintext keys inside JSON) and prints the `OPENCODE_CONFIG=...` launch command.
+Writes `~/.local/state/basalt-colab/opencode.json` (Windows: `%LOCALAPPDATA%\basalt-colab\opencode.json`) referencing `{file:<state_dir>/api_key}` (never embeds plaintext keys inside JSON) and prints the `OPENCODE_CONFIG=...` launch command. Running `basalt-colab connect opencode` without `--write` prints a shareable snippet using `{env:OPENAI_API_KEY}` instead.
 
 ### OpenAI / Anthropic SDKs & Cursor
 

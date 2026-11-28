@@ -1,5 +1,7 @@
 # `UD-Q2_K_XL` 加速冷启动与推理期 Engram 优化蓝图
 
+> **导航：** [README](../README.md) · [简体中文首页](README.zh-CN.md) · [工作原理](how-it-works.md) · [配置与 CLI](configuration.md) · [客户端接入](clients.md) · [排错指南](troubleshooting.md)
+
 > **状态**：**Basalt `v0.6.0`（含 `#481` `UD-Q2_K_XL` 原生支持、`#802` +21% struct decode、`#573` Engram MMQ GEMM、`#808` 原生共享 KV 池）、Stage 0（本地 NVMe 探测）、Stage 1（Micro-Wave `wave+hybrid` 零 SSD Backbone 流式加载）以及第 4.3 节 Engram 运行期优化**（`BASALT_ENGRAM_LAZY_OPEN=1`、多窗口 RAM `mmap` + `+4096 B` 防零读稀疏 SSD、`4 GiB` `RowCache` + `RowCache::insert()` 4-gram 准入过滤、`BASALT_ENGRAM_INFLIGHT=256`）均已落地；当前可通过 `scripts/build_q2k_xl_pack.py` 自转包 + `--pack-url` 立即启用 `UD-Q2_K_XL`，或等待上游 HF 发布官方包后直接免参启用（可选 **Stage 2 异步落盘** 视需要再叠加）。
 
 ---
@@ -122,7 +124,7 @@ sequenceDiagram
      - Wave 2：将 `punch_host_wave` 按**文件起始偏移升序排序**并按 `BASALT_WAVE_CHUNK_GIB`（~20 GiB）切分为若干 `sub_wave`，每批严格执行 `fetch(sub_spans)` → `run_wave(sub_wave)` → `punch_spans(sub_spans)`。
    - 新增 **`BASALT_ENGRAM_LAZY_OPEN=1`**（`src/ngram/ple_reader.cpp`）：
      - `DsModel::load()` 在 `POST /load` 最早阶段调用 `engram_->open()` 时，**仅分配 `RowCache`**（让随后的 `expert_tier.cpp` 准确扣除 `RowCache` 后再规划专家），把 `DirectFile::open()` + `mmap()` 延迟至首次 `issue()`（即 `boot.sh` Warmup 请求，此时 `/mnt/ram/engram.bin` 已按真实 `MemAvailable` 下完定型）；后台 `worker()` 在 `!m.file.is_open()` 时跳过 `keepalive` 读盘。
-3. **[`basalt_colab/vm/wave_fetch.sh`](../basalt_colab/vm/)（新增 ~20 行脚本）**
+3. **[`basalt_colab/vm/wave_fetch.sh`](../basalt_colab/vm/wave_fetch.sh)（新增 ~20 行脚本）**
    - 读取 `spans.json`，生成 `pfetch.py` job 列表（按 `src_off = dest_off = span.start, size = span.end - span.start` 直接从 `MODEL_URL` 拉取到 `/mnt/ram/model.basalt`），以 `--workers $WORKERS --chunk-mb 128` 满速写入。
 4. **[`basalt_colab/vm/boot.sh`](../basalt_colab/vm/boot.sh)**
    - `wave+hybrid` 下设置 `BASALT_WAVE_FETCH_CMD` + `BASALT_EXPERTS_RANGE` + `BASALT_ENGRAM_LAZY_OPEN=1`：在 `t=2s` 启动 `PID_TAIL` 并行下 100% 必落盘的稀疏 Engram SSD 段（Layer 1 `2-gram` + Layer 14 = `83.93 GiB`）→ 前置拉 `j_basalt_bb_base.json`（~3s）→ 原地 abliteration（~1.5s）→ `POST /load`（Wave 1 + Wave 2 微波）→ 读真实 `MemAvailable` 定容并拉取 `41.96 GiB` RAM Window（~13s）→ `wait $PID_TAIL` → Warmup（触发 Lazy Open）→ 开闸。
