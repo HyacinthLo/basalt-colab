@@ -114,11 +114,11 @@ basalt-colab restart                      # apply cold engine changes cleanly
 Colab's regional G4 capacity is temporarily full or another session is using your quota:
 
 ```bash
-basalt-colab up --quant ud-iq2_xxs --wait-gpu 60   # exponential backoff up to 60 min (0 = unlimited)
+basalt-colab up --quant ud-iq2_xxs --wait-gpu 60   # paced ~42–52s cycle up to 60 min (0 = unlimited)
 colab sessions                                     # check active Colab sessions
 ```
 
-`--wait-gpu` fails fast on real auth/quota errors while ignoring accidental `401`/`403` hex substrings inside Colab notebook hashes. `basalt-colab` only manages its configured `[colab].session` (default `basalt-ds41`) and never touches your other Colab VMs.
+`--wait-gpu` disables `google-colab-cli`'s nested internal retries (`COLAB_CLI_ASSIGN_RETRIES=0`) and runs a single-layer jittered **42–52s cycle** (~1.2–1.4 `POST /tun/m/assign` per minute, matching the official CLI's default rate while keeping ~68% active server-side wait coverage and `<=31s` cancel latency). It enforces a `>=40s` floor on fast 503s, backs off **3–4 minutes** on any `429`/`412` throttle response, and fails fast on real auth/quota/rejected-accelerator errors (ignoring accidental `401`/`403`/`412`/`429` hex substrings inside Colab notebook hashes). `basalt-colab` only manages its configured `[colab].session` (default `basalt-ds41`) and never touches your other Colab VMs.
 
 ### Headless Linux / WSL2 / Docker / SSH Keyring Errors
 

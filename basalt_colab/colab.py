@@ -141,8 +141,13 @@ def run_cmd(
     return p.returncode, out.decode("utf-8", "replace")
 
 
-def colab_run(args: list[str], timeout: float = 120, input_text: str | None = None) -> tuple[int, str]:
-    return run_cmd(colab_cmd() + args, timeout, input_text, env=colab_env())
+def colab_run(
+    args: list[str],
+    timeout: float = 120,
+    input_text: str | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, str]:
+    return run_cmd(colab_cmd() + args, timeout, input_text, env=colab_env(extra_env))
 
 
 def vmx(session: str, cmd: str, timeout: int = 100) -> tuple[int, str]:
