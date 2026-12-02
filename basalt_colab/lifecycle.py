@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import os
+import random
 import re
 import subprocess
 import sys
@@ -49,11 +50,43 @@ KEEPALIVE_S = 5
 UPSTREAM_TIMEOUT = 3600
 
 # Permanent allocation errors that should abort --wait-gpu immediately.
-# Use non-hex lookarounds around HTTP 401/403 so random Colab notebook hashes (e.g. nbh=..._403cf...) never false-match.
+# Use non-hex lookarounds around HTTP status codes so random Colab notebook hashes (e.g. nbh=..._403cf...) never false-match.
 PERMANENT_ALLOC_ERR_RE = re.compile(
-    r"not logged in|oauth|unauthenticated|unauthorized|(?<![0-9a-fA-F_])(?:401|403)(?![0-9a-fA-F_])|forbidden|insufficient.*compute|no compute units|unknown flag|invalid argument",
+    r"not logged in|oauth|unauthenticated|unauthorized|(?<![0-9a-fA-F_])(?:401|403)(?![0-9a-fA-F_])|forbidden|insufficient.*compute|no compute units|rejected accelerator|unknown flag|invalid argument",
     re.I,
 )
+
+# Rate-limit / temporary capacity-throttle errors: back off 3-4 minutes to stay safely below Google anti-abuse thresholds.
+RATE_LIMIT_ALLOC_ERR_RE = re.compile(
+    r"too many requests|rate limit|(?<![0-9a-fA-F_])(?:429|412)(?![0-9a-fA-F_])|precondition failed|allocation refused|temporary usage",
+    re.I,
+)
+
+
+def alloc_retry_delay(
+    attempt: int,
+    attempt_dt: float,
+    *,
+    rate_limited: bool,
+    wait_gpu: bool,
+    delay_scale: float = 1.0,
+) -> float:
+    """Computes jittered single-layer sleep between single-shot `colab new` attempts.
+
+    With COLAB_CLI_ASSIGN_RETRIES=0, each `POST /tun/m/assign` holds ~30s server-side on 503.
+    Targeting a 42-52s cycle (~1.2-1.4 POST/min) matches google-colab-cli's built-in default rate
+    (~1.25 POST/min) without double-nested 40s+60s blind spots, while enforcing a >=40s floor if
+    Colab returns a fast 503 and a 180-240s cooldown on any 429/412 throttle response.
+    """
+    scale = max(0.02, delay_scale)
+    if rate_limited:
+        return random.uniform(180.0, 240.0) * scale
+    if wait_gpu:
+        target_cycle = random.uniform(42.0, 52.0)
+        min_rest = random.uniform(10.0, 16.0)
+        return max(min_rest, target_cycle - max(0.0, attempt_dt)) * scale
+    base = min(20.0, 8.0 + 4.0 * max(0, attempt - 1))
+    return random.uniform(base, base + 4.0) * scale
 
 STEPS = (
     ("stage0", r"stage0: ", "fast local NVMe scratch detected"),
@@ -554,19 +587,26 @@ class Manager:
             max_attempts = None
         else:
             deadline = alloc_start + 300.0
-            max_attempts = 3
+            max_attempts = 4
         delay_scale = min(1.0, poll_interval() / 15.0)
+        alloc_env = {"COLAB_CLI_ASSIGN_RETRIES": "0", "COLAB_CLI_REQUEST_TIMEOUT": "90"}
         out = ""
         attempt = 0
         while True:
-            rc, out = colab_run(["new", "-s", session, "--gpu", "G4"], 300)
+            att_t0 = time.monotonic()
+            rc, out = colab_run(["new", "-s", session, "--gpu", "G4"], 120, extra_env=alloc_env)
+            attempt_dt = time.monotonic() - att_t0
             if rc == 0 and "READY" in out:
                 with self.cond:
                     self.alloc_note = ""
                     self._bump()
                 break
             attempt += 1
-            self.logger.log(f"allocation attempt {attempt} failed: {out.strip()[-300:]}")
+            rate_limited = bool(RATE_LIMIT_ALLOC_ERR_RE.search(out))
+            self.logger.log(
+                f"allocation attempt {attempt} failed in {attempt_dt:.1f}s"
+                f"{' (rate-limit cooldown)' if rate_limited else ''}: {out.strip()[-300:]}"
+            )
             self._check_stop()
             is_permanent = bool(PERMANENT_ALLOC_ERR_RE.search(out))
             hit_attempts = max_attempts is not None and attempt >= max_attempts
@@ -574,12 +614,15 @@ class Manager:
             if is_permanent or hit_attempts or hit_deadline:
                 brief = " ".join(re.sub(r"[╭╮╰╯─│]+", " ", out).split())[-200:]
                 raise StartError("no G4 GPU from Colab (none free, or plan has no compute units): " + brief)
-            wait_s = min(60.0, 10.0 * (2 ** min(attempt - 1, 3))) * max(0.02, delay_scale)
+            wait_s = alloc_retry_delay(
+                attempt, attempt_dt, rate_limited=rate_limited, wait_gpu=wait_gpu, delay_scale=delay_scale
+            )
             elapsed_s = time.time() - alloc_start
             cap_note = f" / {wait_limit_min:g}m" if (wait_gpu and wait_limit_min > 0) else ""
+            rl_note = ", cooldown" if rate_limited else ""
             with self.cond:
                 self.alloc_note = (
-                    f"waiting for G4 GPU (attempt {attempt + 1}, elapsed {mmss(elapsed_s)}{cap_note}, retry in {max(1, int(wait_s))}s)"
+                    f"waiting for G4 GPU (attempt {attempt + 1}, elapsed {mmss(elapsed_s)}{cap_note}{rl_note}, retry in {max(1, int(wait_s))}s)"
                 )
                 self._bump()
             self._sleep_cancelable(wait_s)

@@ -982,13 +982,25 @@ class ConfigAndUnitTests(unittest.TestCase):
             self.assertRegex("70s 00:01:10 engram done (/mnt/ram/engram.bin)", step_pats["engram"])
             self.assertRegex("85s 00:01:25 engram tail delta done (/content/engram_tail.bin)", step_pats["engram_delta"])
 
-            # Regression: random Colab notebook hashes containing hex '401'/'403' must NOT abort --wait-gpu
+            # Regression: random Colab notebook hashes containing hex '401'/'403'/'412'/'429' must NOT false-match
             self.assertIsNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search(
                 "ColabRequestError: POST https://colab.research.google.com/tun/m/assign?nbh=9e66c08c_5bdd_4e29_ad50_403cfe4402db&accelerator=G4: Service Unavailable"
             ))
             self.assertIsNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search("assign?nbh=dead_401a_beef: 503 Service Unavailable"))
             self.assertIsNotNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search("HTTP 403 Forbidden"))
             self.assertIsNotNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search("status 401: Unauthorized"))
+            self.assertIsNotNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search("Backend rejected accelerator 'G4'"))
+            self.assertIsNone(lifecycle.RATE_LIMIT_ALLOC_ERR_RE.search("assign?nbh=a412f_429b: 503 Service Unavailable"))
+            self.assertIsNotNone(lifecycle.RATE_LIMIT_ALLOC_ERR_RE.search("Allocation refused (precondition failed)"))
+            self.assertIsNotNone(lifecycle.RATE_LIMIT_ALLOC_ERR_RE.search("HTTP 429 Too Many Requests"))
+
+            # Single-layer allocation pacing: 30s server hold -> 10..22s rest; fast 503 -> >=40s floor; 429/412 -> 180..240s
+            d_slow = lifecycle.alloc_retry_delay(3, 30.5, rate_limited=False, wait_gpu=True, delay_scale=1.0)
+            self.assertTrue(10.0 <= d_slow <= 22.0, f"unexpected slow-503 delay {d_slow}")
+            d_fast = lifecycle.alloc_retry_delay(3, 1.0, rate_limited=False, wait_gpu=True, delay_scale=1.0)
+            self.assertTrue(40.0 <= d_fast <= 52.0, f"unexpected fast-503 delay {d_fast}")
+            d_rl = lifecycle.alloc_retry_delay(3, 2.0, rate_limited=True, wait_gpu=True, delay_scale=1.0)
+            self.assertTrue(180.0 <= d_rl <= 240.0, f"unexpected rate-limit cooldown {d_rl}")
 
             # 7) End-to-end Linux test of wave_fetch.sh (--keepalive) across 20 disjoint expert spans:
             #    verifies persistent HTTP/1.1 Keep-Alive connection reuse, 503 retry, dense preservation, and BOOT_T0 timing.

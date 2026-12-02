@@ -42,7 +42,7 @@ Start your G4 endpoint (first run automatically installs `google-colab-cli==0.8.
 
 ```bash
 basalt-colab up                     # default UD-IQ1_M (~95–108s boot, 150–193 tok/s)
-basalt-colab up --quant ud-iq2_xxs  # higher-quality 2-bit tier (157s boot, 100–161 tok/s)
+basalt-colab up --quant ud-iq2_xxs  # higher-quality 2-bit tier (129s boot, 108–143 tok/s)
 basalt-colab console                # open http://127.0.0.1:18080/_console (0 CU)
 basalt-colab connect dsh            # print config for dsh | claude | codex | opencode | openai
 basalt-colab down                   # stop G4 immediately (0 CU)
@@ -54,17 +54,19 @@ basalt-colab down                   # stop G4 immediately (0 CU)
 
 Measured on a single Google Colab G4 (**RTX PRO 6000 Blackwell 96 GB**, 176.9 GiB RAM) with lossless `exact` routing, DSpark Q8_0 draft, and in-place rank-2 abliteration active:
 
-| Metric | `ud-iq1_m` *(default)*<sup>1</sup> | `ud-iq2_xxs`<sup>1</sup> |
+| Metric | `ud-iq1_m` *(default)*<sup>1</sup> | `ud-iq2_xxs` (`v0.6.1`)<sup>1</sup> |
 | --- | --- | --- |
-| Pack size / storage mode | 260 GB · `ram+ram` (100% RAM+VRAM, 0 SSD I/O) | 285 GB · `ram+hybrid` (0 SSD experts, 80 GiB RAM Engram + 23 GiB SSD) |
+| Pack size / storage mode | 260 GB · `ram+ram` (100% RAM+VRAM, 0 SSD I/O) | 285 GB · `ram+hybrid` (0 SSD experts, 80.1 GiB RAM Engram + 22.9 GiB SSD) |
 | Quality vs BF16 | KLD `0.2779` · Top-1 `83.88%` | KLD `0.2408` (**-13.4%**) · Top-1 `85.15%` |
-| Cold start (`prebuilt` `sm_120`) | **~95–108s** | **157s** |
-| `/v1/chat/completions` | **148–160.4 tok/s** | **100–141.2 tok/s** (**161.4 tok/s** code phase) |
-| `/v1/responses` (Codex) | **193.8 tok/s** | **114.8 tok/s** (`0.4s` TTFT) |
-| `/v1/messages` (Claude Code) | **152.5 tok/s** | **100.4 tok/s** (`0.6s` TTFT) |
+| Cold start (`prebuilt` `sm_120`) | **~95–108s** | **129s** (`14.6s` load, `4,366 MiB` free VRAM) |
+| `/v1/chat/completions` | **148–160.4 tok/s** | **124.9–143.4 tok/s** (`0.7s` TTFT) |
+| `/v1/completions` *(raw, `v0.6.1`)* | Supported | **124.8 tok/s** (`0.2s` TTFT) |
+| `/v1/responses` (Codex) | **193.8 tok/s** | **110.0 tok/s** (`0.3s` TTFT) |
+| `/v1/messages` (Claude Code) | **152.5 tok/s** | **107.5 tok/s** (`0.6s` TTFT) |
+| 9.4K long-prompt prefill | Supported | **2,045.2 tok/s** (`4.59s`, 0 Engram wait) |
 | 2-stream concurrent decode | **159.0 tok/s** (`78.7 + 80.3`) | Supported (`parallel = 2` shared KV pool) |
 
-<sub><sup>1</sup> Baselines measured on Colab G4 with Basalt `v0.5.7` (`ud-iq1_m`) and `v0.6.0` (`ud-iq2_xxs`); `v0.6.1` adds DeepSeek-V4.1-Flash zero-copy VRAM experts, fused tensor-core MQA/indexer, and overlapped Engram staging (`#971`, `#1042`, `#1073`, `#1074`: up to +18% decode and +33% long-prompt speedup upstream).</sub>
+<sub><sup>1</sup> Measured on Colab G4 with Basalt `v0.5.7` (`ud-iq1_m`) and Basalt `v0.6.1` (`ud-iq2_xxs`, `prebuilt-v0.6.1`, `1,256 MiB` VRAM & `4.3 GiB` RAM free after 9.4K prefill, 0 OOM).</sub>
 
 > **Want near-BF16 2-bit (`ud-q2_k_xl`, KLD `0.1501`)?** Basalt `v0.6.1` and our zero-SSD-backbone `wave+hybrid` loader are ready today — build a pack from Unsloth GGUFs with [`scripts/build_q2k_xl_pack.py`](scripts/build_q2k_xl_pack.py) and launch with `basalt-colab up --quant ud-q2_k_xl --pack-url "<url>"`.
 
