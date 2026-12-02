@@ -4,7 +4,7 @@
 Downloads Unsloth's 7-shard UD-Q2_K_XL GGUF (~335 GB) + mmproj-BF16.gguf (~1 GB) +
 dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf (~8 GB), converts them into a single BASALTMF v2
 `.basalt` pack via Basalt's `tools/convert/convert.py` (natively supported by the pinned
-Basalt v0.6.0 release with PR #481), verifies every section SHA-256, and optionally uploads
+Basalt v0.6.1 release with PR #481), verifies every section SHA-256, and optionally uploads
 the result to your Hugging Face repository.
 
 Requirements:

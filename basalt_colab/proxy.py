@@ -354,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.authed():
                 self.send_json(200, self.models_payload())
             return
-        if body and path in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses"):
+        if body and path in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses"):
             body = rewrite_request(body, mgr.cfg, path)
         if body is not None and path.startswith("/v1/"):
             if self.authed():
