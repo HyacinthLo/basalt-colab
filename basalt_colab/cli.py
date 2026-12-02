@@ -91,7 +91,7 @@ from basalt_colab.term import (
 )
 from basalt_colab.usage import UsageLedger
 
-USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash on Google Colab G4 via Basalt v0.6.0
+USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash on Google Colab G4 via Basalt v0.6.1
 
 usage: basalt-colab COMMAND [options]
   up [opts]                            start G4 (~1.5-2 min), print endpoints & live status

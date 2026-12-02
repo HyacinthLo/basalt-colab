@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Surgical Colab G4 patches for jesdga95/basalt v0.6.0 (BASALT_COLAB_PATCH).
+"""Surgical Colab G4 patches for jesdga95/basalt v0.6.1 (BASALT_COLAB_PATCH).
 
 Note: Basalt v0.6.0 upstreamed O_DIRECT->EINVAL tmpfs fallback (#835) and alloc_ram
 MADV_HUGEPAGE (#834). Remaining patches enable zero-SSD-expert ~95s boot, Stage 1
@@ -74,8 +74,8 @@ def main():
         // Map now so tier_spec() reserves its RAM; lock/touch in attach() after the expert tier's reads finish so
         // buffered expert reads cannot evict unlocked Engram pages from the OS page cache.
         if (ple_ram) {
-            if (!engram_->open_ram(path, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false)) return false;
-        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+            if (!engram_->open_ram(path_, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false)) return false;
+        } else if (!engram_->open(path_, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
             return false;
         }
     }''',
@@ -85,7 +85,7 @@ def main():
         // BASALT_COLAB_ENGRAM_ENV + BASALT_COLAB_ENGRAM_TAIL_CACHE:
         // separate Engram path at offset 0, RowCache size in MiB (0..4096), and inflight depth (1..1024).
         const char* engram_env = std::getenv("BASALT_ENGRAM_FILE");
-        const std::string engram_path = (engram_env && *engram_env) ? std::string(engram_env) : path;
+        const std::string engram_path = (engram_env && *engram_env) ? std::string(engram_env) : path_;
         const uint64_t engram_off = (engram_env && *engram_env) ? 0ull : e.file_offset;
         if (ple_ram) {
             if (!engram_->open_ram(engram_path, engram_off, e.rows, err, e.row_bytes, /*lock=*/false)) return false;
@@ -608,13 +608,14 @@ def main():
             ),
             (
                 '''    void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0 || find(row) != nullptr) return;''',
+        if (sets == 0) return;
+        const uint64_t s = mix(row) % sets;''',
                 '''    void insert(uint32_t row, const uint8_t* bytes) {
         if (sets == 0) return;
         for (const auto& r : skip_ranges) {
             if (row >= r.first && row < r.second) return;
         }
-        if (find(row) != nullptr) return;''',
+        const uint64_t s = mix(row) % sets;''',
             ),
             (
                 '''struct PleReader::Impl {
@@ -681,7 +682,8 @@ def main():
         const std::string backing = !layout_path.empty() ? ssd_path : open_path;
         if (!backing.empty()) {
             if (!file.open(backing, err, 0, /*mapped_elsewhere=*/true)) return false;
-            if (table_offset + n_rows * (uint64_t) row_bytes > file.size()) {
+            const uint64_t fsize = file.size();
+            if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
                 err = "PleReader: the table extends past the end of " + backing;
                 file.close();
                 return false;
@@ -728,7 +730,8 @@ def main():
             (
                 '''    if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
     impl_->row_bytes = row_bytes;
-    if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
+    const uint64_t fsize = impl_->file.size();
+    if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
         err = "PleReader: the table extends past the end of " + path;
         close();
         return false;
@@ -745,7 +748,8 @@ def main():
         impl_->lazy_pending = true;
     } else {
         if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
-        if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
+        const uint64_t fsize = impl_->file.size();
+        if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
             err = "PleReader: the table extends past the end of " + path;
             close();
             return false;
@@ -835,13 +839,7 @@ def main():
                 '''    // the ticket is known before its reads are planned; it completes once every page it counts is read
     m.tickets[id].pending = 1;
     lk.unlock();''',
-                '''    if (miss.empty()) {
-        m.tickets[id].pending = 0;
-        lk.unlock();
-        if (rearm) m.cv_work.notify_one();
-        return Ticket{id};
-    }
-    if (!m.file.is_open()) {
+                '''    if (!m.file.is_open()) {
         if (m.error.empty()) m.error = "PleReader: row missed RAM windows with no SSD backing";
         m.tickets[id].pending = 0;
         lk.unlock();

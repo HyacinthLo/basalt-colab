@@ -100,7 +100,7 @@ basalt-colab restart                      # apply cold engine changes cleanly
 
 ### High-Value Tuning Notes
 
-- **Context (`basalt.max_context`):** Accepts `4096..1048576` (or `32K`..`1M`). With Basalt `v0.6.0`'s shared FP8 KV pool, `262K` uses `0.24 GiB` and `1M` uses `0.97 GiB`.
+- **Context (`basalt.max_context`):** Accepts `4096..1048576` (or `32K`..`1M`). With Basalt's shared FP8 KV pool, `262K` uses `0.24 GiB` and `1M` uses `0.97 GiB`.
 - **Reasoning effort (`basalt.effort`):** Accepts `low`, `high` (default), `max`, or `1..100` in `config.toml` (use `basalt-colab ask --no-think` or `--effort none` to disable reasoning per call).
 - **Abliteration (`basalt.uncensor_scale`):** `0.0` disables refusal removal, `1.0` is the default (`KL 0.067`), `1.15–1.25` is stronger.
 - **Sampling (`[basalt.sampling]`):** Optional engine defaults for `temperature`, `top_p`, `top_k`, `min_p`, and `presence_penalty`.

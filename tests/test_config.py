@@ -34,7 +34,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
     def test_manifest_and_vm_files_in_sync(self) -> None:
         m = manifest.load_manifest(self.p.vm_dir)
-        self.assertEqual(m.basalt_tag, "v0.6.0")
+        self.assertEqual(m.basalt_tag, "v0.6.1")
         self.assertEqual(m.pack_model_id, config.DEFAULT_MODEL_ALIAS)
         self.assertIsNotNone(m.pack("ud-iq1_m"))
         self.assertIsNotNone(m.pack("ud-iq2_xxs"))
@@ -178,6 +178,10 @@ class ConfigAndUnitTests(unittest.TestCase):
         anth = json.loads(proxy.rewrite_request(json.dumps({"model": "claude-sonnet-4-5", "messages": []}).encode(), cfg, "/v1/messages"))
         self.assertEqual(anth["model"], config.DEFAULT_MODEL_ALIAS)
         self.assertNotIn("reasoning_effort", anth)
+        comp = json.loads(proxy.rewrite_request(json.dumps({"model": "gpt-3.5-turbo-instruct", "prompt": "hi"}).encode(), cfg, "/v1/completions"))
+        self.assertEqual(comp["model"], config.DEFAULT_MODEL_ALIAS)
+        self.assertNotIn("reasoning_effort", comp)
+        self.assertNotIn("reasoning", comp)
         cfg.proxy.strict_model = True
         strict = json.loads(proxy.rewrite_request(json.dumps({"model": "other", "messages": []}).encode(), cfg))
         self.assertEqual(strict["model"], "other")
