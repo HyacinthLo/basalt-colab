@@ -1,6 +1,6 @@
 # Architecture & Engineering
 
-Technical design of `basalt-colab` on Google Colab G4 (RTX PRO 6000 Blackwell 96 GB VRAM, ~176 GiB usable host RAM, ~220 GiB `/content` disk) with **Basalt v0.6.1**.
+Technical design of `basalt-colab` on Google Colab G4 (RTX PRO 6000 Blackwell 96 GB VRAM, ~176 GiB usable host RAM, ~220 GiB `/content` disk) with **Basalt v0.6.2**.
 
 ---
 
@@ -33,10 +33,10 @@ Next, [`basalt_jobs.py`](../basalt_colab/vm/basalt_jobs.py) reads the remote 64 
 
 ---
 
-## 3. Basalt `v0.6.1` Integration & Prebuilt Binary
+## 3. Basalt `v0.6.2` Integration & Prebuilt Binary
 
-- **Prebuilt `sm_120` fast path (`vm/build.sh`):** By default (`basalt.ref = ""`), `build.sh` downloads the pinned `prebuilt-v0.6.1` tarball from [`manifest.json`](../basalt_colab/vm/manifest.json), verifies `prebuilt_sha256` and all required patch symbols, and finishes in **6–14s** (skipping the ~9 min CUDA compile). Passing `--basalt-ref <ref>` or encountering a mismatch transparently falls back to cloning and building from source.
-- **Native `v0.6.1` features (`vm/serve.sh`):** DeepSeek-V4.1-Flash zero-copy VRAM experts + fused clamped SwiGLU-MMQ (`#971`), fused FP16 tensor-core MQA + BF16 indexer (`#1042`), overlapped Engram staging (`#1073`), adaptive bus-vs-CPU `ExpertTier` miss split (`#937`), raw `/v1/completions` (`#655`), native shared KV pool (`#808`: up to 1M tokens per slot), elastic FP8/FP16 KV, Dynamic Vision (`0 MiB` idle VRAM/RAM), and `32 GiB` disk conversation cache (`$SSD_DIR/conv_cache`, `0.5 ms` restore).
+- **Prebuilt `sm_120` fast path (`vm/build.sh`):** By default (`basalt.ref = ""`), `build.sh` downloads the pinned `prebuilt-v0.6.2` tarball from [`manifest.json`](../basalt_colab/vm/manifest.json), verifies `prebuilt_sha256` and all required patch symbols, and finishes in **6–14s** (skipping the ~9 min CUDA compile). Passing `--basalt-ref <ref>` or encountering a mismatch transparently falls back to cloning and building from source.
+- **Native `v0.6.2` features (`vm/serve.sh`):** DeepSeek-V4.1-Flash zero-copy VRAM experts + fused clamped SwiGLU-MMQ (`#971`), fused FP16 tensor-core MQA + BF16 indexer (`#1042`), overlapped Engram staging (`#1073`) with serialized per-card staging overwrite fix (`#1134`), adaptive bus-vs-CPU `ExpertTier` miss split (`#937`), raw `/v1/completions` (`#655`), native shared KV pool (`#808`: up to 1M tokens per slot), elastic FP8/FP16 KV, Dynamic Vision (`0 MiB` idle VRAM/RAM), and `32 GiB` disk conversation cache (`$SSD_DIR/conv_cache`, `0.5 ms` restore).
 - **7 surgical patches ([`patch_basalt.py`](../basalt_colab/vm/patch_basalt.py)):** `O_DIRECT` tmpfs fallback (`#835`) and `alloc_ram` THP (`#834`) were upstreamed in `v0.6.0`; the remaining patches cover `BASALT_ENGRAM_*` env wiring, split/multi-window `mmap()` + lazy open + `RowCache` filter, punch-on-read + fail-fast `homes_.file > 0` guard + Stage 1 `BASALT_COLAB_WAVE_FETCH`, and parallel `cudaHostRegister`.
 - **In-place abliteration ([`abliterate_basalt.py`](../basalt_colab/vm/abliterate_basalt.py) + [`abliterate.c`](../basalt_colab/vm/abliterate.c)):** Applies mrfakename's 43 KB rank-2 edit across all 62/62 target `Q8_0`/`Q5_K`/`Q6_K` tensors in ~3s via OpenMP C with stochastic rounding (0% decode penalty).
 
