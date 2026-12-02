@@ -2,8 +2,8 @@
   "basalt_repo": "https://github.com/jesdga95/basalt.git",
   "basalt_tag": "v0.6.1",
   "basalt_commit": "5d7ebe38f8401c15bbd08bdb933d7ac623d046c4",
-  "prebuilt_url": "",
-  "prebuilt_sha256": "",
+  "prebuilt_url": "https://github.com/HyacinthLo/basalt-colab/releases/download/prebuilt-v0.6.1/basalt-v0.6.1-deepseek41-sm120-linux-x64.tar.gz",
+  "prebuilt_sha256": "bb5449df50a0ef0ed85e892e6cda9fd2cd34f08d15d5a0f66016ef5652cc72fb",
   "pack_url": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt",
   "pack_model_id": "DeepSeek-V4.1-Flash-1017-UD-IQ1_M",
   "packs": {
