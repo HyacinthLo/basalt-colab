@@ -176,6 +176,34 @@ def colab_usage() -> tuple[float | None, float | None]:
     return (float(bal.group(1)) if bal else None), (float(rate.group(1)) if rate else None)
 
 
+_SESSION_LINE_RE = re.compile(r"^\s*\[([^\]]+)\]\s+(\S+)", re.M)
+
+
+def parse_colab_sessions(out: str) -> tuple[set[str], set[str]]:
+    """Parses `colab sessions` output into (named_sessions, orphan_endpoints).
+
+    Named sessions appear as `[name] endpoint | ...`; server-side assignments with no
+    local state (e.g. after a ReadTimeout) appear as `[?] endpoint | ...`.
+    """
+    named: set[str] = set()
+    orphans: set[str] = set()
+    for m in _SESSION_LINE_RE.finditer(out):
+        name, endpoint = m.group(1).strip(), m.group(2).strip()
+        if name == "?":
+            orphans.add(endpoint)
+        elif name and name.lower() != "colab":
+            named.add(name)
+    return named, orphans
+
+
+def list_colab_sessions(timeout: float = 90) -> tuple[int, set[str], set[str]]:
+    rc, out = colab_run(["sessions"], timeout)
+    if rc != 0:
+        return rc, set(), set()
+    named, orphans = parse_colab_sessions(out)
+    return 0, named, orphans
+
+
 def session_alive(session: str) -> bool:
     rc, out = colab_run(["sessions"], 90)
     return f"[{session}]" in out

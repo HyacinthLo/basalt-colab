@@ -26,6 +26,7 @@ from basalt_colab.colab import (
     http_call,
     kill_rec,
     kill_tree,
+    list_colab_sessions,
     load_session,
     me,
     missing_vm_files,
@@ -52,15 +53,30 @@ UPSTREAM_TIMEOUT = 3600
 # Permanent allocation errors that should abort --wait-gpu immediately.
 # Use non-hex lookarounds around HTTP status codes so random Colab notebook hashes (e.g. nbh=..._403cf...) never false-match.
 PERMANENT_ALLOC_ERR_RE = re.compile(
-    r"not logged in|oauth|unauthenticated|unauthorized|(?<![0-9a-fA-F_])(?:401|403)(?![0-9a-fA-F_])|forbidden|insufficient.*compute|no compute units|rejected accelerator|unknown flag|invalid argument",
+    r"not logged in|oauth|unauthenticated|unauthorized|(?<![0-9a-fA-F_])(?:401|403|411)(?![0-9a-fA-F_])|forbidden|length required|insufficient.*compute|no compute units|rejected accelerator|unknown flag|invalid argument",
     re.I,
 )
 
-# Rate-limit / temporary capacity-throttle errors: back off 3-4 minutes to stay safely below Google anti-abuse thresholds.
+# Rate-limit / temporary capacity-throttle errors: back off 3-7 minutes to stay safely below Google anti-abuse thresholds.
 RATE_LIMIT_ALLOC_ERR_RE = re.compile(
     r"too many requests|rate limit|(?<![0-9a-fA-F_])(?:429|412)(?![0-9a-fA-F_])|precondition failed|allocation refused|temporary usage",
     re.I,
 )
+
+# Precondition / quota-limit 412 responses: check `colab sessions` to spot active sessions or orphans.
+PRECONDITION_ALLOC_ERR_RE = re.compile(
+    r"(?<![0-9a-fA-F_])412(?![0-9a-fA-F_])|precondition failed|allocation refused",
+    re.I,
+)
+
+# Uncertain POST outcomes where Google's backend may have provisioned a VM despite client timeout/gateway error (#263).
+UNCERTAIN_ALLOC_ERR_RE = re.compile(
+    r"readtimeout|read timed out|timed out|(?<![0-9a-fA-F_])(?:502|504)(?![0-9a-fA-F_])|bad gateway|gateway timeout",
+    re.I,
+)
+
+# Real POST /tun/m/assign 503s hold ~30.15s server-side before Google's RPC deadline expires; >=25s confirms full server pacing.
+SERVER_HOLD_THRESHOLD_S = 25.0
 
 
 def alloc_retry_delay(
@@ -70,20 +86,27 @@ def alloc_retry_delay(
     rate_limited: bool,
     wait_gpu: bool,
     delay_scale: float = 1.0,
+    consecutive_rate_limits: int = 0,
 ) -> float:
     """Computes jittered single-layer sleep between single-shot `colab new` attempts.
 
-    With COLAB_CLI_ASSIGN_RETRIES=0, each `POST /tun/m/assign` holds ~30s server-side on 503.
-    Targeting a 42-52s cycle (~1.2-1.4 POST/min) matches google-colab-cli's built-in default rate
-    (~1.25 POST/min) without double-nested 40s+60s blind spots, while enforcing a >=40s floor if
-    Colab returns a fast 503 and a 180-240s cooldown on any 429/412 throttle response.
+    With COLAB_CLI_ASSIGN_RETRIES=0, each normal 503 on `POST /tun/m/assign` already holds ~30.15s
+    server-side before returning. When `attempt_dt >= 25s` confirms that full server hold, a short
+    3-6s jittered rest maximizes active server-window coverage (~83%) at ~1.6 POST/min (strictly
+    serialized, close to google-colab-cli's 1.49 POST/min first-retry rate). If Colab ever returns
+    a fast 503 (<25s), a 42-52s cycle floor prevents bursting; 429/412 triggers an escalating
+    180-240s -> 300-420s cooldown.
     """
     scale = max(0.02, delay_scale)
     if rate_limited:
+        if consecutive_rate_limits >= 2:
+            return random.uniform(300.0, 420.0) * scale
         return random.uniform(180.0, 240.0) * scale
+    if attempt_dt >= SERVER_HOLD_THRESHOLD_S:
+        return random.uniform(3.0, 6.0) * scale
     if wait_gpu:
         target_cycle = random.uniform(42.0, 52.0)
-        min_rest = random.uniform(10.0, 16.0)
+        min_rest = random.uniform(15.0, 20.0)
         return max(min_rest, target_cycle - max(0.0, attempt_dt)) * scale
     base = min(20.0, 8.0 + 4.0 * max(0, attempt - 1))
     return random.uniform(base, base + 4.0) * scale
@@ -495,7 +518,8 @@ class Manager:
     def _start(self, new: bool) -> bool:
         session = self.cfg.colab.session
         s = load_session(self.paths)
-        if session_alive(session):
+        rc_s, named_sessions, baseline_orphans = list_colab_sessions()
+        if rc_s == 0 and session in named_sessions:
             self.logger.log(f"session {session} is running, adopting it")
             s = s or {
                 "name": session,
@@ -524,7 +548,7 @@ class Manager:
         else:
             if s:
                 cleanup_local(self.paths, s)
-            s = self._launch()
+            s = self._launch(baseline_orphans=baseline_orphans)
             self._await_ready(s, adopted=False)
         return True
 
@@ -534,7 +558,7 @@ class Manager:
             self._check_stop()
             time.sleep(min(0.5, max(0.05, end - time.time())))
 
-    def _launch(self) -> dict[str, Any]:
+    def _launch(self, *, baseline_orphans: set[str] | None = None) -> dict[str, Any]:
         cfg = self.cfg
         session = cfg.colab.session
         try:
@@ -590,8 +614,10 @@ class Manager:
             max_attempts = 4
         delay_scale = min(1.0, poll_interval() / 15.0)
         alloc_env = {"COLAB_CLI_ASSIGN_RETRIES": "0", "COLAB_CLI_REQUEST_TIMEOUT": "90"}
+        known_orphans = set(baseline_orphans or ())
         out = ""
         attempt = 0
+        consecutive_rl = 0
         while True:
             att_t0 = time.monotonic()
             rc, out = colab_run(["new", "-s", session, "--gpu", "G4"], 120, extra_env=alloc_env)
@@ -603,11 +629,39 @@ class Manager:
                 break
             attempt += 1
             rate_limited = bool(RATE_LIMIT_ALLOC_ERR_RE.search(out))
+            is_precond = bool(PRECONDITION_ALLOC_ERR_RE.search(out))
+            is_uncertain = rc == 124 or bool(UNCERTAIN_ALLOC_ERR_RE.search(out))
+            consecutive_rl = consecutive_rl + 1 if rate_limited else 0
             self.logger.log(
                 f"allocation attempt {attempt} failed in {attempt_dt:.1f}s"
-                f"{' (rate-limit cooldown)' if rate_limited else ''}: {out.strip()[-300:]}"
+                f"{f' (rate-limit cooldown #{consecutive_rl})' if rate_limited else ''}: {out.strip()[-300:]}"
             )
             self._check_stop()
+            if is_uncertain or is_precond:
+                rc_chk, named_now, orphans_now = list_colab_sessions(timeout=30)
+                if rc_chk == 0:
+                    if session in named_now:
+                        self.logger.log(f"allocation attempt {attempt} reconciled via colab sessions: [{session}] is active")
+                        with self.cond:
+                            self.alloc_note = ""
+                            self._bump()
+                        break
+                    new_orphans = sorted(orphans_now - known_orphans)
+                    if new_orphans:
+                        raise StartError(
+                            "Colab allocation timed out or failed after provisioning an unmanaged orphan runtime "
+                            f"[?] {', '.join(new_orphans)} (aborting to avoid leaking compute units; "
+                            "check `colab sessions` or terminate it in https://colab.research.google.com/)"
+                        )
+                    if is_precond and named_now:
+                        self.logger.log(
+                            f"412 precondition failed while other Colab session(s) are active: {', '.join(sorted(named_now))}"
+                        )
+            if attempt == 3 and not rate_limited and not is_uncertain:
+                self.logger.log(
+                    "hint: repeated 503s usually mean regional G4 capacity is full; if this is a brand-new or "
+                    "newly entitled Colab account, open https://colab.research.google.com/ once in a browser to accept TOS"
+                )
             is_permanent = bool(PERMANENT_ALLOC_ERR_RE.search(out))
             hit_attempts = max_attempts is not None and attempt >= max_attempts
             hit_deadline = deadline is not None and time.time() >= deadline
@@ -615,7 +669,12 @@ class Manager:
                 brief = " ".join(re.sub(r"[╭╮╰╯─│]+", " ", out).split())[-200:]
                 raise StartError("no G4 GPU from Colab (none free, or plan has no compute units): " + brief)
             wait_s = alloc_retry_delay(
-                attempt, attempt_dt, rate_limited=rate_limited, wait_gpu=wait_gpu, delay_scale=delay_scale
+                attempt,
+                attempt_dt,
+                rate_limited=rate_limited,
+                wait_gpu=wait_gpu,
+                delay_scale=delay_scale,
+                consecutive_rate_limits=consecutive_rl,
             )
             elapsed_s = time.time() - alloc_start
             cap_note = f" / {wait_limit_min:g}m" if (wait_gpu and wait_limit_min > 0) else ""
