@@ -1,5 +1,5 @@
 #!/bin/bash
-# Cold start on Colab G4 using Basalt v0.6.2 (DeepSeek-V4.1-Flash):
+# Cold start on Colab G4 using Basalt v0.7.0 (DeepSeek-V4.1-Flash):
 #   0. Stage 0: probe for fast local NVMe scratch (>600 MiB/s synced write, >=120 GiB free); fallback /content
 #   1. Inspect 64 KiB .basalt header (+ meta for hybrid) -> auto-plan storage tier:
 #        - ram+ram     (UD-IQ1_M):   100% RAM backbone + 100% RAM Engram
@@ -8,13 +8,13 @@
 #   2. Parallel: fetch/build patched Basalt + fetch sparse backbone (or base sections in wave+*) + fetch 43 KB abliteration edit
 #                (+ parallel sparse SSD Engram tail download when PARALLEL_TAIL=1)
 #   3. In-place abliteration via standalone abliterate (~1.5-3s, 62/62 tensors, tunable UNCENSOR_SCALE)
-#   4. Start basalt serve + POST /load (punch-on-read + wave_fetch.sh in wave+*; hybrid allocates 4 GiB RowCache & defers Engram open)
+#   4. Start basalt serve + POST /v1/load (awaits v0.7.0 async registration; punch-on-read + wave_fetch.sh in wave+*; hybrid allocates 4 GiB RowCache & defers Engram open)
 #   5. Finalize RAM Engram windows from real post-/load MemAvailable (--finalize-engram) & join SSD tail
 #   6. Warmup (triggers lazy multi-window mmap) + open gate.py on :18080 + arm VM-side hard-cap backstop
 set -uo pipefail
 : "${CTX:?}"
 export PORT=18081 UNCENSOR=${UNCENSOR:-1} UNCENSOR_SCALE=${UNCENSOR_SCALE:-1.0} WORKERS=${WORKERS:-64}
-export PARALLEL=${PARALLEL:-2} KV_TYPE=${KV_TYPE:-fp8} VISION_MODE=${VISION_MODE:-dynamic}
+export MAX_RUNNING=${MAX_RUNNING:-0} KV_TYPE=${KV_TYPE:-fp8} VISION_MODE=${VISION_MODE:-dynamic}
 export SPEC_MAX=${SPEC_MAX:-6} DRAFT_EXPERTS=${DRAFT_EXPERTS:-32}
 export VRAM_RESERVE=${VRAM_RESERVE:-450} RAM_BUDGET=${RAM_BUDGET:-0}
 export ROUTING_MODE=${ROUTING_MODE:-exact} POOL_WORKERS=${POOL_WORKERS:-0} ENGRAM_CACHE_MIB=${ENGRAM_CACHE_MIB:-4096}
@@ -58,7 +58,7 @@ if [ -z "$MODEL_URL" ]; then
   exit 1
 fi
 
-st "boot start engine=basalt quant=$MODEL_QUANT model=$MODEL_ALIAS ref=${BASALT_REF:-pinned} ctx=$CTX parallel=$PARALLEL kv=$KV_TYPE vision=$VISION_MODE route=$ROUTING_MODE vram_res=$VRAM_RESERVE uncensored=$UNCENSOR scale=$UNCENSOR_SCALE"
+st "boot start engine=basalt quant=$MODEL_QUANT model=$MODEL_ALIAS ref=${BASALT_REF:-pinned} ctx=$CTX max_running=$MAX_RUNNING kv=$KV_TYPE vision=$VISION_MODE route=$ROUTING_MODE vram_res=$VRAM_RESERVE uncensored=$UNCENSOR scale=$UNCENSOR_SCALE"
 
 # Stage 0: Probe for fast local NVMe scratch mount (>600 MiB/s synced write, >=120 GiB free); fallback to /content
 SSD_DIR=/content
@@ -240,9 +240,11 @@ for k in $(seq 1 120); do
   sleep 0.5
 done
 
-# Eager weight load (with punch-on-read reclaiming backbone storage before RAM Engram download)
-curl -sf --max-time 900 -X POST -H "$(hdr)" -H "Content-Type: application/json" -d '{}' \
-  http://127.0.0.1:$PORT/load > $R/load.json 2>&1 && st "weights loaded" || {
+# Eager weight load (POST /v1/load with model awaits v0.7.0 async registration #1243;
+# punch-on-read reclaims backbone storage before RAM Engram download)
+LOAD_BODY=$(python3 -c 'import json, os; print(json.dumps({"model": os.environ["MODEL_ALIAS"]}))')
+curl -sf --max-time 900 -X POST -H "$(hdr)" -H "Content-Type: application/json" -d "$LOAD_BODY" \
+  http://127.0.0.1:$PORT/v1/load > $R/load.json 2>&1 && st "weights loaded" || {
     [ -n "$PID_TAIL" ] && kill $PID_TAIL 2>/dev/null || true
     st "weights load FAILED ($(tail -5 $R/server.log 2>/dev/null | tr '\n' ' '))"; exit 1;
   }

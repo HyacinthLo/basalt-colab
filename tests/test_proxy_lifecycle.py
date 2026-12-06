@@ -289,8 +289,8 @@ class ProxyLifecycleTests(unittest.TestCase):
         check = json.loads(read(c.res("boot_check.json")))
         self.assertEqual(check["missing"], [])
         self.assertEqual(check["crlf"], [])
-        self.assertEqual((check["env"]["CTX"], check["env"]["PARALLEL"], check["env"]["KV_TYPE"], check["env"]["VISION_MODE"]),
-                         ("262144", "2", "fp8", "dynamic"))
+        self.assertEqual((check["env"]["CTX"], check["env"]["MAX_RUNNING"], check["env"]["KV_TYPE"], check["env"]["VISION_MODE"]),
+                         ("262144", "0", "fp8", "dynamic"))
 
         # Once READY, GET / proxies natively to Basalt Web UI while GET /_console stays Control Console!
         warm_root = c.req(method="GET", path="/", auth=False)
@@ -370,10 +370,23 @@ class ProxyLifecycleTests(unittest.TestCase):
         self.assertEqual((cfg_post["applied"]["effort"], cfg_post["restart_required"]), ("max", False))
         self.assertEqual(json.loads(c.req(body={"model": MODEL_ID, "messages": [{"role": "user", "content": "hi"}]}).raw)["effort"], "max")
 
-        cold_toml = new_toml.replace("parallel = 2", "parallel = 3")
+        cold_toml = new_toml.replace("max_running = 0", "max_running = 3")
         cold_post = json.loads(c.req(path="/_control/config", body={"toml": cold_toml}).raw)
         self.assertTrue(cold_post["restart_required"])
-        self.assertIn("basalt.parallel", cold_post["cold_changed"])
+        self.assertIn("basalt.max_running", cold_post["cold_changed"])
+
+        # Basalt v0.7.0 endpoints: GET /v1/models/{id} (200 / 404) & POST /apply-template (model + effort rewrite)
+        m_ok = c.req(method="GET", path=f"/v1/models/{MODEL_ID}")
+        self.assertEqual((m_ok.status, json.loads(m_ok.raw)["id"]), (200, MODEL_ID))
+        m_404 = c.req(method="GET", path="/v1/models/no-such-model")
+        self.assertEqual((m_404.status, json.loads(m_404.raw)["error"]["code"]), (404, "model_not_found"))
+        tpl = c.req(
+            path="/apply-template",
+            body={"model": "gpt-4o", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        self.assertEqual(tpl.status, 200)
+        self.assertIn(f"model={MODEL_ID}", json.loads(tpl.raw)["prompt"])
+        self.assertIn("effort=high", json.loads(tpl.raw)["prompt"])
 
         # Native SSE event stream (GET /_control/events) pushes initial snapshot and live reload update
         sse_conn = http.client.HTTPConnection("127.0.0.1", c.port, timeout=5)
@@ -408,7 +421,7 @@ class ProxyLifecycleTests(unittest.TestCase):
         self.assertIn("basalt.effort = low", c.cli("config", "get", "effort").stdout)
         self.assertEqual(json.loads(c.req(body={"model": MODEL_ID, "messages": [{"role": "user", "content": "hi"}]}).raw)["effort"], "low")
         self.assertEqual(c.cli("config", "profile", "solo").returncode, 0)
-        self.assertIn("basalt.parallel = 1", c.cli("config", "get", "parallel").stdout)
+        self.assertIn("basalt.max_running = 1", c.cli("config", "get", "max_running").stdout)
 
         # /_control/clients returns live config bundles for all 5 clients including DeepSeek Harness
         clients_res = json.loads(c.req(method="GET", path="/_control/clients").raw)
@@ -458,11 +471,11 @@ class ProxyLifecycleTests(unittest.TestCase):
             f.write(b"\x89PNG\r\n\x1a\nfake")
         self.assertEqual(c.cli("ask", "--max", "--image", img, "describe", input_text="one word").stdout.strip(), "ok")
 
-        # Restart G4 in-place via `restart -d --no-notify` -> applies solo (parallel=1, exact lossless) AND syncs serve.lock!
+        # Restart G4 in-place via `restart -d --no-notify` -> applies solo (max_running=1, exact lossless) AND syncs serve.lock!
         r_rst = c.cli("restart", "-d", "--no-notify")
         self.assertEqual(r_rst.returncode, 0, r_rst.stdout + r_rst.stderr)
         boot_env2 = json.loads(read(c.res("boot_check.json")))["env"]
-        self.assertEqual(boot_env2["PARALLEL"], "1")
+        self.assertEqual(boot_env2["MAX_RUNNING"], "1")
         self.assertEqual(boot_env2["ROUTING_MODE"], "exact")
         # Regression check: subsequent `up -d` recognizes updated serve.lock cold_signature
         r_up2 = c.cli("up", "-d", "--no-notify")

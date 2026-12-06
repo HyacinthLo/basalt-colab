@@ -34,7 +34,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
     def test_manifest_and_vm_files_in_sync(self) -> None:
         m = manifest.load_manifest(self.p.vm_dir)
-        self.assertEqual(m.basalt_tag, "v0.6.2")
+        self.assertEqual(m.basalt_tag, "v0.7.0")
         self.assertEqual(m.pack_model_id, config.DEFAULT_MODEL_ALIAS)
         self.assertIsNotNone(m.pack("ud-iq1_m"))
         self.assertIsNotNone(m.pack("ud-iq2_xxs"))
@@ -46,7 +46,7 @@ class ConfigAndUnitTests(unittest.TestCase):
         cfg = config.Config()
         cfg.basalt.quant = "ud-iq2_xxs"
         cfg.basalt.max_context = 1048576
-        cfg.basalt.parallel = 3
+        cfg.basalt.max_running = 8
         cfg.basalt.kv = "fp16"
         cfg.basalt.effort = "high"
         cfg.basalt.uncensor_scale = 1.2
@@ -88,7 +88,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
         # Validation rejects out-of-range values
         bad = loaded.clone()
-        bad.basalt.parallel = 8
+        bad.basalt.max_running = 65
         with self.assertRaises(config.ConfigError):
             config.validate_config(bad)
 
@@ -245,7 +245,7 @@ class ConfigAndUnitTests(unittest.TestCase):
         cfg_path = self.tmp / "basalt_config.json"
         env = dict(
             os.environ,
-            PORT="18081", CTX="1048576", PARALLEL="2", KV_TYPE="fp8", VISION_MODE="dynamic",
+            PORT="18081", CTX="1048576", MAX_RUNNING="0", KV_TYPE="fp8", VISION_MODE="dynamic",
             SPEC_MAX="6", DRAFT_EXPERTS="32", VRAM_RESERVE="450", RAM_BUDGET="55", ANSWER_ROOM="0",
             ROUTING_MODE="exact", POOL_WORKERS="0", ENGRAM_CACHE_MIB="1024",
             MODEL_ALIAS=config.DEFAULT_MODEL_ALIAS, CONV_CACHE_MIB="32768", CONV_CACHE_DIR="/content/conv_cache",
@@ -258,6 +258,8 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(doc["version"], 2)
         m0 = doc["models"][0]
         self.assertNotIn("slot-full-context", m0)
+        self.assertNotIn("parallel", m0)
+        self.assertNotIn("max-running", m0)
         self.assertEqual((m0["max-context"], m0["kv"], m0["vision"], m0["temperature"], m0["top-p"]),
                          (1048576, "fp8", "dynamic", 0.7, 0.95))
         self.assertEqual((m0["answer-room"], m0["idle-unload"]), (0, 0))
@@ -273,12 +275,14 @@ class ConfigAndUnitTests(unittest.TestCase):
         doc_bal = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual((doc_bal["engine"]["route-prior"], doc_bal["engine"]["route-tail-skip"]), (0.1, 5))
         self.assertEqual(doc_bal["engine"]["pool-workers"], 12)
+        self.assertNotIn("max-running", doc_bal["models"][0])
 
-        # Solo lossless keeps parallel=1, vram-reserve=400, and zero lossy routing flags
-        env_solo = dict(env, ROUTING_MODE="exact", PARALLEL="1", VRAM_RESERVE="400")
+        # Solo lossless sets max-running=1, vram-reserve=400, and zero lossy routing flags
+        env_solo = dict(env, ROUTING_MODE="exact", MAX_RUNNING="1", VRAM_RESERVE="400")
         self.assertEqual(subprocess.run([sys.executable, "-c", m.group(1), str(cfg_path)], env=env_solo).returncode, 0)
         doc_s = json.loads(cfg_path.read_text(encoding="utf-8"))
-        self.assertEqual((doc_s["models"][0]["parallel"], doc_s["engine"]["vram-reserve-mib"]), (1, 400))
+        self.assertNotIn("parallel", doc_s["models"][0])
+        self.assertEqual((doc_s["models"][0]["max-running"], doc_s["engine"]["vram-reserve-mib"]), (1, 400))
         self.assertNotIn("route-prior", doc_s["engine"])
         self.assertNotIn("route-tail-skip", doc_s["engine"])
 
@@ -397,22 +401,24 @@ class ConfigAndUnitTests(unittest.TestCase):
 
     def test_profiles_and_pfetch_keepalive(self) -> None:
         cfg = config.Config()
-        self.assertEqual((cfg.basalt.parallel, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib, cfg.basalt.engram_cache_mib),
-                         (2, "exact", 450, 4096))
+        self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib, cfg.basalt.engram_cache_mib),
+                         (0, "exact", 450, 4096))
+        self.assertIn("262K×auto", cfg.describe_engine())
         self.assertIn("route exact", cfg.describe_engine())
         partial = config.parse_toml("[basalt]\nquant = 'ud-iq2_xxs'\n")
         self.assertEqual((partial.basalt.quant, partial.basalt.routing_mode, partial.basalt.vram_reserve_mib, partial.basalt.pool_workers),
                          ("ud-iq2_xxs", "exact", 450, 0))
         cfg.apply_profile("solo")
-        self.assertEqual((cfg.basalt.parallel, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (1, "exact", 400))
+        self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (1, "exact", 400))
+        self.assertIn("262K×1", cfg.describe_engine())
         # Legacy alias solo-fast maps to lossless solo
         cfg.apply_profile("balanced")
-        self.assertEqual((cfg.basalt.parallel, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (2, "balanced", 450))
+        self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (0, "balanced", 450))
         self.assertIn("route balanced (lossy)", cfg.describe_engine())
         cfg.apply_profile("solo-fast")
-        self.assertEqual((cfg.basalt.parallel, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (1, "exact", 400))
+        self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (1, "exact", 400))
         cfg.apply_profile("exact")
-        self.assertEqual((cfg.basalt.parallel, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (2, "exact", 450))
+        self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (0, "exact", 450))
         with self.assertRaises(config.ConfigError):
             cfg.apply_profile("unknown")
 
@@ -670,7 +676,7 @@ class ConfigAndUnitTests(unittest.TestCase):
             "basalt_ref": "main",
         })
         applied = ov.apply_to(cfg, manifest=m)
-        self.assertEqual((applied.basalt.parallel, applied.basalt.routing_mode, applied.basalt.vram_reserve_mib), (1, "exact", 400))
+        self.assertEqual((applied.basalt.max_running, applied.basalt.routing_mode, applied.basalt.vram_reserve_mib), (1, "exact", 400))
         self.assertEqual((applied.basalt.quant, applied.basalt.uncensor_scale, applied.basalt.ref), ("ud-iq2_xxs", 1.2, "main"))
         self.assertEqual(ov.resolve_wait_gpu(cfg), (True, 45.0))
         self.assertEqual(ov.to_dict()["quant"], "ud-iq2_xxs")

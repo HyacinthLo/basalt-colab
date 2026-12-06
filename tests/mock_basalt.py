@@ -1,4 +1,4 @@
-"""Mock Basalt v0.6.2 HTTP server for offline tests: /, /health, /status, /metrics, /v1/*."""
+"""Mock Basalt v0.7.0 HTTP server for offline tests: /, /health, /status, /metrics, /v1/*, /apply-template."""
 import json, os, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -47,9 +47,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(404, {"error": {"code": 404, "message": "not found", "type": "not_found_error"}})
 
     def do_POST(self):
+        path = self.path.split("?")[0]
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         if not self._authed():
             return self.send_json(401, {"error": {"code": 401, "message": "Invalid API Key", "type": "authentication_error"}})
+        if path in ("/load", "/v1/load"):
+            return self.send_json(200, {"status": "loaded", "model": body.get("model")})
+        if path == "/apply-template":
+            return self.send_json(200, {
+                "prompt": f"<prompt model={body.get('model')} effort={body.get('reasoning_effort')}>",
+            })
         effort = body.get("reasoning_effort")
         if effort is None and isinstance(body.get("reasoning"), dict):
             effort = body["reasoning"].get("effort")

@@ -88,15 +88,15 @@ basalt-colab restart                      # apply cold engine changes cleanly
 ### Hot Reload vs Cold Restart
 
 - **Hot (applied live, 0 downtime via `/_control/reload`):** `colab.idle_min`, `colab.max_hours`, `colab.wait_gpu`, `colab.wait_gpu_min`, `colab.orphan_boot_s`, `proxy.strict_model`, `basalt.effort`.
-- **Cold (applied on next `up` / `restart`):** All engine-level `basalt.*` fields (`quant`, `pack_url`, `ref`, `max_context`, `parallel`, `kv`, `vision`, `spec`, `draft_experts`, `routing_mode`, `engram_cache_mib`, `conv_cache_mib`, `vram_reserve_mib`, `resident_budget_gib`, `answer_room`, `uncensor*`, `workers`, `sampling.*`).
+- **Cold (applied on next `up` / `restart`):** All engine-level `basalt.*` fields (`quant`, `pack_url`, `ref`, `max_context`, `max_running`, `kv`, `vision`, `spec`, `draft_experts`, `routing_mode`, `engram_cache_mib`, `conv_cache_mib`, `vram_reserve_mib`, `resident_budget_gib`, `answer_room`, `uncensor*`, `workers`, `sampling.*`).
 
 ### Performance Profiles
 
-| Profile | `parallel` | `routing_mode` | `vram_reserve_mib` | Best For |
+| Profile | `max_running` | `routing_mode` | `vram_reserve_mib` | Best For |
 | --- | :---: | :---: | :---: | --- |
-| **`exact`** *(default)* | `2` | `exact` *(lossless)* | `450` | Daily coding & 2-stream agent workflows |
+| **`exact`** *(default)* | `0` *(auto, up to 64)* | `exact` *(lossless)* | `450` | Daily coding & elastic multi-stream agent workflows |
 | **`solo`** | `1` | `exact` *(lossless)* | `400` | Single-user max VRAM resident experts, 100% lossless |
-| **`balanced`** *(opt-in lossy)* | `2` | `balanced` | `450` | Higher speed when minor expert-tail approximation is acceptable |
+| **`balanced`** *(opt-in lossy)* | `0` *(auto, up to 64)* | `balanced` | `450` | Higher speed (including batched windows in `v0.7.0`) when minor expert-tail approximation is acceptable |
 
 ### High-Value Tuning Notes
 

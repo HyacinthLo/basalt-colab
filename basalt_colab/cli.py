@@ -91,16 +91,16 @@ from basalt_colab.term import (
 )
 from basalt_colab.usage import UsageLedger
 
-USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash on Google Colab G4 via Basalt v0.6.2
+USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash on Google Colab G4 via Basalt v0.7.0
 
 usage: basalt-colab COMMAND [options]
   up [opts]                            start G4 (~1.5-2 min), print endpoints & live status
      -d, --detach, --no-watch          return immediately after G4 is ready (skip watch view)
      --quant Q                         ud-iq1_m (default, 100% RAM) | ud-iq2_xxs (-13% KLD) | ud-q2_k_xl | custom
      --pack-url URL                    override .basalt URL (required for ud-q2_k_xl / custom)
-     --profile P                       exact (default: 2 slots, lossless) | solo (1 slot, lossless) | balanced (opt-in lossy)
+     --profile P                       exact (default: elastic auto, lossless) | solo (1 slot, lossless) | balanced (opt-in lossy)
      --routing-mode M                  exact (default, lossless) | balanced (opt-in lossy: route-prior 0.1 + tail-skip 5)
-     --parallel N                      concurrent slots (1-4; default 2)
+     --max-running N                   max concurrent slots (0=auto elastic pool up to 64; default 0)
      --uncensor-scale S                refusal-removal multiplier (0.0=off, 1.0=default, 1.15-1.25=stronger)
      --wait-gpu [MIN]                  retry G4 allocation (default 120m; 0 = unlimited; fail-fast on auth/quota errors)
      --no-notify                       disable terminal bell on ready/failure
@@ -483,7 +483,9 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
     else:
         new.basalt.pack_url = ""
     new.basalt.max_context = pick("Context/slot", "32K..1M (shared KV pool)", short_context(cfg.basalt.max_context), context_value)
-    new.basalt.parallel = int(pick("Parallel", "1-4 concurrent slots", cfg.basalt.parallel, lambda t: int(t) if t.isdigit() and 1 <= int(t) <= 4 else None))
+    new.basalt.max_running = int(
+        pick("Max running", "0=auto (up to 64) or 1..64 slots", cfg.basalt.max_running, lambda t: int(t) if t.isdigit() and 0 <= int(t) <= 64 else None)
+    )
     new.basalt.routing_mode = pick("Routing", "exact (lossless) | balanced (lossy)", cfg.basalt.routing_mode, routing_mode_value)
     new.basalt.kv = pick("KV precision", "fp8 (0.97G@1M) or fp16", cfg.basalt.kv, lambda t: t.lower() if t.lower() in ("fp8", "fp16") else None)
     new.basalt.answer_room = pick("Answer room", "auto (anti-trunc) or 0..65536", cfg.basalt.answer_room, answer_room_value)
@@ -1170,7 +1172,7 @@ def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--pack-url", dest="pack_url", help="override .basalt URL (required for ud-q2_k_xl / custom)")
     p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")
     p.add_argument("--routing-mode", dest="routing_mode", help="exact (default, lossless) | balanced (opt-in lossy)")
-    p.add_argument("--parallel", type=int, help="concurrent slots (1-4)")
+    p.add_argument("--max-running", dest="max_running", type=int, help="max concurrent slots (0=auto, 1-64)")
     p.add_argument("--uncensor-scale", dest="uncensor_scale", type=float, help="refusal-removal multiplier (0.0-2.0)")
     p.add_argument(
         "--wait-gpu",
@@ -1309,7 +1311,7 @@ def main(argv: list[str] | None = None) -> None:
                 uncensor_scale=ns.uncensor_scale,
                 profile=ns.profile,
                 routing_mode=ns.routing_mode,
-                parallel=ns.parallel,
+                max_running=ns.max_running,
             )
             cmd_up(
                 paths,

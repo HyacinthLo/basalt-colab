@@ -418,7 +418,7 @@ def plan_storage(backbone_bytes, engram_bytes, ram_total_gib, disk_free_gib, vra
         # Stage 1 Micro-Wave: 0 bytes backbone on SSD! Base non-expert sections (~10 GiB) + ~20 GiB active micro-wave
         # live in /mnt/ram/model.basalt (peak RAM <= ~141 GiB), so sparse Engram SSD tail starts in parallel at t=2s.
         # Decouple Engram split estimate from the resident-budget-gib cap: expert_tier.cpp only allocates the actual
-        # non-VRAM experts, so a generous cap prevents artificial file spill under fp16 KV or parallel=4 while
+        # non-VRAM experts, so a generous cap prevents artificial file spill under fp16 KV or high max_running while
         # post-/load --finalize-engram sizes the RAM window from real MemAvailable.
         model_path = '/mnt/ram/model.basalt'
         punch_file = '/mnt/ram/model.basalt'

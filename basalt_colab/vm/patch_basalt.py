@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Surgical Colab G4 patches for jesdga95/basalt v0.6.2 (BASALT_COLAB_PATCH).
+"""Surgical Colab G4 patches for jesdga95/basalt v0.7.0 (BASALT_COLAB_PATCH).
 
 Note: Basalt v0.6.0 upstreamed O_DIRECT->EINVAL tmpfs fallback (#835) and alloc_ram
 MADV_HUGEPAGE (#834). Remaining patches enable zero-SSD-expert ~95s boot, Stage 1
@@ -779,12 +779,14 @@ def main():
             ),
             (
                 '''    m.file.close();
-    m.mapped.reset();''',
+    {
+        std::lock_guard<std::mutex> rlk(m.ram_mu);''',
                 '''    m.unmap_windows();
     m.lazy_pending = false;
     m.cache.skip_ranges.clear();
     m.file.close();
-    m.mapped.reset();''',
+    {
+        std::lock_guard<std::mutex> rlk(m.ram_mu);''',
             ),
             (
                 '''bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(); }''',
@@ -861,35 +863,36 @@ def main():
         'BASALT_COLAB_RAM_PARALLEL_PIN',
         [
             (
-                '''    std::vector<RamPin> pins(spans.size());
-    uint64_t pinned = 0;
-    for (size_t i = 0; i < spans.size(); ++i) {
-        if (spans[i] == nullptr) continue;
-        const uint64_t padded = ram_padded(bytes[i]);
-        const bool room = !limited || (pinned <= budget && padded <= budget - pinned);
-        if constexpr (platform::kBoundHostRegistration) {
-            // DXGI usage can lag registration. Also charge each span against the initial allowance.
-            const uint64_t remaining = limited ? (budget > pinned ? budget - pinned : 0) : ~uint64_t(0);
-            pins[i] = pin_ram_bounded(spans[i], padded, bytes[i], {}, mapped, nullptr, remaining);
-        } else {
+                '''    } else {
+        uint64_t total = 0;
+        for (size_t i = 0; i < n; ++i)
+            if (spans[i] != nullptr) total += ram_padded(bytes[i]);
+        const bool limited = known && budget < total;
+        for (size_t i = 0; i < n; ++i) {
+            if (spans[i] == nullptr) continue;
+            const uint64_t padded = ram_padded(bytes[i]);
+            const bool room = !limited || (pinned <= budget && padded <= budget - pinned);
             pins[i] = pin_ram(spans[i], room ? padded : 0, bytes[i], {}, mapped);
+            pinned += pins[i].registered_bytes;
         }
-        pinned += pins[i].registered_bytes;
     }
     return pins;''',
-                '''    // BASALT_COLAB_RAM_PARALLEL_PIN: parallelize cudaHostRegister across 4 threads when unlimited
-    std::vector<RamPin> pins(spans.size());
-    if constexpr (!platform::kBoundHostRegistration) {
-        if (!limited && spans.size() >= 4) {
+                '''    } else {
+        uint64_t total = 0;
+        for (size_t i = 0; i < n; ++i)
+            if (spans[i] != nullptr) total += ram_padded(bytes[i]);
+        const bool limited = known && budget < total;
+        // BASALT_COLAB_RAM_PARALLEL_PIN: parallelize cudaHostRegister across 4 threads when unlimited
+        if (!limited && n >= 4) {
             int cur_dev = 0;
             if (cudaGetDevice(&cur_dev) != cudaSuccess) { (void) cudaGetLastError(); cur_dev = 0; }
             std::atomic<size_t> next{0};
-            const size_t nw = std::min<size_t>(4, spans.size());
+            const size_t nw = std::min<size_t>(4, n);
             auto worker = [&] {
                 (void) cudaSetDevice(cur_dev);
                 for (;;) {
                     const size_t i = next.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= spans.size()) break;
+                    if (i >= n) break;
                     if (spans[i] == nullptr) continue;
                     pins[i] = pin_ram(spans[i], ram_padded(bytes[i]), bytes[i], {}, mapped);
                 }
@@ -901,20 +904,13 @@ def main():
             for (auto& t : threads) t.join();
             return pins;
         }
-    }
-    uint64_t pinned = 0;
-    for (size_t i = 0; i < spans.size(); ++i) {
-        if (spans[i] == nullptr) continue;
-        const uint64_t padded = ram_padded(bytes[i]);
-        const bool room = !limited || (pinned <= budget && padded <= budget - pinned);
-        if constexpr (platform::kBoundHostRegistration) {
-            // DXGI usage can lag registration. Also charge each span against the initial allowance.
-            const uint64_t remaining = limited ? (budget > pinned ? budget - pinned : 0) : ~uint64_t(0);
-            pins[i] = pin_ram_bounded(spans[i], padded, bytes[i], {}, mapped, nullptr, remaining);
-        } else {
+        for (size_t i = 0; i < n; ++i) {
+            if (spans[i] == nullptr) continue;
+            const uint64_t padded = ram_padded(bytes[i]);
+            const bool room = !limited || (pinned <= budget && padded <= budget - pinned);
             pins[i] = pin_ram(spans[i], room ? padded : 0, bytes[i], {}, mapped);
+            pinned += pins[i].registered_bytes;
         }
-        pinned += pins[i].registered_bytes;
     }
     return pins;''',
             ),

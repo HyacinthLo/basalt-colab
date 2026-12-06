@@ -1,6 +1,6 @@
 #!/bin/bash
-# Starts basalt serve detached on $PORT (18081) with native Basalt v0.6.2 v2 schema:
-#   - native shared KV pool (v0.6.0 #808: CTX is per-slot context, up to 1,048,576; slot-full-context removed)
+# Starts basalt serve detached on $PORT (18081) with native Basalt v0.7.0 v2 schema:
+#   - native shared KV pool (elastic slots up to 64 via optional max-running; CTX is per-slot context up to 1,048,576)
 #   - elastic FP8/FP16 KV, Dynamic Vision, 32 GiB Disk Conversation Cache, optional sampling defaults
 set -uo pipefail
 S=/content/src/basalt
@@ -9,7 +9,7 @@ BIN="$S/bin/basalt"
 [ -x "$BIN" ] || BIN="$S/build/bin/basalt"
 export PORT=${PORT:-18081}
 export CTX=${CTX:-262144}
-export PARALLEL=${PARALLEL:-2}
+export MAX_RUNNING=${MAX_RUNNING:-0}
 export KV_TYPE=${KV_TYPE:-fp8}
 export VISION_MODE=${VISION_MODE:-dynamic}
 export SPEC_MAX=${SPEC_MAX:-6}
@@ -33,19 +33,21 @@ python3 - "$R/basalt_config.json" <<'EOF'
 import json, os, sys
 ar = os.environ["ANSWER_ROOM"]
 spec = int(os.environ["SPEC_MAX"])
+max_running = int(os.environ.get("MAX_RUNNING", "0"))
 model = {
     "model": os.environ["MODEL_PATH"],
     "alias": os.environ["MODEL_ALIAS"],
     "gpu": "0",
     "max-context": int(os.environ["CTX"]),
     "kv": os.environ["KV_TYPE"],
-    "parallel": int(os.environ["PARALLEL"]),
     "vision": os.environ["VISION_MODE"],
     "spec": spec,
     "draft-experts": int(os.environ["DRAFT_EXPERTS"]) if spec > 0 else 0,
     "answer-room": int(ar) if ar.isdigit() else ar,
     "idle-unload": 0,
 }
+if max_running > 0:
+    model["max-running"] = max_running
 sampling_raw = os.environ.get("BASALT_SAMPLING_JSON", "").strip()
 if sampling_raw:
     for k, v in json.loads(sampling_raw).items():

@@ -92,7 +92,7 @@ def rewrite_request(body: bytes, cfg: Config, path: str = "/v1/chat/completions"
         changed = True
 
     # Normalize compatibility effort aliases (e.g. Codex default "medium" -> "high") so Basalt DS4.1 never 500s.
-    if path == "/v1/chat/completions":
+    if path in ("/v1/chat/completions", "/apply-template"):
         if "reasoning_effort" in req:
             norm = _normalize_effort(req["reasoning_effort"])
             if norm != req["reasoning_effort"]:
@@ -123,7 +123,7 @@ def rewrite_request(body: bytes, cfg: Config, path: str = "/v1/chat/completions"
     # only inject when the user explicitly configured a non-default effort (e.g. "low", "50", "max").
     effort = str(cfg.basalt.effort).strip().lower()
     if effort != "high":
-        if path == "/v1/chat/completions" and req.get("reasoning_effort") is None:
+        if path in ("/v1/chat/completions", "/apply-template") and req.get("reasoning_effort") is None:
             req["reasoning_effort"] = effort
             changed = True
         elif path == "/v1/responses":
@@ -354,9 +354,28 @@ class Handler(BaseHTTPRequestHandler):
             if self.authed():
                 self.send_json(200, self.models_payload())
             return
-        if body and path in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses"):
+        if (path.startswith("/v1/models/") or path.startswith("/models/")) and body is None:
+            if self.authed():
+                req_id = urllib.parse.unquote(path.split("/models/", 1)[1]).strip("/")
+                entry = self.models_payload()["data"][0]
+                if req_id == entry["id"]:
+                    self.send_json(200, entry)
+                else:
+                    self.send_json(404, {
+                        "error": {
+                            "type": "invalid_request_error",
+                            "param": None,
+                            "message": f"The model '{req_id}' does not exist",
+                            "code": "model_not_found",
+                        },
+                    })
+            return
+        if body and path in (
+            "/v1/chat/completions", "/v1/completions", "/v1/messages",
+            "/v1/messages/count_tokens", "/v1/responses", "/apply-template",
+        ):
             body = rewrite_request(body, mgr.cfg, path)
-        if body is not None and path.startswith("/v1/"):
+        if body is not None and (path.startswith("/v1/") or path == "/apply-template"):
             if self.authed():
                 t0 = time.time()
                 self.held(body)

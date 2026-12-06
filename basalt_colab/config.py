@@ -56,9 +56,9 @@ ROUTING_MODE_FLAGS: dict[str, dict[str, Any]] = {
     "balanced": {"route-prior": 0.1, "route-tail-skip": 5},
 }
 PERFORMANCE_PROFILES: dict[str, dict[str, Any]] = {
-    "exact": {"parallel": 2, "routing_mode": "exact", "vram_reserve_mib": 450},
-    "solo": {"parallel": 1, "routing_mode": "exact", "vram_reserve_mib": 400},
-    "balanced": {"parallel": 2, "routing_mode": "balanced", "vram_reserve_mib": 450},
+    "exact": {"max_running": 0, "routing_mode": "exact", "vram_reserve_mib": 450},
+    "solo": {"max_running": 1, "routing_mode": "exact", "vram_reserve_mib": 400},
+    "balanced": {"max_running": 0, "routing_mode": "balanced", "vram_reserve_mib": 450},
 }
 HOT_FIELDS = frozenset({
     "colab.idle_min",
@@ -205,7 +205,7 @@ class BasaltConfig:
     ref: str = ""
     model_alias: str = ""
     max_context: int = 262144
-    parallel: int = 2
+    max_running: int = 0
     kv: str = "fp8"
     vision: str = "dynamic"
     spec: int = 6
@@ -266,8 +266,9 @@ class Config:
     def describe_engine(self) -> str:
         ref = f"ref={self.basalt.ref} · " if self.basalt.ref else ""
         rt = " · route exact" if self.basalt.routing_mode == "exact" else f" · route {self.basalt.routing_mode} (lossy)"
+        slots = "auto" if self.basalt.max_running == 0 else str(self.basalt.max_running)
         return (
-            f"{ref}{self.basalt.quant.upper()} · {short_context(self.basalt.max_context)}×{self.basalt.parallel} "
+            f"{ref}{self.basalt.quant.upper()} · {short_context(self.basalt.max_context)}×{slots} "
             f"{self.basalt.kv.upper()} KV · vision {self.basalt.vision}{rt}"
         )
 
@@ -297,7 +298,7 @@ class Config:
             "ref": b.ref,
             "model_alias": b.effective_model_alias,
             "max_context": b.max_context,
-            "parallel": b.parallel,
+            "max_running": b.max_running,
             "kv": b.kv,
             "vision": b.vision,
             "spec": b.spec,
@@ -328,7 +329,7 @@ class Config:
             "MODEL_QUANT": b.quant,
             "MODEL_ALIAS": b.effective_model_alias,
             "CTX": str(b.max_context),
-            "PARALLEL": str(b.parallel),
+            "MAX_RUNNING": str(b.max_running),
             "KV_TYPE": b.kv,
             "VISION_MODE": b.vision,
             "SPEC_MAX": str(b.spec),
@@ -422,7 +423,7 @@ class Config:
             ref=str(b_raw.get("ref", db.ref)).strip(),
             model_alias=str(b_raw.get("model_alias", db.model_alias)).strip(),
             max_context=ctx_parsed,
-            parallel=int(b_raw.get("parallel", db.parallel)),
+            max_running=int(b_raw.get("max_running", db.max_running)),
             kv=str(b_raw.get("kv", db.kv)).strip().lower(),
             vision=str(b_raw.get("vision", db.vision)).strip().lower(),
             spec=int(b_raw.get("spec", db.spec)),
@@ -502,8 +503,8 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError(f"invalid basalt.ref: {b.ref!r}")
     if not (4096 <= b.max_context <= 1048576):
         raise ConfigError("basalt.max_context must be 4096..1048576")
-    if not (1 <= b.parallel <= 4):
-        raise ConfigError("basalt.parallel must be 1..4")
+    if not (0 <= b.max_running <= 64):
+        raise ConfigError("basalt.max_running must be 0 (auto) or 1..64")
     if b.kv not in ("fp8", "fp16"):
         raise ConfigError(f"basalt.kv must be 'fp8' or 'fp16', got {b.kv!r}")
     if b.vision not in ("dynamic", "off"):
@@ -576,8 +577,8 @@ def apply_env_overrides(cfg: Config) -> Config:
         if parsed is None:
             raise ConfigError(f"invalid BASALT_COLAB_MAX_CONTEXT: {env['BASALT_COLAB_MAX_CONTEXT']!r}")
         c.basalt.max_context = parsed
-    if env.get("BASALT_COLAB_PARALLEL"):
-        c.basalt.parallel = int(env["BASALT_COLAB_PARALLEL"])
+    if env.get("BASALT_COLAB_MAX_RUNNING"):
+        c.basalt.max_running = int(env["BASALT_COLAB_MAX_RUNNING"])
     if env.get("BASALT_COLAB_KV"):
         c.basalt.kv = env["BASALT_COLAB_KV"].strip().lower()
     if env.get("BASALT_COLAB_VISION"):
@@ -630,7 +631,7 @@ def dump_toml(cfg: Config) -> str:
     """Serializes Config to a clean, human-readable TOML document."""
     c, p, b, s = cfg.colab, cfg.proxy, cfg.basalt, cfg.basalt.sampling
     lines = [
-        "# basalt-colab configuration (Basalt v0.6.2 + DeepSeek-V4.1-Flash on Colab G4)",
+        "# basalt-colab configuration (Basalt v0.7.0 + DeepSeek-V4.1-Flash on Colab G4)",
         "",
         "[colab]",
         f"session = {_toml_val(c.session)}",
@@ -652,7 +653,7 @@ def dump_toml(cfg: Config) -> str:
         f"ref = {_toml_val(b.ref)}",
         f"model_alias = {_toml_val(b.model_alias)}",
         f"max_context = {_toml_val(b.max_context)}",
-        f"parallel = {_toml_val(b.parallel)}",
+        f"max_running = {_toml_val(b.max_running)}",
         f"kv = {_toml_val(b.kv)}",
         f"vision = {_toml_val(b.vision)}",
         f"spec = {_toml_val(b.spec)}",
@@ -772,7 +773,7 @@ class BootOverrides:
     uncensor_scale: float | None = None
     profile: str | None = None
     routing_mode: str | None = None
-    parallel: int | None = None
+    max_running: int | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> BootOverrides:
@@ -782,7 +783,7 @@ class BootOverrides:
             wg = None if raw.get("wait_gpu") is None else _parse_bool(raw["wait_gpu"])
             wgm = None if raw.get("wait_gpu_min") is None else float(raw["wait_gpu_min"])
             us = None if raw.get("uncensor_scale") is None else float(raw["uncensor_scale"])
-            par = None if raw.get("parallel") is None else int(raw["parallel"])
+            mr = None if raw.get("max_running") is None else int(raw["max_running"])
         except (TypeError, ValueError) as e:
             raise ConfigError(f"invalid boot override value: {e}") from e
         return cls(
@@ -794,13 +795,13 @@ class BootOverrides:
             uncensor_scale=us,
             profile=None if raw.get("profile") is None else str(raw["profile"]).strip(),
             routing_mode=None if raw.get("routing_mode") is None else str(raw["routing_mode"]).strip(),
-            parallel=par,
+            max_running=mr,
         )
 
     def to_dict(self) -> dict[str, Any]:
         fields = (
             "wait_gpu", "wait_gpu_min", "basalt_ref", "quant", "pack_url",
-            "uncensor_scale", "profile", "routing_mode", "parallel",
+            "uncensor_scale", "profile", "routing_mode", "max_running",
         )
         return {k: getattr(self, k) for k in fields if getattr(self, k) is not None}
 
@@ -834,8 +835,8 @@ class BootOverrides:
             if not rt:
                 raise ConfigError(f"invalid --routing-mode {self.routing_mode!r} (expected exact or balanced)")
             want.basalt.routing_mode = rt
-        if self.parallel is not None:
-            want.basalt.parallel = int(self.parallel)
+        if self.max_running is not None:
+            want.basalt.max_running = int(self.max_running)
         if self.wait_gpu_min is not None and not (0.0 <= self.wait_gpu_min <= 1440.0):
             raise ConfigError("wait_gpu_min must be 0 (unlimited) or 0.1..1440")
         validate_config(want)

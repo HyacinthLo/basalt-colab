@@ -979,7 +979,7 @@ class Manager:
                 "quant": self.cfg.basalt.quant,
                 "max_context": self.cfg.basalt.max_context,
                 "vision": self.cfg.basalt.vision,
-                "parallel": self.cfg.basalt.parallel,
+                "max_running": self.cfg.basalt.max_running,
                 "routing_mode": self.cfg.basalt.routing_mode,
                 "answer_room": self.cfg.basalt.answer_room,
                 "vram_reserve_mib": self.cfg.basalt.vram_reserve_mib,
