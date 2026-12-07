@@ -160,7 +160,10 @@ def vmx(session: str, cmd: str, timeout: int = 100) -> tuple[int, str]:
 
 
 def parse_colab_version(text: str) -> str | None:
-    m = re.search(r"(?:Version:\s*)?(\d+\.\d+\.\d+(?:[a-zA-Z0-9._+-]*)?)", text)
+    m = re.search(r"(?im)^\s*Version:\s*(\d+\.\d+\.\d+(?:[a-zA-Z0-9._+-]*)?)", text)
+    if m:
+        return m.group(1)
+    m = re.search(r"(\d+\.\d+\.\d+(?:[a-zA-Z0-9._+-]*)?)", text)
     return m.group(1) if m else None
 
 

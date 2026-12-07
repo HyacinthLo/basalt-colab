@@ -33,7 +33,7 @@ class Manifest:
     g4_cu_per_hour: float
     estimated_speed_tok_s: float
     packs: dict[str, PackSpec] = field(default_factory=dict)
-    colab_cli_supported: tuple[str, ...] = ("0.7.5", "0.7.6", "0.8.0")
+    colab_cli_supported: tuple[str, ...] = ("0.7.5", "0.7.6", "0.8.0", "0.8.1")
 
     def pack(self, quant: str) -> PackSpec | None:
         return self.packs.get(quant.strip().lower())
@@ -61,7 +61,7 @@ def load_manifest(vm_dir: Path) -> Manifest:
             estimated_speed_tok_s=float(info.get("estimated_speed_tok_s", raw.get("estimated_speed_tok_s", 160.4))),
             description=str(info.get("description", "")),
         )
-    colab_cli = raw.get("colab_cli", "google-colab-cli==0.8.0")
+    colab_cli = raw.get("colab_cli", "google-colab-cli==0.8.1")
     raw_supported = raw.get("colab_cli_supported")
     if isinstance(raw_supported, list) and raw_supported:
         supported = tuple(str(v).strip() for v in raw_supported if str(v).strip())

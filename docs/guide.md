@@ -126,10 +126,10 @@ When D-Bus SecretService is unavailable, `basalt-colab` automatically injects [`
 
 ### `google-colab-cli` Version or Python 3.11 Installer
 
-`google-colab-cli==0.8.0` requires Python ≥ 3.12 internally. On Python 3.11 hosts, `basalt-colab setup` prefers `uv` so `colab` gets an isolated Python 3.12 tool environment. To pin manually:
+`google-colab-cli==0.8.1` requires Python ≥ 3.12 internally. On Python 3.11 hosts, `basalt-colab setup` prefers `uv` so `colab` gets an isolated Python 3.12 tool environment. To pin manually:
 
 ```bash
-uv tool install --force google-colab-cli==0.8.0
+uv tool install --force google-colab-cli==0.8.1
 basalt-colab doctor
 ```
 

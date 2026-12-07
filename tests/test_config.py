@@ -709,18 +709,40 @@ class ConfigAndUnitTests(unittest.TestCase):
 
         m = manifest.load_manifest(self.p.vm_dir)
         pinned = m.colab_cli_pinned_version()
-        self.assertEqual(pinned, "0.8.0")
+        self.assertEqual(pinned, "0.8.1")
         self.assertIn(pinned, m.colab_cli_supported)
         self.assertTrue(m.is_colab_cli_supported("0.7.5"))
         self.assertTrue(m.is_colab_cli_supported("0.7.6"))
         self.assertTrue(m.is_colab_cli_supported("0.8.0"))
+        self.assertTrue(m.is_colab_cli_supported("0.8.1"))
         self.assertFalse(m.is_colab_cli_supported("0.9.0"))
         self.assertFalse(m.is_colab_cli_supported(None))
 
         self.assertEqual(colab.parse_colab_version("Version: 0.7.5\n"), "0.7.5")
-        self.assertEqual(colab.parse_colab_version("Version: 0.8.0"), "0.8.0")
+        self.assertEqual(colab.parse_colab_version("Version: 0.8.1"), "0.8.1")
+        self.assertEqual(
+            colab.parse_colab_version("[colab] Notice: upgrade to 0.9.0 soon\nVersion: 0.8.1\n"),
+            "0.8.1",
+        )
         self.assertEqual(colab.parse_colab_version("1.0.0rc1"), "1.0.0rc1")
         self.assertIsNone(colab.parse_colab_version("no version here"))
+
+        # Verify google-colab-cli 0.8.1 (#308) actionable assign error strings map to the right retry classes
+        from basalt_colab import lifecycle
+
+        msg_timeout = "[colab] Allocation request for G4 GPU timed out. Run `colab sessions` to check..."
+        msg_502 = "[colab] Backend returned HTTP 502 while allocating G4 GPU. Otherwise, capacity..."
+        msg_503 = "[colab] Backend returned HTTP 503 while allocating G4 GPU. Otherwise, capacity..."
+        msg_412 = "[colab] Allocation refused (precondition failed). Run `colab stop` to free up a session."
+        msg_400 = "[colab] Backend rejected accelerator 'G4'. You may not have quota or entitlement."
+        self.assertTrue(lifecycle.UNCERTAIN_ALLOC_ERR_RE.search(msg_timeout))
+        self.assertTrue(lifecycle.UNCERTAIN_ALLOC_ERR_RE.search(msg_502))
+        self.assertFalse(lifecycle.UNCERTAIN_ALLOC_ERR_RE.search(msg_503))
+        self.assertFalse(lifecycle.PERMANENT_ALLOC_ERR_RE.search(msg_503))
+        self.assertFalse(lifecycle.RATE_LIMIT_ALLOC_ERR_RE.search(msg_503))
+        self.assertTrue(lifecycle.RATE_LIMIT_ALLOC_ERR_RE.search(msg_412))
+        self.assertTrue(lifecycle.PRECONDITION_ALLOC_ERR_RE.search(msg_412))
+        self.assertTrue(lifecycle.PERMANENT_ALLOC_ERR_RE.search(msg_400))
 
         # Prepare minimal credentials so doctor checks pass aside from what we test
         self.p.ensure_dirs()

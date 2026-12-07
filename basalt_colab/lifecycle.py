@@ -648,10 +648,11 @@ class Manager:
                         break
                     new_orphans = sorted(orphans_now - known_orphans)
                     if new_orphans:
+                        ep_hint = f"`colab stop -s {new_orphans[0]}`" if len(new_orphans) == 1 else "`colab sessions` / `colab stop -s <endpoint>`"
                         raise StartError(
                             "Colab allocation timed out or failed after provisioning an unmanaged orphan runtime "
                             f"[?] {', '.join(new_orphans)} (aborting to avoid leaking compute units; "
-                            "check `colab sessions` or terminate it in https://colab.research.google.com/)"
+                            f"check `colab sessions`, stop via {ep_hint}, or terminate it in https://colab.research.google.com/)"
                         )
                     if is_precond and named_now:
                         self.logger.log(

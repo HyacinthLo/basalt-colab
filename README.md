@@ -38,7 +38,7 @@ git clone https://github.com/HyacinthLo/basalt-colab.git && cd basalt-colab
 pip install --no-deps --no-build-isolation -e .
 ```
 
-Start your G4 endpoint (first run automatically installs `google-colab-cli==0.8.0` and walks through Google OAuth):
+Start your G4 endpoint (first run automatically installs `google-colab-cli==0.8.1` and walks through Google OAuth):
 
 ```bash
 basalt-colab up                     # default UD-IQ1_M (~95–108s boot, 150–193 tok/s)
