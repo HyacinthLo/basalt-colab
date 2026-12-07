@@ -79,6 +79,18 @@ UNCERTAIN_ALLOC_ERR_RE = re.compile(
 SERVER_HOLD_THRESHOLD_S = 25.0
 
 
+def brief_alloc_error(out: str, limit: int = 240) -> str:
+    """Condenses `colab new` output without chopping the leading HTTP status on `[colab]` messages."""
+    clean = " ".join(re.sub(r"[╭╮╰╯─│]+", " ", out).split())
+    if len(clean) <= limit:
+        return clean
+    idx = clean.rfind("[colab]")
+    if idx != -1:
+        tail = clean[idx:]
+        return tail if len(tail) <= limit else tail[: limit - 1].rstrip() + "…"
+    return clean[-limit:]
+
+
 def alloc_retry_delay(
     attempt: int,
     attempt_dt: float,
@@ -379,11 +391,13 @@ class Manager:
                         return None
                     if mine is not None and mine in self.errors:
                         return self.errors[mine]
-                    if mine is None and self.state in (VmState.OFF, VmState.STOPPING) and time.time() < self.fail_until:
+                    if not explicit and mine is None and self.state in (VmState.OFF, VmState.STOPPING) and time.time() < self.fail_until:
                         return self.fail_msg
                     if self.state is VmState.OFF:
                         if self.closing:
                             return "proxy is shutting down"
+                        if explicit:
+                            self.fail_until = 0.0
                         self._overrides = overrides or BootOverrides()
                         self._begin(True, explicit=explicit)
                     if self.state is VmState.STARTING:
@@ -634,7 +648,7 @@ class Manager:
             consecutive_rl = consecutive_rl + 1 if rate_limited else 0
             self.logger.log(
                 f"allocation attempt {attempt} failed in {attempt_dt:.1f}s"
-                f"{f' (rate-limit cooldown #{consecutive_rl})' if rate_limited else ''}: {out.strip()[-300:]}"
+                f"{f' (rate-limit cooldown #{consecutive_rl})' if rate_limited else ''}: {brief_alloc_error(out, 360)}"
             )
             self._check_stop()
             if is_uncertain or is_precond:
@@ -667,7 +681,7 @@ class Manager:
             hit_attempts = max_attempts is not None and attempt >= max_attempts
             hit_deadline = deadline is not None and time.time() >= deadline
             if is_permanent or hit_attempts or hit_deadline:
-                brief = " ".join(re.sub(r"[╭╮╰╯─│]+", " ", out).split())[-200:]
+                brief = brief_alloc_error(out, 240)
                 raise StartError("no G4 GPU from Colab (none free, or plan has no compute units): " + brief)
             wait_s = alloc_retry_delay(
                 attempt,

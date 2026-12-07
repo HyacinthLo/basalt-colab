@@ -744,6 +744,17 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertTrue(lifecycle.PRECONDITION_ALLOC_ERR_RE.search(msg_412))
         self.assertTrue(lifecycle.PERMANENT_ALLOC_ERR_RE.search(msg_400))
 
+        long_503 = (
+            "[colab] Creating runtime...\n"
+            "[colab] Backend returned HTTP 503 while allocating G4. If this is a newly entitled or "
+            "first-time Colab account, open https://colab.research.google.com/ once in a browser to "
+            "accept the Colab Terms of Service. Otherwise, capacity for this runtime may be "
+            "temporarily unavailable; wait and retry, try another accelerator, or check `colab sessions`."
+        )
+        brief = lifecycle.brief_alloc_error(long_503, 180)
+        self.assertTrue(brief.startswith("[colab] Backend returned HTTP 503 while allocating G4."), brief)
+        self.assertLessEqual(len(brief), 180)
+
         # Prepare minimal credentials so doctor checks pass aside from what we test
         self.p.ensure_dirs()
         self.p.key_file.write_text("sk-test\n", encoding="utf-8")
