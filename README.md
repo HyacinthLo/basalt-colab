@@ -2,12 +2,12 @@
 
 <h1>basalt-colab</h1>
 
-<p>Run uncensored <b>DeepSeek-V4.1-Flash</b> on a single Google Colab G4 (Blackwell 96 GB), powered by <a href="https://github.com/jesdga95/basalt">Basalt v0.7.0</a>.<br>
+<p>Run uncensored <b>DeepSeek-V4.1-Flash</b> on a single Google Colab G4 (Blackwell 96 GB), powered by <a href="https://github.com/jesdga95/basalt">Basalt v0.7.1</a>.<br>
 Local OpenAI &amp; Anthropic gateway · Unified Web Control Console · Zero-dependency Python 3.11+ CLI.</p>
 
 <p>
   <a href="https://github.com/HyacinthLo/basalt-colab/actions/workflows/test.yml"><img src="https://github.com/HyacinthLo/basalt-colab/actions/workflows/test.yml/badge.svg" alt="Test Suite"></a>
-  <a href="https://github.com/HyacinthLo/basalt-colab/releases/tag/prebuilt-v0.7.0"><img src="https://img.shields.io/badge/Basalt-v0.7.0%20sm__120-2ea043" alt="Basalt v0.7.0"></a>
+  <a href="https://github.com/HyacinthLo/basalt-colab/releases/tag/prebuilt-v0.7.1"><img src="https://img.shields.io/badge/Basalt-v0.7.1%20sm__120-2ea043" alt="Basalt v0.7.1"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B%20%28zero%20deps%29-3776ab" alt="Python 3.11+ zero deps">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6e7681" alt="MIT License"></a>
 </p>
@@ -66,9 +66,9 @@ Measured on a single Google Colab G4 (**RTX PRO 6000 Blackwell 96 GB**, 176.9 Gi
 | 9.4K long-prompt prefill | Supported | **2,045.2 tok/s** (`4.59s`, 0 Engram wait) |
 | Concurrent decode | **159.0 tok/s** (`78.7 + 80.3`, 2 streams) | Supported (elastic KV pool via `max_running`) |
 
-<sub><sup>1</sup> Measured on Colab G4 with Basalt `v0.5.7` (`ud-iq1_m`) and Basalt `v0.6.1` (`ud-iq2_xxs`, `1,256 MiB` VRAM & `4.3 GiB` RAM free after 9.4K prefill, 0 OOM). Basalt `v0.7.0` adds elastic shared-KV slots (`max-running`), faster DeepSeek-V4.1-Flash long-prompt prefill (`#1190`), tensor-core indexer scoring, lossless DSpark drawn-draft sampling, and instant async server startup (`#1243`).</sub>
+<sub><sup>1</sup> Measured on Colab G4 with Basalt `v0.5.7` (`ud-iq1_m`) and Basalt `v0.6.1` (`ud-iq2_xxs`, `1,256 MiB` VRAM & `4.3 GiB` RAM free after 9.4K prefill, 0 OOM). Basalt `v0.7.1` adds elastic shared-KV slots (`max-running`), faster DeepSeek-V4.1-Flash long-prompt prefill (`#1190`), tensor-core indexer scoring, lossless DSpark drawn-draft sampling, instant async startup (`#1243`), and DeepSeek-V4.1 vision (`#1528`) + tool-call (`#1487`) + KV-cell (`#1572`) fixes.</sub>
 
-> **Want near-BF16 2-bit (`ud-q2_k_xl`, KLD `0.1501`)?** Basalt `v0.7.0` and our zero-SSD-backbone `wave+hybrid` loader are ready today — build a pack from Unsloth GGUFs with [`scripts/build_q2k_xl_pack.py`](scripts/build_q2k_xl_pack.py) and launch with `basalt-colab up --quant ud-q2_k_xl --pack-url "<url>"`.
+> **Want near-BF16 2-bit (`ud-q2_k_xl`, KLD `0.1501`)?** Basalt `v0.7.1` and our zero-SSD-backbone `wave+hybrid` loader are ready today — build a pack from Unsloth GGUFs with [`scripts/build_q2k_xl_pack.py`](scripts/build_q2k_xl_pack.py) and launch with `basalt-colab up --quant ud-q2_k_xl --pack-url "<url>"`.
 
 ---
 
@@ -95,7 +95,7 @@ flowchart TB
   end
 
   subgraph G4["Google Colab G4 VM · Blackwell 96 GB"]
-    Basalt("gate.py -> Basalt v0.7.0 (prebuilt sm_120)")
+    Basalt("gate.py -> Basalt v0.7.1 (prebuilt sm_120)")
     VRAM["96 GB VRAM · Hot Experts + FP8 KV"]
     RAM["176 GB RAM · Remaining Experts + Engram"]
     SSD[("Local SSD · 32 GiB Conv Cache + Cold Tail")]
@@ -120,7 +120,7 @@ flowchart TB
   style G4 fill:#6e76810f,stroke:#8b949e,stroke-width:1.2px,stroke-dasharray:4 4
 ```
 
-- **Local gateway & SSH tunnel:** Serves `/_console`, Basalt's native Web UI (`/`), and OpenAI/Anthropic `/v1/*` endpoints on `:18080`, forwarding over an authenticated `google-colab-cli` SSH tunnel to `gate.py` -> Basalt `v0.7.0`.
+- **Local gateway & SSH tunnel:** Serves `/_console`, Basalt's native Web UI (`/`), and OpenAI/Anthropic `/v1/*` endpoints on `:18080`, forwarding over an authenticated `google-colab-cli` SSH tunnel to `gate.py` -> Basalt `v0.7.1`.
 - **Zero-SSD-expert memory tiers:** Hot experts and elastic FP8 KV stay in 96 GB VRAM, the remaining experts stay in pinned host RAM (0 routed experts spill to SSD), punch-on-read reclaims the tmpfs backbone to `~1.6 GiB`, and hybrid tiers keep hot Engram windows in RAM with only the cold tail + `32 GiB` conversation cache on SSD.
 - **Fast boot & in-place abliteration:** Uses a SHA-256 verified prebuilt `sm_120` binary (~6–14s, automatic `--basalt-ref` source fallback) and applies mrfakename's 43 KB rank-2 edit in place (~3s, zero decode overhead).
 
@@ -141,7 +141,7 @@ Colab G4 bills **~8.9 CU/hour** while running and **0 CU** when stopped (~22 hrs
 ## Documentation & License
 
 - **[User Guide](docs/guide.md)** — Control Console, coding agents, `config.toml` & profiles, and troubleshooting.
-- **[Architecture & Engineering](docs/architecture.md)** — Storage tiers, `wave+hybrid` micro-wave loader, Engram optimization, Basalt `v0.7.0` patches, and dev verification.
+- **[Architecture & Engineering](docs/architecture.md)** — Storage tiers, `wave+hybrid` micro-wave loader, Engram optimization, Basalt `v0.7.1` patches, and dev verification.
 - **[AGENT_START_HERE.md](AGENT_START_HERE.md)** — Compact codebase map and rules for AI coding agents.
 
 MIT License ([LICENSE](LICENSE)). Built on [Basalt](https://github.com/jesdga95/basalt), DeepSeek-V4.1-Flash, Unsloth Dynamic V3.1 quantizations, mrfakename's `abliteration-edit.npz`, Google's `google-colab-cli`, and inspired by [leonxger/deepseek-colab](https://github.com/leonxger/deepseek-colab).
