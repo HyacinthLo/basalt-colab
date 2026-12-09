@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Surgical Colab G4 patches for jesdga95/basalt v0.7.1 (BASALT_COLAB_PATCH).
+"""Surgical Colab G4 patches for jesdga95/basalt v0.7.2 (BASALT_COLAB_PATCH).
 
 Note: Basalt v0.6.0 upstreamed O_DIRECT->EINVAL tmpfs fallback (#835) and alloc_ram
-MADV_HUGEPAGE (#834). Remaining patches enable zero-SSD-expert ~95s boot, Stage 1
-Micro-Wave streaming (wave+hybrid), and multi-window lazy Engram on Colab G4:
+MADV_HUGEPAGE (#834). Remaining patches enable zero-SSD-expert ~95s boot and
+multi-window lazy Engram on Colab G4:
   1. src/models/deepseek41/model.cpp (BASALT_COLAB_ENGRAM_ENV):
      BASALT_ENGRAM_FILE separate path at offset 0, BASALT_ENGRAM_CACHE_MIB (0..4096 MiB),
      and BASALT_ENGRAM_INFLIGHT (1..1024, default 256).
@@ -11,12 +11,8 @@ Micro-Wave streaming (wave+hybrid), and multi-window lazy Engram on Colab G4:
      Legacy split head+tail file support when BASALT_ENGRAM_TAIL_FILE is set.
   3a. src/core/expert_tier.cpp (BASALT_COLAB_PUNCH_ON_READ):
      Credits punchable tmpfs backbone blocks (st_blocks*512 minus 2 GiB) into avail.
-  3b. src/core/loader.cpp (BASALT_COLAB_PUNCH_ON_READ + BASALT_COLAB_WAVE_FETCH):
+  3b. src/core/loader.cpp (BASALT_COLAB_PUNCH_ON_READ):
      Two-wave barriered execution + inward-4K FALLOC_FL_PUNCH_HOLE on BASALT_PUNCH_FILE.
-     When BASALT_WAVE_FETCH_CMD + BASALT_EXPERTS_RANGE are set (Stage 1 wave+hybrid),
-     clips spans strictly to [experts_lo, experts_hi) (never touching abliterated dense),
-     fetches Wave 1 VRAM experts on demand, then sorts Wave 2 RAM experts by ascending
-     file offset and streams in ~20 GiB micro-waves (fetch -> load -> punch, peak <=141 GiB).
   4. serve/service.py (BASALT_COLAB_PUNCH_GUARD):
      Refuses unload and engine respawn once BASALT_PUNCH_FILE has punched tmpfs weights.
   5. src/ngram/ple_reader.cpp (BASALT_COLAB_ENGRAM_MMAP):
@@ -71,10 +67,12 @@ def main():
                 '''    if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
         const EngramInfo& e = pack_.engram;
-        // Map now so tier_spec() reserves its RAM; lock/touch in attach() after the expert tier's reads finish so
-        // buffered expert reads cannot evict unlocked Engram pages from the OS page cache.
+        // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
+        // are a part of the start's one pass
         if (ple_ram) {
-            if (!engram_->open_ram(path_, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false)) return false;
+            if (!engram_ram_.open(path_, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
+                !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
+                return false;
         } else if (!engram_->open(path_, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
             return false;
         }
@@ -88,7 +86,9 @@ def main():
         const std::string engram_path = (engram_env && *engram_env) ? std::string(engram_env) : path_;
         const uint64_t engram_off = (engram_env && *engram_env) ? 0ull : e.file_offset;
         if (ple_ram) {
-            if (!engram_->open_ram(engram_path, engram_off, e.rows, err, e.row_bytes, /*lock=*/false)) return false;
+            if (!engram_ram_.open(engram_path, engram_off, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
+                !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
+                return false;
         } else {
             uint64_t cache_rows = 1ull << 20;
             if (const char* cm = std::getenv("BASALT_ENGRAM_CACHE_MIB"); cm && *cm) {
@@ -246,8 +246,7 @@ def main():
         ],
     )
 
-    # 3b. Loader: two-wave barriered execution + inward-4K fallocate(PUNCH_HOLE) + Stage 1 Micro-Wave
-    #     (BASALT_COLAB_PUNCH_ON_READ + BASALT_COLAB_WAVE_FETCH)
+    # 3b. Loader: two-wave barriered execution + inward-4K fallocate(PUNCH_HOLE) (BASALT_COLAB_PUNCH_ON_READ)
     patch_file(
         src,
         'src/core/loader.cpp',
@@ -255,22 +254,16 @@ def main():
         [
             (
                 '#include <cstring>',
-                '#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <fstream>\n#ifdef __linux__\n#include <fcntl.h>\n#include <sys/stat.h>\n#include <sys/wait.h>\n#include <unistd.h>\n#endif',
+                '#include <cstdlib>\n#include <cstring>\n#ifdef __linux__\n#include <fcntl.h>\n#include <sys/stat.h>\n#include <unistd.h>\n#endif',
             ),
             (
                 '''    const size_t device_tasks = rounds[0].size();
     rounds[0].insert(rounds[0].end(), host_reads.begin(), host_reads.end());
     const int n_workers = (int) std::min<size_t>((size_t) m.threads, std::max(rounds[0].size(), rounds[1].size()));''',
-                '''    // BASALT_COLAB_PUNCH_ON_READ + BASALT_COLAB_WAVE_FETCH:
+                '''    // BASALT_COLAB_PUNCH_ON_READ:
     // When punching a tmpfs model file on read, run Wave 1 (VRAM) -> punch, then Wave 2 (RAM) -> punch.
-    // When BASALT_WAVE_FETCH_CMD + BASALT_EXPERTS_RANGE are also set (Stage 1 wave+hybrid), stream ONLY
-    // [experts_lo, experts_hi) on demand (never touching abliterated dense), sorting Wave 2 by ascending
-    // file offset and executing in ~20 GiB micro-waves (peak RAM <= 141 GiB, 0 bytes backbone on SSD).
     int punch_fd = -1;
     std::vector<bool> file_is_punch(handles.size(), false);
-    std::string wave_fetch_cmd;
-    uint64_t experts_lo = 0, experts_hi = 0;
-    uint64_t wave_chunk_bytes = 20ull << 30;
 #ifdef __linux__
     if (const char* pf = std::getenv("BASALT_PUNCH_FILE"); pf && *pf) {
         struct stat target_st{};
@@ -291,25 +284,6 @@ def main():
             }
         }
     }
-    if (punch_fd >= 0) {
-        const char* wf = std::getenv("BASALT_WAVE_FETCH_CMD");
-        const char* er = std::getenv("BASALT_EXPERTS_RANGE");
-        if (wf && *wf && er && *er) {
-            unsigned long long elo = 0, ehi = 0;
-            if (std::sscanf(er, "%llu:%llu", &elo, &ehi) == 2 && ehi > elo) {
-                wave_fetch_cmd = wf;
-                experts_lo = (uint64_t) elo;
-                experts_hi = (uint64_t) ehi;
-            }
-        }
-        if (const char* cg = std::getenv("BASALT_WAVE_CHUNK_GIB"); cg && *cg) {
-            char* endp = nullptr;
-            const long long v = std::strtoll(cg, &endp, 10);
-            if (endp != cg && v >= 4) {
-                wave_chunk_bytes = (uint64_t) std::min<long long>(v, 64ll) << 30;
-            }
-        }
-    }
 #endif
     const size_t device_tasks = rounds[0].size();
     std::vector<Task> punch_host_wave;
@@ -322,8 +296,20 @@ def main():
     const int n_workers = (int) std::min<size_t>((size_t) m.threads, max_wave_tasks);''',
             ),
             (
-                '        if (device_tasks < rounds[0].size()) stages.push_back("ram");',
-                '        if (device_tasks < rounds[0].size() || !punch_host_wave.empty()) stages.push_back("ram");',
+                '''        for (size_t ti = device_tasks; ti < rounds[0].size(); ++ti) {   // then host memory and the named parts, as queued
+            const std::string part = part_of(items[rounds[0][ti].item]);
+            if (std::find(stages.begin(), stages.end(), part) == stages.end()) stages.push_back(part);
+        }
+        LoadProgress::stages(stages);''',
+                '''        for (size_t ti = device_tasks; ti < rounds[0].size(); ++ti) {   // then host memory and the named parts, as queued
+            const std::string part = part_of(items[rounds[0][ti].item]);
+            if (std::find(stages.begin(), stages.end(), part) == stages.end()) stages.push_back(part);
+        }
+        for (const Task& t : punch_host_wave) {
+            const std::string part = part_of(items[t.item]);
+            if (std::find(stages.begin(), stages.end(), part) == stages.end()) stages.push_back(part);
+        }
+        LoadProgress::stages(stages);''',
             ),
             (
                 '''    for (const std::vector<Task>& tasks : rounds) {   // each round's copies are complete before the next round reads them
@@ -362,85 +348,15 @@ def main():
         }
         sp.resize(w + 1);
     };
-    auto collect_spans = [&](const std::vector<Task>& wave, size_t from = 0, size_t to = SIZE_MAX) {
+    auto collect_spans = [&](const std::vector<Task>& wave) {
         std::vector<Span> sp;
-        const size_t end = std::min(to, wave.size());
-        for (size_t i = from; i < end; ++i) {
-            const Task& t = wave[i];
+        for (const Task& t : wave) {
             const LoadItem& it = items[t.item];
             if (it.from == nullptr && it.file >= 0 && file_is_punch[(size_t) it.file] && t.len > 0)
                 sp.emplace_back(it.off + t.off, it.off + t.off + t.len);
         }
         merge_spans(sp);
         return sp;
-    };
-    auto clip_spans = [&](const std::vector<Span>& sp, uint64_t lo, uint64_t hi) {
-        std::vector<Span> out;
-        for (auto [a, b] : sp) {
-            const uint64_t ca = std::max(a, lo);
-            const uint64_t cb = std::min(b, hi);
-            if (cb > ca) out.emplace_back(ca, cb);
-        }
-        merge_spans(out);
-        return out;
-    };
-    auto invoke_wave_fetch = [&](const std::vector<Span>& sp, const std::string& tag) {
-        if (wave_fetch_cmd.empty() || sp.empty() || failed.load()) return;
-        const std::string jpath = "/tmp/basalt_wave_" + std::to_string((long long) ::getpid()) + "_" + tag + ".json";
-        {
-            std::ofstream out(jpath);
-            if (!out.is_open()) {
-                fail("BASALT_WAVE_FETCH_CMD: cannot write spans JSON " + jpath);
-                return;
-            }
-            out << "[";
-            for (size_t i = 0; i < sp.size(); ++i) {
-                if (i > 0) out << ",";
-                out << "[" << sp[i].first << "," << sp[i].second << "]";
-            }
-            out << "]\\n";
-        }
-        uint64_t total_b = 0;
-        for (auto [a, b] : sp) total_b += (b - a);
-        basalt::log::info("basalt loader", "wave fetch (%s): %.2f GiB across %zu span(s)",
-                          tag.c_str(), (double) total_b / 1073741824.0, sp.size());
-        const pid_t pid = ::fork();
-        if (pid < 0) {
-            (void) ::unlink(jpath.c_str());
-            fail("BASALT_WAVE_FETCH_CMD: fork failed");
-            return;
-        }
-        if (pid == 0) {
-            if (::access(wave_fetch_cmd.c_str(), X_OK) == 0) {
-                char* argv[] = {
-                    const_cast<char*>(wave_fetch_cmd.c_str()),
-                    const_cast<char*>(jpath.c_str()),
-                    const_cast<char*>(tag.c_str()),
-                    nullptr,
-                };
-                ::execv(wave_fetch_cmd.c_str(), argv);
-            } else {
-                char bash_bin[] = "/bin/bash";
-                char* argv[] = {
-                    bash_bin,
-                    const_cast<char*>(wave_fetch_cmd.c_str()),
-                    const_cast<char*>(jpath.c_str()),
-                    const_cast<char*>(tag.c_str()),
-                    nullptr,
-                };
-                ::execv(bash_bin, argv);
-            }
-            ::_exit(127);
-        }
-        int status = 0;
-        while (::waitpid(pid, &status, 0) < 0) {
-            if (errno != EINTR) { status = 1; break; }
-        }
-        (void) ::unlink(jpath.c_str());
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            fail("BASALT_WAVE_FETCH_CMD failed (" + tag + ", rc=" +
-                 std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")");
-        }
     };
     auto punch_spans = [&](const std::vector<Span>& sp, const std::vector<Span>& keep, const char* tag) {
         if (punch_fd < 0 || sp.empty()) return;
@@ -471,12 +387,6 @@ def main():
     };
 #endif
 
-#ifdef __linux__
-    if (punch_fd >= 0 && !wave_fetch_cmd.empty() && !failed.load()) {
-        const auto dev_fetch = clip_spans(collect_spans(rounds[0]), experts_lo, experts_hi);
-        invoke_wave_fetch(dev_fetch, "wave1");
-    }
-#endif
     run_wave(rounds[0]);
 #ifdef __linux__
     if (punch_fd >= 0 && !failed.load()) {
@@ -484,46 +394,12 @@ def main():
             const auto dev_sp  = collect_spans(rounds[0]);
             const auto host_sp = collect_spans(punch_host_wave);
             punch_spans(dev_sp, host_sp, "after-vram");
-            LoadProgress::into("ram");
+            LoadProgress::into(part_of(items[punch_host_wave[0].item]));
             basalt::log::info("basalt loader", "the cards' share is read (%.2f GiB in %.1f s); RAM next",
                               (double) device_bytes / 1073741824.0,
                               std::chrono::duration<double>(std::chrono::steady_clock::now() - run_t0).count());
-            if (!wave_fetch_cmd.empty()) {
-                // Sort RAM expert reads by ascending file byte offset so micro-waves coalesce HTTP ranges
-                // and keep punched byte intervals strictly monotonic (peak RAM <= ~141 GiB).
-                std::stable_sort(punch_host_wave.begin(), punch_host_wave.end(), [&](const Task& a, const Task& b) {
-                    const uint64_t oa = items[a.item].off + a.off;
-                    const uint64_t ob = items[b.item].off + b.off;
-                    return oa < ob;
-                });
-                size_t pos = 0;
-                size_t wave_idx = 0;
-                while (pos < punch_host_wave.size() && !failed.load()) {
-                    size_t end = pos;
-                    uint64_t acc = 0;
-                    while (end < punch_host_wave.size()) {
-                        const uint64_t len = punch_host_wave[end].len;
-                        if (end > pos && acc + len > wave_chunk_bytes) break;
-                        acc += len;
-                        ++end;
-                    }
-                    std::vector<Task> sub_wave(punch_host_wave.begin() + (ptrdiff_t) pos,
-                                               punch_host_wave.begin() + (ptrdiff_t) end);
-                    const auto sub_sp = collect_spans(sub_wave);
-                    const auto sub_fetch = clip_spans(sub_sp, experts_lo, experts_hi);
-                    invoke_wave_fetch(sub_fetch, "wave2_" + std::to_string(wave_idx));
-                    run_wave(sub_wave);
-                    if (!failed.load()) {
-                        const auto future_sp = collect_spans(punch_host_wave, end);
-                        punch_spans(sub_sp, future_sp, "after-ram-wave");
-                    }
-                    pos = end;
-                    ++wave_idx;
-                }
-            } else {
-                run_wave(punch_host_wave);
-                if (!failed.load()) punch_spans(host_sp, {}, "after-ram");
-            }
+            run_wave(punch_host_wave);
+            if (!failed.load()) punch_spans(host_sp, {}, "after-ram");
         } else {
             const auto all_sp = collect_spans(rounds[0]);
             punch_spans(all_sp, {}, "after-reads");
@@ -779,14 +655,14 @@ def main():
             ),
             (
                 '''    m.file.close();
-    {
-        std::lock_guard<std::mutex> rlk(m.ram_mu);''',
+    m.mapped_data = nullptr;
+    m.ram_mode = false;''',
                 '''    m.unmap_windows();
     m.lazy_pending = false;
     m.cache.skip_ranges.clear();
     m.file.close();
-    {
-        std::lock_guard<std::mutex> rlk(m.ram_mu);''',
+    m.mapped_data = nullptr;
+    m.ram_mode = false;''',
             ),
             (
                 '''bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(); }''',

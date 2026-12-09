@@ -193,15 +193,14 @@
       </h2>
       <div class="quick-bar">
         <span class="qgroup">Profile:
-          <button class="sm" data-prof="exact" onclick="applyProfile('exact')" title="Elastic auto slots (up to 64) · lossless exact routing (default)">Exact</button>
-          <button class="sm" data-prof="solo" onclick="applyProfile('solo')" title="1 slot · max VRAM experts · lossless exact routing">Solo</button>
-          <button class="sm" data-prof="balanced" onclick="applyProfile('balanced')" title="Elastic auto slots · opt-in lossy routing (route-prior 0.1 + tail-skip 5)">Balanced (lossy)</button>
+          <button class="sm" data-prof="exact" onclick="applyProfile('exact')" title="Engine default (1 slot in v0.7.2; set max_running 2..64 for concurrency) · lossless exact routing">Exact</button>
+          <button class="sm" data-prof="solo" onclick="applyProfile('solo')" title="1 slot · max VRAM experts (400 MiB reserve) · lossless exact routing">Solo</button>
+          <button class="sm" data-prof="balanced" onclick="applyProfile('balanced')" title="Engine default (1 slot in v0.7.2) · opt-in lossy routing (route-prior 0.1 + tail-skip 5)">Balanced (lossy)</button>
         </span>
         <span class="qgroup">Quant:
           <select id="qQuant" onchange="setTomlField('quant', JSON.stringify(this.value))">
             <option value="ud-iq1_m">ud-iq1_m</option>
             <option value="ud-iq2_xxs">ud-iq2_xxs</option>
-            <option value="ud-q2_k_xl">ud-q2_k_xl</option>
             <option value="custom">custom</option>
           </select>
         </span>
@@ -476,7 +475,7 @@ let configMeta = {
     "solo":     { max_running: 1, routing_mode: "exact",    vram_reserve_mib: 400 },
     "balanced": { max_running: 0, routing_mode: "balanced", vram_reserve_mib: 450 },
   },
-  quants: ["ud-iq1_m", "ud-iq2_xxs", "ud-q2_k_xl", "custom"],
+  quants: ["ud-iq1_m", "ud-iq2_xxs", "custom"],
 };
 
 function _tomlLiteral(v) {

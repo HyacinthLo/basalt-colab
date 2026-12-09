@@ -1,4 +1,4 @@
-"""Mock Basalt v0.7.1 HTTP server for offline tests: /, /health, /status, /metrics, /v1/*, /apply-template."""
+"""Mock Basalt v0.7.2 HTTP server for offline tests: /, /health, /status, /metrics, /v1/*, /apply-template."""
 import json, os, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 

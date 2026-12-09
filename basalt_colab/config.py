@@ -33,22 +33,18 @@ QUANT_ALIASES = {
     "iq2_xxs": "ud-iq2_xxs",
     "ud-iq2_xxs": "ud-iq2_xxs",
     "ud_iq2_xxs": "ud-iq2_xxs",
-    "q2_k_xl": "ud-q2_k_xl",
-    "ud-q2_k_xl": "ud-q2_k_xl",
-    "ud_q2_k_xl": "ud-q2_k_xl",
     "custom": "custom",
 }
 
 QUANT_DEFAULT_MODEL_ALIAS = {
     "ud-iq1_m": "DeepSeek-V4.1-Flash-1017-UD-IQ1_M",
     "ud-iq2_xxs": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
-    "ud-q2_k_xl": "DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL",
     "custom": "DeepSeek-V4.1-Flash-1017-Custom",
 }
 
 DEFAULT_QUANT = "ud-iq1_m"
 DEFAULT_MODEL_ALIAS = QUANT_DEFAULT_MODEL_ALIAS[DEFAULT_QUANT]
-VALID_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "ud-q2_k_xl", "custom")
+VALID_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "custom")
 VALID_DRAFT_EXPERTS = (0, 32, 64, 96, 128)
 VALID_ROUTING_MODES = ("exact", "balanced")
 ROUTING_MODE_FLAGS: dict[str, dict[str, Any]] = {
@@ -76,7 +72,7 @@ class ConfigError(ValueError):
 
 
 def quant_value(text: str) -> str | None:
-    """Normalizes quantization preset names (ud-iq1_m, ud-iq2_xxs, ud-q2_k_xl, custom)."""
+    """Normalizes quantization preset names (ud-iq1_m, ud-iq2_xxs, custom)."""
     return QUANT_ALIASES.get(str(text).strip().lower())
 
 
@@ -319,11 +315,8 @@ class Config:
         """Builds shell-safe environment variables passed to vm/boot.sh."""
         b = self.basalt
         pack_url = b.resolved_pack_url(manifest)
-        if b.quant in ("ud-q2_k_xl", "custom") and not pack_url:
-            raise ConfigError(
-                f"basalt.quant={b.quant!r} requires basalt.pack_url pointing to your .basalt pack "
-                f"(build UD-Q2_K_XL with scripts/build_q2k_xl_pack.py)"
-            )
+        if b.quant == "custom" and not pack_url:
+            raise ConfigError("basalt.quant='custom' requires basalt.pack_url pointing to your .basalt pack")
         uncensor_active = b.uncensor and b.uncensor_scale > 0.0
         env: dict[str, str] = {
             "MODEL_QUANT": b.quant,
@@ -631,7 +624,7 @@ def dump_toml(cfg: Config) -> str:
     """Serializes Config to a clean, human-readable TOML document."""
     c, p, b, s = cfg.colab, cfg.proxy, cfg.basalt, cfg.basalt.sampling
     lines = [
-        "# basalt-colab configuration (Basalt v0.7.1 + DeepSeek-V4.1-Flash on Colab G4)",
+        "# basalt-colab configuration (Basalt v0.7.2 + DeepSeek-V4.1-Flash on Colab G4)",
         "",
         "[colab]",
         f"session = {_toml_val(c.session)}",
@@ -823,7 +816,7 @@ class BootOverrides:
         if self.quant is not None:
             q = quant_value(self.quant)
             if not q:
-                raise ConfigError(f"invalid --quant {self.quant!r} (expected ud-iq1_m, ud-iq2_xxs, ud-q2_k_xl, or custom)")
+                raise ConfigError(f"invalid --quant {self.quant!r} (expected ud-iq1_m, ud-iq2_xxs, or custom)")
             want.basalt.quant = q
         if self.pack_url is not None:
             want.basalt.pack_url = self.pack_url.strip()

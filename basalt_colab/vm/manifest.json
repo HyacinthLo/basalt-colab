@@ -1,9 +1,9 @@
 {
   "basalt_repo": "https://github.com/jesdga95/basalt.git",
-  "basalt_tag": "v0.7.1",
-  "basalt_commit": "7f065b409ba365db6a44ad12d9b7e2fac203439d",
-  "prebuilt_url": "https://github.com/HyacinthLo/basalt-colab/releases/download/prebuilt-v0.7.1/basalt-v0.7.1-deepseek41-sm120-linux-x64.tar.gz",
-  "prebuilt_sha256": "e04ca8a426eef95d16f4112c6254c3862bcf605d248944537a4fd6bd0dac36c5",
+  "basalt_tag": "v0.7.2",
+  "basalt_commit": "c696074aa19b348df8efcdf2ce5da31f3a61293e",
+  "prebuilt_url": "",
+  "prebuilt_sha256": "",
   "pack_url": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt",
   "pack_model_id": "DeepSeek-V4.1-Flash-1017-UD-IQ1_M",
   "packs": {
@@ -24,15 +24,6 @@
       "top1": 85.15,
       "estimated_speed_tok_s": 141.0,
       "description": "2-bit Dynamic V3.1 · -13.4% KLD vs IQ1_M; G4 verified 100-141 tok/s (161 tok/s code), 0 experts on SSD, 80 GiB 2-win RAM Engram + 4 GiB RowCache"
-    },
-    "ud-q2_k_xl": {
-      "url": "",
-      "model_alias": "DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL",
-      "size_gb": 344,
-      "kld": 0.1501,
-      "top1": 88.42,
-      "estimated_speed_tok_s": 116.5,
-      "description": "2-bit XL (Basalt v0.7.1 + Stage 1 wave+hybrid ready; supply --pack-url until official HF pack lands)"
     }
   },
   "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-abliterated/resolve/4433164758a8045b1b915b7644cce97b9a0e274c/abliteration-edit.npz",

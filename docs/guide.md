@@ -94,9 +94,9 @@ basalt-colab restart                      # apply cold engine changes cleanly
 
 | Profile | `max_running` | `routing_mode` | `vram_reserve_mib` | Best For |
 | --- | :---: | :---: | :---: | --- |
-| **`exact`** *(default)* | `0` *(auto, up to 64)* | `exact` *(lossless)* | `450` | Daily coding & elastic multi-stream agent workflows |
-| **`solo`** | `1` | `exact` *(lossless)* | `400` | Single-user max VRAM resident experts, 100% lossless |
-| **`balanced`** *(opt-in lossy)* | `0` *(auto, up to 64)* | `balanced` | `450` | Higher speed (including batched windows in `v0.7.0`) when minor expert-tail approximation is acceptable |
+| **`exact`** *(default)* | `0` *(engine default: `1` in `v0.7.2`; set `2..64` for concurrency)* | `exact` *(lossless)* | `450` | Daily coding & maximum VRAM expert residency (raise `max_running` for concurrent agents) |
+| **`solo`** | `1` | `exact` *(lossless)* | `400` | Single-user max VRAM resident experts (`400 MiB` reserve), 100% lossless |
+| **`balanced`** *(opt-in lossy)* | `0` *(engine default: `1` in `v0.7.2`)* | `balanced` | `450` | Higher speed (including batched windows when `max_running >= 2`) when minor expert-tail approximation is acceptable |
 
 ### High-Value Tuning Notes
 

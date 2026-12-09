@@ -1,6 +1,6 @@
 #!/bin/bash
-# Starts basalt serve detached on $PORT (18081) with native Basalt v0.7.1 v2 schema:
-#   - native shared KV pool (elastic slots up to 64 via optional max-running; CTX is per-slot context up to 1,048,576)
+# Starts basalt serve detached on $PORT (18081) with native Basalt v0.7.2 v2 schema:
+#   - native shared KV pool (max-running defaults to 1 in v0.7.2; set 2..64 for concurrent slots; CTX up to 1,048,576)
 #   - elastic FP8/FP16 KV, Dynamic Vision, 32 GiB Disk Conversation Cache, optional sampling defaults
 set -uo pipefail
 S=/content/src/basalt
@@ -108,12 +108,6 @@ else
 fi
 if [ -n "${BASALT_PUNCH_FILE:-}" ]; then
   export BASALT_PUNCH_FILE
-fi
-if [ -n "${BASALT_WAVE_FETCH_CMD:-}" ]; then
-  export BASALT_WAVE_FETCH_CMD BASALT_EXPERTS_RANGE BASALT_WAVE_CHUNK_GIB
-  export MODEL_URL MODEL_PATH MODEL_FILE_BYTES WORKERS
-  [ -n "${BOOT_T0:-}" ] && export BOOT_T0
-  [ -n "${HF_HDR:-}" ] && export HF_HDR
 fi
 echo "$BIN serve --config $R/basalt_config.json --api-key-file /content/secrets/key" > $R/serve_cmd.txt
 cd "$S"
