@@ -1,5 +1,5 @@
 #!/bin/bash
-# Cold start on Colab G4 using Basalt v0.7.2 (DeepSeek-V4.1-Flash):
+# Cold start on Colab G4 using Basalt v0.7.3 (DeepSeek-V4.1-Flash):
 #   0. Stage 0: probe for fast local NVMe scratch (>600 MiB/s synced write, >=120 GiB free); fallback /content
 #   1. Inspect 64 KiB .basalt header (+ meta for hybrid) -> auto-plan storage tier:
 #        - ram+ram     (UD-IQ1_M):   100% RAM backbone + 100% RAM Engram

@@ -72,7 +72,7 @@ if [ -n "$PREBUILT_URL" ] && [ -z "${BASALT_REF:-}" ]; then
       st "basalt prebuilt binary ready"
     else
       rm -f "$S/bin/basalt"
-      st "basalt prebuilt binary unusable or missing v0.7.2 patches, falling back to source build"
+      st "basalt prebuilt binary unusable or missing v0.7.3 patches, falling back to source build"
     fi
   else
     rm -f "$ARCHIVE"

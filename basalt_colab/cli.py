@@ -91,7 +91,7 @@ from basalt_colab.term import (
 )
 from basalt_colab.usage import UsageLedger
 
-USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash on Google Colab G4 via Basalt v0.7.2
+USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash on Google Colab G4 via Basalt v0.7.3
 
 usage: basalt-colab COMMAND [options]
   up [opts]                            start G4 (~1.5-2 min), print endpoints & live status
@@ -100,7 +100,7 @@ usage: basalt-colab COMMAND [options]
      --pack-url URL                    override .basalt URL (required for custom)
      --profile P                       exact (default, lossless) | solo (1 slot, 400M res) | balanced (opt-in lossy)
      --routing-mode M                  exact (default, lossless) | balanced (opt-in lossy: route-prior 0.1 + tail-skip 5)
-     --max-running N                   max concurrent slots (0=engine default 1 in v0.7.2; 2..64 concurrent)
+     --max-running N                   max concurrent slots (0=engine default 1 in v0.7.2+; 2..64 concurrent)
      --uncensor-scale S                refusal-removal multiplier (0.0=off, 1.0=default, 1.15-1.25=stronger)
      --wait-gpu [MIN]                  retry G4 allocation (default 120m; 0 = unlimited; fail-fast on auth/quota errors)
      --no-notify                       disable terminal bell on ready/failure
@@ -484,7 +484,7 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
         new.basalt.pack_url = ""
     new.basalt.max_context = pick("Context/slot", "32K..1M (shared KV pool)", short_context(cfg.basalt.max_context), context_value)
     new.basalt.max_running = int(
-        pick("Max running", "0=default (1 in v0.7.2) or 1..64 slots", cfg.basalt.max_running, lambda t: int(t) if t.isdigit() and 0 <= int(t) <= 64 else None)
+        pick("Max running", "0=default (1 in v0.7.2+) or 1..64 slots", cfg.basalt.max_running, lambda t: int(t) if t.isdigit() and 0 <= int(t) <= 64 else None)
     )
     new.basalt.routing_mode = pick("Routing", "exact (lossless) | balanced (lossy)", cfg.basalt.routing_mode, routing_mode_value)
     new.basalt.kv = pick("KV precision", "fp8 (0.97G@1M) or fp16", cfg.basalt.kv, lambda t: t.lower() if t.lower() in ("fp8", "fp16") else None)
@@ -1172,7 +1172,7 @@ def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--pack-url", dest="pack_url", help="override .basalt URL (required for custom)")
     p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")
     p.add_argument("--routing-mode", dest="routing_mode", help="exact (default, lossless) | balanced (opt-in lossy)")
-    p.add_argument("--max-running", dest="max_running", type=int, help="max concurrent slots (0=default 1 in v0.7.2, 1-64)")
+    p.add_argument("--max-running", dest="max_running", type=int, help="max concurrent slots (0=default 1 in v0.7.2+, 1-64)")
     p.add_argument("--uncensor-scale", dest="uncensor_scale", type=float, help="refusal-removal multiplier (0.0-2.0)")
     p.add_argument(
         "--wait-gpu",

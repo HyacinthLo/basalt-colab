@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Surgical Colab G4 patches for jesdga95/basalt v0.7.2 (BASALT_COLAB_PATCH).
+"""Surgical Colab G4 patches for jesdga95/basalt v0.7.3 (BASALT_COLAB_PATCH).
 
 Note: Basalt v0.6.0 upstreamed O_DIRECT->EINVAL tmpfs fallback (#835) and alloc_ram
 MADV_HUGEPAGE (#834). Remaining patches enable zero-SSD-expert ~95s boot and
@@ -211,9 +211,11 @@ def main():
                 '#include <cstring>\n#ifdef __linux__\n#include <sys/stat.h>\n#endif',
             ),
             (
-                '''    uint64_t avail = available();
-    // places per layer above the reserve, less the spare each layer keeps, in `bytes` of RAM''',
-                '''    uint64_t avail = available();
+                '''    host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
+    uint64_t avail = available();
+    if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {''',
+                '''    host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
+    uint64_t avail = available();
     // BASALT_COLAB_PUNCH_ON_READ: credit tmpfs backbone blocks that Loader::run will punch before RAM reads
 #ifdef __linux__
     uint64_t punch_credit = 0;
@@ -230,7 +232,7 @@ def main():
         avail = std::min(avail + punch_credit, phys_cap > host_bytes_ ? phys_cap - host_bytes_ : avail);
     }
 #endif
-    // places per layer above the reserve, less the spare each layer keeps, in `bytes` of RAM''',
+    if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {''',
             ),
             (
                 '''    // the CPU side: the file view, the per-layer formats, the pool
