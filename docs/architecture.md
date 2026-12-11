@@ -52,7 +52,7 @@ Next, [`basalt_jobs.py`](../basalt_colab/vm/basalt_jobs.py) reads the remote 64 
 
 ```bash
 ruff check basalt_colab
-ruff check --no-respect-gitignore --select F,B,E9 basalt_colab tests scripts basalt_colab/vm/*.py
+ruff check --no-respect-gitignore --select F,B,E9 basalt_colab tests basalt_colab/vm/*.py
 mypy basalt_colab
 bash -n basalt_colab/vm/*.sh
 python3 -B -m unittest discover -s tests -v
