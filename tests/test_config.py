@@ -869,9 +869,9 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(cli.pick_colab_installer("/usr/bin/uv", "/usr/bin/pipx", py_ver=(3, 12)), "uv")
         self.assertEqual(cli.pick_colab_installer(None, None, py_ver=(3, 12)), "uv")
 
-        # build.sh installs missing VM Python deps from Basalt's pinned pyproject.toml (fallback: requirements.txt)
+        # build.sh enforces exact uv.lock version parity for Basalt v0.8.0+ (fallback: pyproject.toml / requirements.txt)
         build_sh = (self.p.vm_dir / "build.sh").read_text(encoding="utf-8")
-        self.assertIn('"$S/pyproject.toml" "$S/requirements.txt" "$MISSING_REQ"', build_sh)
+        self.assertIn('"$S/uv.lock" "$S/pyproject.toml" "$S/requirements.txt" "$MISSING_REQ"', build_sh)
         self.assertIn('-r "$MISSING_REQ"', build_sh)
         self.assertNotIn('-r "$S/requirements.txt"', build_sh)
         self.assertIn('grep -a -q "BASALT_ENGRAM_LAZY_OPEN"', build_sh)

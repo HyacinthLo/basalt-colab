@@ -94,56 +94,75 @@ fi
 
 PYDEPS=/mnt/ram/pydeps
 MISSING_REQ=$R/missing_req.txt
-PYTHONPATH="$PYDEPS${PYTHONPATH:+:$PYTHONPATH}" python3 - "$S/pyproject.toml" "$S/requirements.txt" "$MISSING_REQ" <<'EOF'
-import importlib.util, re, sys, tomllib
+PYTHONPATH="$PYDEPS${PYTHONPATH:+:$PYTHONPATH}" python3 - "$S/uv.lock" "$S/pyproject.toml" "$S/requirements.txt" "$MISSING_REQ" <<'EOF'
+import importlib.metadata, importlib.util, re, sys, tomllib
 from pathlib import Path
 
-pyproject_path, req_path, out_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
-pkgs = [
-    ("numpy", "numpy"),
-    ("jinja2", "jinja2"),
-    ("markupsafe", "markupsafe"),
-    ("regex", "regex"),
-    ("PIL", "pillow"),
-    ("psutil", "psutil"),
-    ("pypdf", "pypdf"),
-]
-missing = [pip_name for mod, pip_name in pkgs if importlib.util.find_spec(mod) is None]
-if not missing:
-    out_path.write_text("", encoding="utf-8")
-    raise SystemExit(0)
+lock_path, pyproject_path, req_path, out_path = (Path(sys.argv[i]) for i in (1, 2, 3, 4))
 
-pinned: dict[str, list[str]] = {}
-raw_specs: list[str] = []
-if pyproject_path.is_file():
-    proj = tomllib.loads(pyproject_path.read_text(encoding="utf-8")).get("project", {})
-    raw_specs = [str(s) for s in proj.get("dependencies", []) if str(s).strip()]
-elif req_path.is_file():
-    raw_specs = req_path.read_text(encoding="utf-8").splitlines()
-
-for raw in raw_specs:
-    line = raw.split("#", 1)[0].strip()
-    if not line:
-        continue
-    m = re.match(r"^([A-Za-z0-9_.-]+)", line)
-    if m:
-        pinned.setdefault(m.group(1).lower().replace("_", "-"), []).append(line)
+def installed_ver(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 lines: list[str] = []
-for name in missing:
-    lines.extend(pinned.get(name.lower().replace("_", "-"), [name]))
-out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+if lock_path.is_file():
+    # Basalt v0.8.0+ serve/doctor.py enforces exact version parity against uv.lock for every project dep
+    lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    packages = lock.get("package", [])
+    versions = {p["name"]: str(p.get("version", "")) for p in packages if "name" in p}
+    project = next((p for p in packages if (p.get("source") or {}).get("virtual") == "."), None)
+    if project is not None:
+        for dep in project.get("dependencies", []):
+            name = str(dep.get("name", "")).strip()
+            ver = versions.get(name, "")
+            if not name:
+                continue
+            have = installed_ver(name)
+            if have is None or (ver and have != ver):
+                lines.append(f"{name}=={ver}" if ver else name)
+else:
+    pkgs = [
+        ("numpy", "numpy"),
+        ("jinja2", "jinja2"),
+        ("markupsafe", "markupsafe"),
+        ("regex", "regex"),
+        ("PIL", "pillow"),
+        ("psutil", "psutil"),
+        ("pypdf", "pypdf"),
+    ]
+    missing = [pip_name for mod, pip_name in pkgs if importlib.util.find_spec(mod) is None]
+    if missing:
+        pinned: dict[str, list[str]] = {}
+        raw_specs: list[str] = []
+        if pyproject_path.is_file():
+            proj = tomllib.loads(pyproject_path.read_text(encoding="utf-8")).get("project", {})
+            raw_specs = [str(s) for s in proj.get("dependencies", []) if str(s).strip()]
+        elif req_path.is_file():
+            raw_specs = req_path.read_text(encoding="utf-8").splitlines()
+        for raw in raw_specs:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            m = re.match(r"^([A-Za-z0-9_.-]+)", line)
+            if m:
+                pinned.setdefault(m.group(1).lower().replace("_", "-"), []).append(line)
+        for name in missing:
+            lines.extend(pinned.get(name.lower().replace("_", "-"), [name]))
+
+out_path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
 EOF
 if [ -s "$MISSING_REQ" ]; then
   if [ -d /mnt/ram ]; then
     mkdir -p "$PYDEPS" /mnt/ram/tmp
-    TMPDIR=/mnt/ram/tmp pip install -q --no-cache-dir --no-deps --target "$PYDEPS" -r "$MISSING_REQ" > $R/build_pip.log 2>&1 \
-      || pip install -q --no-deps -r "$MISSING_REQ" > $R/build_pip.log 2>&1 \
-      || pip install -q -r "$MISSING_REQ" > $R/build_pip.log 2>&1 \
+    TMPDIR=/mnt/ram/tmp pip install -q --no-cache-dir --no-deps --upgrade --target "$PYDEPS" -r "$MISSING_REQ" > $R/build_pip.log 2>&1 \
+      || pip install -q --no-deps --upgrade -r "$MISSING_REQ" > $R/build_pip.log 2>&1 \
+      || pip install -q --upgrade -r "$MISSING_REQ" > $R/build_pip.log 2>&1 \
       || { st "basalt pip FAILED"; exit 1; }
     rm -rf /mnt/ram/tmp
   else
-    pip install -q --no-deps -r "$MISSING_REQ" > $R/build_pip.log 2>&1 || pip install -q -r "$MISSING_REQ" > $R/build_pip.log 2>&1 || { st "basalt pip FAILED"; exit 1; }
+    pip install -q --no-deps --upgrade -r "$MISSING_REQ" > $R/build_pip.log 2>&1 || pip install -q --upgrade -r "$MISSING_REQ" > $R/build_pip.log 2>&1 || { st "basalt pip FAILED"; exit 1; }
   fi
 fi
 
