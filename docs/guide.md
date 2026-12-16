@@ -100,9 +100,10 @@ basalt-colab restart                      # apply cold engine changes cleanly
 
 ### High-Value Tuning Notes
 
+- **Quantization (`basalt.quant`):** `ud-iq1_m` *(default)* runs **DeepSeek-V4.1-Flash-1214** (`ram+ram`, 80s boot, parallel tool calling); `ud-iq2_xxs` (1017 2-bit), `1017-ud-iq1_m` (legacy 1017 1-bit), and `custom` (`--pack-url`) remain available and automatically match the right checkpoint abliteration edit.
 - **Context (`basalt.max_context`):** Accepts `4096..1048576` (or `32K`..`1M`). With Basalt's shared FP8 KV pool, `262K` uses `0.24 GiB` and `1M` uses `0.97 GiB`.
 - **Reasoning effort (`basalt.effort`):** Accepts `low`, `high` (default), `max`, or `1..100` in `config.toml` (use `basalt-colab ask --no-think` or `--effort none` to disable reasoning per call).
-- **Abliteration (`basalt.uncensor_scale`):** `0.0` disables refusal removal, `1.0` is the default (`KL 0.067`), `1.15–1.25` is stronger.
+- **Abliteration (`basalt.uncensor_scale`):** `0.0` disables refusal removal, `1.0` is the default (`1214`: 80/80 tensors, `KL 0.052`; `1017`: 62/62 tensors, `KL 0.067`), `1.15–1.25` is stronger.
 - **Sampling (`[basalt.sampling]`):** Optional engine defaults for `temperature`, `top_p`, `top_k`, `min_p`, and `presence_penalty`.
 
 ---
@@ -114,8 +115,8 @@ basalt-colab restart                      # apply cold engine changes cleanly
 Colab's regional G4 capacity is temporarily full or another session is using your quota:
 
 ```bash
-basalt-colab up --quant ud-iq2_xxs --wait-gpu 60   # server-hold-aware ~35–38s cycle up to 60 min (0 = unlimited)
-colab sessions                                     # check active Colab sessions
+basalt-colab up --wait-gpu 60   # server-hold-aware ~35–38s cycle up to 60 min (0 = unlimited)
+colab sessions                  # check active Colab sessions
 ```
 
 `--wait-gpu` disables `google-colab-cli`'s nested internal retries (`COLAB_CLI_ASSIGN_RETRIES=0`, `COLAB_CLI_REQUEST_TIMEOUT=90`) and adapts to Google's ~30.15s server-side long-poll on `POST /tun/m/assign`: after a confirmed `>=25s` server hold it sleeps only **3–6s** (~83% active window coverage at ~1.6 POST/min, `<=31s` cancel latency), while enforcing a `42–52s` floor on fast 503s and an escalating **3–7 min** cooldown on `429`/`412` throttle responses. On uncertain outcomes (`ReadTimeout`/`502`/`504`/`412`), it reconciles via `colab sessions` and aborts immediately if an unmanaged `[?]` orphan runtime appears so compute units never leak. Real auth/quota/`411`/rejected-accelerator errors fail fast (ignoring accidental status-code hex substrings in Colab notebook hashes); if a newly entitled account hits persistent 503s, open `https://colab.research.google.com/` once in a browser to accept Terms of Service. `basalt-colab` only manages its configured `[colab].session` (default `basalt-ds41`) and never touches your other Colab VMs.

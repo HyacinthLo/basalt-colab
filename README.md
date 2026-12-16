@@ -41,7 +41,7 @@ pip install --no-deps --no-build-isolation -e .
 Start your G4 endpoint (first run automatically installs `google-colab-cli==0.8.1` and walks through Google OAuth):
 
 ```bash
-basalt-colab up                     # default 1214 UD-IQ1_M (~95–108s boot, 150–193 tok/s)
+basalt-colab up                     # default 1214 UD-IQ1_M (80s boot, 166–188 tok/s)
 basalt-colab up --quant ud-iq2_xxs  # 1017 2-bit tier (129s boot, 108–143 tok/s)
 basalt-colab console                # open http://127.0.0.1:18080/_console (0 CU)
 basalt-colab connect dsh            # print config for dsh | claude | codex | opencode | openai
@@ -54,19 +54,21 @@ basalt-colab down                   # stop G4 immediately (0 CU)
 
 Measured on a single Google Colab G4 (**RTX PRO 6000 Blackwell 96 GB**, 176.9 GiB RAM) with lossless `exact` routing, DSpark Q8_0 draft, and in-place rank-2 abliteration active (`ud-iq1_m` defaults to **DeepSeek-V4.1-Flash-1214** with parallel tool calling and mrfakename 1214 80/80 abliteration; `--quant 1017-ud-iq1_m` and `--quant ud-iq2_xxs` stay available with 1017 62/62 abliteration):
 
-| Metric | `ud-iq1_m` *(default · 1214)*<sup>1</sup> | `ud-iq2_xxs` *(1017 · `v0.6.1`)*<sup>1</sup> |
+| Metric | `ud-iq1_m` *(default · 1214 · `v0.8.0`)*<sup>1</sup> | `ud-iq2_xxs` *(1017 · `v0.6.1`)*<sup>1</sup> |
 | --- | --- | --- |
-| Pack size / storage mode | 260 GB (`BASALTMF v3`) · `ram+ram` (100% RAM+VRAM, 0 SSD I/O) | 285 GB · `ram+hybrid` (0 SSD experts, 80.1 GiB RAM Engram + 22.9 GiB SSD) |
-| Checkpoint & quality | **1214** (parallel tool calls) · same 1-bit Dynamic V3.1 layout (`1017` KLD `0.2779`) | **1017** · KLD `0.2408` (**-13.4%** vs 1017 IQ1_M) · Top-1 `85.15%` |
-| Cold start (`prebuilt` `sm_120`) | **~95–108s** | **129s** (`14.6s` load, `4,366 MiB` free VRAM) |
-| `/v1/chat/completions` | **148–176.4 tok/s** | **124.9–143.4 tok/s** (`0.7s` TTFT) |
-| `/v1/completions` *(raw)* | Supported | **124.8 tok/s** (`0.2s` TTFT) |
-| `/v1/responses` (Codex) | **193.8 tok/s** | **110.0 tok/s** (`0.3s` TTFT) |
-| `/v1/messages` (Claude Code) | **152.5 tok/s** | **107.5 tok/s** (`0.6s` TTFT) |
-| 9.4K long-prompt prefill | Supported | **2,045.2 tok/s** (`4.59s`, 0 Engram wait) |
+| Pack size / storage mode | 260 GB (`BASALTMF v3`) · `ram+ram` (100% RAM+VRAM, 0 SSD I/O) | 285 GB (`BASALTMF v2`) · `ram+hybrid` (0 SSD experts, 80.1 GiB RAM Engram + 22.9 GiB SSD) |
+| Checkpoint & quality | **1214** (parallel tool calls, KL `0.052` abliterated) · 1-bit Dynamic V3.1 | **1017** · KLD `0.2408` (**-13.4%** vs 1017 IQ1_M) · Top-1 `85.15%` |
+| Cold start (`prebuilt` `sm_120`) | **80s** (`10s` prebuilt + `uv.lock`, `2s` 80/80 abliterate, `10.7s` load, `255/384` VRAM experts) | **129s** (`14.6s` load, `4,366 MiB` free VRAM) |
+| `/v1/chat/completions` | **166.9 tok/s** (512-tok codegen, `0.2s` TTFT, `97.7%` VRAM hit, `0.6%` PCIe) | **124.9–143.4 tok/s** (`0.7s` TTFT) |
+| Parallel tool calling | **187.7 tok/s** (`0.4s` TTFT, `94.3%` VRAM hit, 2 parallel calls in `1.06s`) | Supported |
+| `/v1/completions` *(raw)* | Verified (`0.29s` end-to-end) | **124.8 tok/s** (`0.2s` TTFT) |
+| `/v1/responses` (Codex) | **151–193.8 tok/s** (`0.53s` end-to-end) | **110.0 tok/s** (`0.3s` TTFT) |
+| `/v1/messages` (Claude Code) | **123.5–152.5 tok/s** (`0.53s` end-to-end) | **107.5 tok/s** (`0.6s` TTFT) |
+| Multimodal vision (`--image`) | **166.7 tok/s** (`527 ms` dynamic encode, `2.03s` end-to-end) | Supported |
+| 9.4K long-prompt prefill | Supported (`0 ms` Engram overhead) | **2,045.2 tok/s** (`4.59s`, 0 Engram wait) |
 | Concurrent decode | **159.0 tok/s** (`78.7 + 80.3`, 2 streams) | Supported (`max_running = 2..64` elastic KV pool) |
 
-<sub><sup>1</sup> Measured on Colab G4 with Basalt `v0.5.7`/`v0.7.2` (`1017` `ud-iq1_m`: `97s` VM boot, `176.4 tok/s`, `95%` VRAM hit, `2.0%` PCIe) and Basalt `v0.6.1` (`ud-iq2_xxs`, `1,256 MiB` VRAM & `4.3 GiB` RAM free after 9.4K prefill, 0 OOM); `1214` `ud-iq1_m` has the identical 139.1 GiB backbone + 103.0 GiB Engram footprint. Basalt `v0.8.0` adds faster CPU off-card IQ/AVX-VNNI kernels & prefill-time STQ expert residency, pack v3 support, linear streaming parsers & 31–266× faster KV prefix hashing, `POST /v1/cache/clear`, OpenAPI `/openapi.json`/`/docs`/`/redoc`, `basalt config check`, and native `sm_120a` MXFP4 indexer + DraftCost concurrent speculation.</sub>
+<sub><sup>1</sup> Live Colab G4 E2E verified on Basalt `v0.8.0` + `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (`80s` VM boot, `80.6 GiB` VRAM + `51.3 GiB` RAM, `model.basalt` punched to `1.6 GiB`, `166.9–187.7 tok/s`, `94.1–97.7%` VRAM hit, `0.6–2.1%` PCIe, `0 ms` Engram, plus `/openapi.json` & `POST /v1/cache/clear`; concurrent 2-stream & peak Responses numbers from `v0.5.7` 1017 baseline) and Basalt `v0.6.1` (`ud-iq2_xxs`, `1,256 MiB` VRAM & `4.3 GiB` RAM free after 9.4K prefill, 0 OOM). Basalt `v0.8.0` adds faster CPU off-card IQ/AVX-VNNI kernels & prefill-time STQ expert residency, pack v3 support, linear streaming parsers & 31–266× faster KV prefix hashing, `POST /v1/cache/clear`, OpenAPI `/openapi.json`/`/docs`/`/redoc`, `basalt config check`, and native `sm_120a` MXFP4 indexer + DraftCost concurrent speculation.</sub>
 
 ---
 
