@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Surgical Colab G4 patches for jesdga95/basalt v0.7.3 (BASALT_COLAB_PATCH).
+"""Surgical Colab G4 patches for jesdga95/basalt v0.8.0 (BASALT_COLAB_PATCH).
 
 Note: Basalt v0.6.0 upstreamed O_DIRECT->EINVAL tmpfs fallback (#835) and alloc_ram
 MADV_HUGEPAGE (#834). Remaining patches enable zero-SSD-expert ~95s boot and
@@ -13,7 +13,7 @@ multi-window lazy Engram on Colab G4:
      Credits punchable tmpfs backbone blocks (st_blocks*512 minus 2 GiB) into avail.
   3b. src/core/loader.cpp (BASALT_COLAB_PUNCH_ON_READ):
      Two-wave barriered execution + inward-4K FALLOC_FL_PUNCH_HOLE on BASALT_PUNCH_FILE.
-  4. serve/service.py (BASALT_COLAB_PUNCH_GUARD):
+  4. serve/service_load.py (BASALT_COLAB_PUNCH_GUARD):
      Refuses unload and engine respawn once BASALT_PUNCH_FILE has punched tmpfs weights.
   5. src/ngram/ple_reader.cpp (BASALT_COLAB_ENGRAM_MMAP):
      Zero-copy mmap(), BASALT_ENGRAM_LAZY_OPEN=1, multi-window BASALT_ENGRAM_LAYOUT
@@ -70,10 +70,10 @@ def main():
         // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
         // are a part of the start's one pass
         if (ple_ram) {
-            if (!engram_ram_.open(path_, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
+            if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
-        } else if (!engram_->open(path_, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+        } else if (!engram_->open(e.path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
             return false;
         }
     }''',
@@ -83,7 +83,7 @@ def main():
         // BASALT_COLAB_ENGRAM_ENV + BASALT_COLAB_ENGRAM_TAIL_CACHE:
         // separate Engram path at offset 0, RowCache size in MiB (0..4096), and inflight depth (1..1024).
         const char* engram_env = std::getenv("BASALT_ENGRAM_FILE");
-        const std::string engram_path = (engram_env && *engram_env) ? std::string(engram_env) : path_;
+        const std::string engram_path = (engram_env && *engram_env) ? std::string(engram_env) : e.path;
         const uint64_t engram_off = (engram_env && *engram_env) ? 0ull : e.file_offset;
         if (ple_ram) {
             if (!engram_ram_.open(engram_path, engram_off, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
@@ -424,7 +424,7 @@ def main():
     # 4. Serve guard: refuse unload and refuse engine respawn after BASALT_PUNCH_FILE punched the tmpfs pack
     patch_file(
         src,
-        'serve/service.py',
+        'serve/service_load.py',
         'BASALT_COLAB_PUNCH_GUARD',
         [
             (

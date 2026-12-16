@@ -1,5 +1,5 @@
 #!/bin/bash
-# Starts basalt serve detached on $PORT (18081) with native Basalt v0.7.3 v2 schema:
+# Starts basalt serve detached on $PORT (18081) with native Basalt v0.8.0 v2 schema:
 #   - native shared KV pool (max-running defaults to 1 in v0.7.2+; set 2..64 for concurrent slots; CTX up to 1,048,576)
 #   - elastic FP8/FP16 KV, Dynamic Vision, 32 GiB Disk Conversation Cache, optional sampling defaults
 set -uo pipefail

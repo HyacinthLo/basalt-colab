@@ -72,7 +72,7 @@ if [ -n "$PREBUILT_URL" ] && [ -z "${BASALT_REF:-}" ]; then
       st "basalt prebuilt binary ready"
     else
       rm -f "$S/bin/basalt"
-      st "basalt prebuilt binary unusable or missing v0.7.3 patches, falling back to source build"
+      st "basalt prebuilt binary unusable or missing v0.8.0 patches, falling back to source build"
     fi
   else
     rm -f "$ARCHIVE"
@@ -94,11 +94,11 @@ fi
 
 PYDEPS=/mnt/ram/pydeps
 MISSING_REQ=$R/missing_req.txt
-PYTHONPATH="$PYDEPS${PYTHONPATH:+:$PYTHONPATH}" python3 - "$S/requirements.txt" "$MISSING_REQ" <<'EOF'
-import importlib.util, re, sys
+PYTHONPATH="$PYDEPS${PYTHONPATH:+:$PYTHONPATH}" python3 - "$S/pyproject.toml" "$S/requirements.txt" "$MISSING_REQ" <<'EOF'
+import importlib.util, re, sys, tomllib
 from pathlib import Path
 
-req_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
+pyproject_path, req_path, out_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
 pkgs = [
     ("numpy", "numpy"),
     ("jinja2", "jinja2"),
@@ -114,14 +114,20 @@ if not missing:
     raise SystemExit(0)
 
 pinned: dict[str, list[str]] = {}
-if req_path.is_file():
-    for raw in req_path.read_text(encoding="utf-8").splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        m = re.match(r"^([A-Za-z0-9_.-]+)", line)
-        if m:
-            pinned.setdefault(m.group(1).lower().replace("_", "-"), []).append(line)
+raw_specs: list[str] = []
+if pyproject_path.is_file():
+    proj = tomllib.loads(pyproject_path.read_text(encoding="utf-8")).get("project", {})
+    raw_specs = [str(s) for s in proj.get("dependencies", []) if str(s).strip()]
+elif req_path.is_file():
+    raw_specs = req_path.read_text(encoding="utf-8").splitlines()
+
+for raw in raw_specs:
+    line = raw.split("#", 1)[0].strip()
+    if not line:
+        continue
+    m = re.match(r"^([A-Za-z0-9_.-]+)", line)
+    if m:
+        pinned.setdefault(m.group(1).lower().replace("_", "-"), []).append(line)
 
 lines: list[str] = []
 for name in missing:
@@ -133,11 +139,11 @@ if [ -s "$MISSING_REQ" ]; then
     mkdir -p "$PYDEPS" /mnt/ram/tmp
     TMPDIR=/mnt/ram/tmp pip install -q --no-cache-dir --no-deps --target "$PYDEPS" -r "$MISSING_REQ" > $R/build_pip.log 2>&1 \
       || pip install -q --no-deps -r "$MISSING_REQ" > $R/build_pip.log 2>&1 \
-      || pip install -q -r "$S/requirements.txt" > $R/build_pip.log 2>&1 \
+      || pip install -q -r "$MISSING_REQ" > $R/build_pip.log 2>&1 \
       || { st "basalt pip FAILED"; exit 1; }
     rm -rf /mnt/ram/tmp
   else
-    pip install -q --no-deps -r "$MISSING_REQ" > $R/build_pip.log 2>&1 || pip install -q -r "$S/requirements.txt" > $R/build_pip.log 2>&1 || { st "basalt pip FAILED"; exit 1; }
+    pip install -q --no-deps -r "$MISSING_REQ" > $R/build_pip.log 2>&1 || pip install -q -r "$MISSING_REQ" > $R/build_pip.log 2>&1 || { st "basalt pip FAILED"; exit 1; }
   fi
 fi
 

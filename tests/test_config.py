@@ -34,7 +34,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
     def test_manifest_and_vm_files_in_sync(self) -> None:
         m = manifest.load_manifest(self.p.vm_dir)
-        self.assertEqual(m.basalt_tag, "v0.7.3")
+        self.assertEqual(m.basalt_tag, "v0.8.0")
         self.assertEqual(m.pack_model_id, config.DEFAULT_MODEL_ALIAS)
         self.assertIsNotNone(m.pack("ud-iq1_m"))
         self.assertIsNotNone(m.pack("ud-iq2_xxs"))
@@ -838,10 +838,11 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(cli.pick_colab_installer("/usr/bin/uv", "/usr/bin/pipx", py_ver=(3, 12)), "uv")
         self.assertEqual(cli.pick_colab_installer(None, None, py_ver=(3, 12)), "uv")
 
-        # build.sh installs missing VM Python deps from Basalt's pinned requirements.txt
+        # build.sh installs missing VM Python deps from Basalt's pinned pyproject.toml (fallback: requirements.txt)
         build_sh = (self.p.vm_dir / "build.sh").read_text(encoding="utf-8")
-        self.assertIn('"$S/requirements.txt" "$MISSING_REQ"', build_sh)
+        self.assertIn('"$S/pyproject.toml" "$S/requirements.txt" "$MISSING_REQ"', build_sh)
         self.assertIn('-r "$MISSING_REQ"', build_sh)
+        self.assertNotIn('-r "$S/requirements.txt"', build_sh)
         self.assertIn('grep -a -q "BASALT_ENGRAM_LAZY_OPEN"', build_sh)
         self.assertIn('grep -a -q "BASALT_ENGRAM_INFLIGHT"', build_sh)
         self.assertNotIn("BASALT_WAVE_FETCH_CMD", build_sh)
