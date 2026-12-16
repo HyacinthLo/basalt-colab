@@ -18,7 +18,7 @@ Local OpenAI &amp; Anthropic gateway · Unified Web Control Console · Zero-depe
 
 ## Highlights
 
-- **Fast, lossless inference:** **100–193 tok/s** decode on a single Colab G4 with 100% lossless `exact` routing, DSpark Q8_0 speculative decoding, elastic shared FP8 KV up to **1M** (`max_running = 0` uses Basalt `v0.7.2+`'s 1-slot default for max VRAM residency; set `2..64` for concurrent slots), **32 GiB** disk conversation cache, and zero-idle-VRAM dynamic vision.
+- **Fast, lossless inference:** **100–193 tok/s** decode on a single Colab G4 with 100% lossless `exact` routing, DSpark speculative decoding (native MXFP8/MXFP4 on `1214`, `Q8_0` on `1017`), elastic shared FP8 KV up to **1M** (`max_running = 0` uses Basalt `v0.7.2+`'s 1-slot default for max VRAM residency; set `2..64` for concurrent slots), **32 GiB** disk conversation cache, and zero-idle-VRAM dynamic vision.
 - **One-command coding agent setup:** Native `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/models/{id}`, `/v1/cache/clear`, and `/apply-template` behind `http://127.0.0.1:18080`, with live-synced configs for **DeepSeek Harness (`dsh`)**, **Claude Code**, **Codex CLI**, **OpenCode**, Cursor, and SDKs.
 - **Built-in Web Control Console:** Start/stop G4, hot-reload `config.toml`, copy client configs, watch live `tok/s` & VRAM hit rate, and track Compute Unit (CU) spend at `/_console`.
 - **Strong cost protection:** Automatic idle stop, hard session cap, instant disconnect cancel, detached watchdog, and VM-side backstop timer.
@@ -52,7 +52,7 @@ basalt-colab down                   # stop G4 immediately (0 CU)
 
 ## Quantization Tiers & Measured Performance
 
-Measured on a single Google Colab G4 (**RTX PRO 6000 Blackwell 96 GB**, 176.9 GiB RAM) with lossless `exact` routing, DSpark Q8_0 draft, and in-place rank-2 abliteration active (`ud-iq1_m` defaults to **DeepSeek-V4.1-Flash-1214** with parallel tool calling and mrfakename 1214 80/80 abliteration; `--quant 1017-ud-iq1_m` and `--quant ud-iq2_xxs` stay available with 1017 62/62 abliteration):
+Measured on a single Google Colab G4 (**RTX PRO 6000 Blackwell 96 GB**, 176.9 GiB RAM) with lossless `exact` routing, DSpark speculative draft (native MXFP8/MXFP4 on `1214`, `Q8_0` on `1017`), and in-place rank-2 abliteration active (`ud-iq1_m` defaults to **DeepSeek-V4.1-Flash-1214** with parallel tool calling and mrfakename 1214 80/80 abliteration; `--quant 1017-ud-iq1_m` and `--quant ud-iq2_xxs` stay available with 1017 62/62 abliteration):
 
 | Metric | `ud-iq1_m` *(default · 1214 · `v0.8.0`)*<sup>1</sup> | `ud-iq2_xxs` *(1017 · `v0.6.1`)*<sup>1</sup> |
 | --- | --- | --- |
