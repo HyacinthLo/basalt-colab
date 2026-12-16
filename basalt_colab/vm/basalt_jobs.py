@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate pfetch.py HTTP Range job JSONs and storage plans for Basalt DeepSeek-V4.1-Flash packs.
 
-Reads the 64 KiB BASALTMF v2 header (and small `meta` section for hybrid packs) via HTTP Range
+Reads the 64 KiB BASALTMF v2/v3 header (and small `meta` section for hybrid packs) via HTTP Range
 and plans zero-SSD-expert staging (honoring Stage 0 `--ssd-dir` when fast local NVMe is present):
   - ram+ram (e.g. UD-IQ1_M, 139.1 + 103.0 GiB):
       Backbone -> /mnt/ram/model.basalt (punch-on-read) + 100% Engram -> /mnt/ram/engram.bin
@@ -14,8 +14,10 @@ and plans zero-SSD-expert staging (honoring Stage 0 `--ssd-dir` when fast local 
 import argparse, ctypes, json, os, shlex, struct, sys, tempfile, urllib.request
 
 PACKS = {
-    'iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt',
-    'ud-iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt',
+    'iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt',
+    'ud-iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt',
+    '1017-iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt',
+    '1017-ud-iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt',
     'iq2_xxs': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt',
     'ud-iq2_xxs': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt',
 }
@@ -41,8 +43,12 @@ def _range_get(url, start, end, hdr_file=None, timeout=60):
 
 def parse_header(data):
     assert len(data) == HEADER_BYTES, f'expected {HEADER_BYTES} header bytes, got {len(data)}'
-    magic, ver, nsec, file_bytes = struct.unpack('<8sIIQ', data[:24])
-    assert magic == b'BASALTMF' and ver == 2, f'bad basalt header: magic={magic!r} ver={ver}'
+    magic, ver, nsec, file_bytes, part, extra_parts = struct.unpack('<8sIIQBB', data[:26])
+    assert magic == b'BASALTMF' and ver in (2, 3), f'bad basalt header: magic={magic!r} ver={ver}'
+    if ver == 3:
+        assert part == 0 and extra_parts == 0, (
+            f'multi-part BASALTMF v3 pack (part={part}, extra_parts={extra_parts}) is not supported for single-file G4 staging'
+        )
     sections = []
     for i in range(nsec):
         off = 64 + i * 128
@@ -57,7 +63,7 @@ def read_header(url, hdr_file=None):
 
 
 def read_meta(url, sections, hdr_file=None):
-    """Fetches and parses the small BASALTMF v2 `meta` JSON section via HTTP Range."""
+    """Fetches and parses the small BASALTMF v2/v3 `meta` JSON section via HTTP Range."""
     meta_sec = next((s for s in sections if s['name'] == 'meta' and s['bytes'] > 0), None)
     if meta_sec is None:
         return {}
@@ -69,7 +75,7 @@ def read_meta(url, sections, hdr_file=None):
 
 
 def extract_engram_subtables(meta, engram_bytes):
-    """Extracts per-layer, per-ngram-order Engram byte/row spans from BASALTMF v2 `meta`."""
+    """Extracts per-layer, per-ngram-order Engram byte/row spans from BASALTMF v2/v3 `meta`."""
     eng = (meta or {}).get('engram')
     if not isinstance(eng, dict):
         return None

@@ -199,8 +199,9 @@
         </span>
         <span class="qgroup">Quant:
           <select id="qQuant" onchange="setTomlField('quant', JSON.stringify(this.value))">
-            <option value="ud-iq1_m">ud-iq1_m</option>
-            <option value="ud-iq2_xxs">ud-iq2_xxs</option>
+            <option value="ud-iq1_m">ud-iq1_m (1214)</option>
+            <option value="ud-iq2_xxs">ud-iq2_xxs (1017)</option>
+            <option value="1017-ud-iq1_m">1017-ud-iq1_m</option>
             <option value="custom">custom</option>
           </select>
         </span>
@@ -475,7 +476,7 @@ let configMeta = {
     "solo":     { max_running: 1, routing_mode: "exact",    vram_reserve_mib: 400 },
     "balanced": { max_running: 0, routing_mode: "balanced", vram_reserve_mib: 450 },
   },
-  quants: ["ud-iq1_m", "ud-iq2_xxs", "custom"],
+  quants: ["ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom"],
 };
 
 function _tomlLiteral(v) {

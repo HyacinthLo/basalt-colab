@@ -41,8 +41,8 @@ pip install --no-deps --no-build-isolation -e .
 Start your G4 endpoint (first run automatically installs `google-colab-cli==0.8.1` and walks through Google OAuth):
 
 ```bash
-basalt-colab up                     # default UD-IQ1_M (~95–108s boot, 150–193 tok/s)
-basalt-colab up --quant ud-iq2_xxs  # higher-quality 2-bit tier (129s boot, 108–143 tok/s)
+basalt-colab up                     # default 1214 UD-IQ1_M (~95–108s boot, 150–193 tok/s)
+basalt-colab up --quant ud-iq2_xxs  # 1017 2-bit tier (129s boot, 108–143 tok/s)
 basalt-colab console                # open http://127.0.0.1:18080/_console (0 CU)
 basalt-colab connect dsh            # print config for dsh | claude | codex | opencode | openai
 basalt-colab down                   # stop G4 immediately (0 CU)
@@ -52,12 +52,12 @@ basalt-colab down                   # stop G4 immediately (0 CU)
 
 ## Quantization Tiers & Measured Performance
 
-Measured on a single Google Colab G4 (**RTX PRO 6000 Blackwell 96 GB**, 176.9 GiB RAM) with lossless `exact` routing, DSpark Q8_0 draft, and in-place rank-2 abliteration active:
+Measured on a single Google Colab G4 (**RTX PRO 6000 Blackwell 96 GB**, 176.9 GiB RAM) with lossless `exact` routing, DSpark Q8_0 draft, and in-place rank-2 abliteration active (`ud-iq1_m` defaults to **DeepSeek-V4.1-Flash-1214** with parallel tool calling and mrfakename 1214 80/80 abliteration; `--quant 1017-ud-iq1_m` and `--quant ud-iq2_xxs` stay available with 1017 62/62 abliteration):
 
-| Metric | `ud-iq1_m` *(default)*<sup>1</sup> | `ud-iq2_xxs` (`v0.6.1`)<sup>1</sup> |
+| Metric | `ud-iq1_m` *(default · 1214)*<sup>1</sup> | `ud-iq2_xxs` *(1017 · `v0.6.1`)*<sup>1</sup> |
 | --- | --- | --- |
-| Pack size / storage mode | 260 GB · `ram+ram` (100% RAM+VRAM, 0 SSD I/O) | 285 GB · `ram+hybrid` (0 SSD experts, 80.1 GiB RAM Engram + 22.9 GiB SSD) |
-| Quality vs BF16 | KLD `0.2779` · Top-1 `83.88%` | KLD `0.2408` (**-13.4%**) · Top-1 `85.15%` |
+| Pack size / storage mode | 260 GB (`BASALTMF v3`) · `ram+ram` (100% RAM+VRAM, 0 SSD I/O) | 285 GB · `ram+hybrid` (0 SSD experts, 80.1 GiB RAM Engram + 22.9 GiB SSD) |
+| Checkpoint & quality | **1214** (parallel tool calls) · same 1-bit Dynamic V3.1 layout (`1017` KLD `0.2779`) | **1017** · KLD `0.2408` (**-13.4%** vs 1017 IQ1_M) · Top-1 `85.15%` |
 | Cold start (`prebuilt` `sm_120`) | **~95–108s** | **129s** (`14.6s` load, `4,366 MiB` free VRAM) |
 | `/v1/chat/completions` | **148–176.4 tok/s** | **124.9–143.4 tok/s** (`0.7s` TTFT) |
 | `/v1/completions` *(raw)* | Supported | **124.8 tok/s** (`0.2s` TTFT) |
@@ -66,7 +66,7 @@ Measured on a single Google Colab G4 (**RTX PRO 6000 Blackwell 96 GB**, 176.9 Gi
 | 9.4K long-prompt prefill | Supported | **2,045.2 tok/s** (`4.59s`, 0 Engram wait) |
 | Concurrent decode | **159.0 tok/s** (`78.7 + 80.3`, 2 streams) | Supported (`max_running = 2..64` elastic KV pool) |
 
-<sub><sup>1</sup> Measured on Colab G4 with Basalt `v0.5.7`/`v0.7.2` (`ud-iq1_m`: `97s` VM boot, `176.4 tok/s`, `95%` VRAM hit, `2.0%` PCIe) and Basalt `v0.6.1` (`ud-iq2_xxs`, `1,256 MiB` VRAM & `4.3 GiB` RAM free after 9.4K prefill, 0 OOM). Basalt `v0.8.0` adds faster CPU off-card IQ/AVX-VNNI kernels & prefill-time STQ expert residency, multi-part pack v3 support, linear streaming parsers & 31–266× faster KV prefix hashing, `POST /v1/cache/clear`, OpenAPI `/openapi.json`/`/docs`/`/redoc`, `basalt config check`, and native `sm_120a` MXFP4 indexer + DraftCost concurrent speculation.</sub>
+<sub><sup>1</sup> Measured on Colab G4 with Basalt `v0.5.7`/`v0.7.2` (`1017` `ud-iq1_m`: `97s` VM boot, `176.4 tok/s`, `95%` VRAM hit, `2.0%` PCIe) and Basalt `v0.6.1` (`ud-iq2_xxs`, `1,256 MiB` VRAM & `4.3 GiB` RAM free after 9.4K prefill, 0 OOM); `1214` `ud-iq1_m` has the identical 139.1 GiB backbone + 103.0 GiB Engram footprint. Basalt `v0.8.0` adds faster CPU off-card IQ/AVX-VNNI kernels & prefill-time STQ expert residency, pack v3 support, linear streaming parsers & 31–266× faster KV prefix hashing, `POST /v1/cache/clear`, OpenAPI `/openapi.json`/`/docs`/`/redoc`, `basalt config check`, and native `sm_120a` MXFP4 indexer + DraftCost concurrent speculation.</sub>
 
 ---
 
@@ -120,7 +120,7 @@ flowchart TB
 
 - **Local gateway & SSH tunnel:** Serves `/_console`, Basalt's native Web UI (`/`), and OpenAI/Anthropic `/v1/*` endpoints on `:18080`, forwarding over an authenticated `google-colab-cli` SSH tunnel to `gate.py` -> Basalt `v0.8.0`.
 - **Zero-SSD-expert memory tiers:** Hot experts and elastic FP8 KV stay in 96 GB VRAM, the remaining experts stay in pinned host RAM (0 routed experts spill to SSD), punch-on-read reclaims the tmpfs backbone to `~1.6 GiB`, and hybrid tiers keep hot Engram windows in RAM with only the cold tail + `32 GiB` conversation cache on SSD.
-- **Fast boot & in-place abliteration:** Uses a SHA-256 verified prebuilt `sm_120` binary (~6–14s, automatic `--basalt-ref` source fallback) and applies mrfakename's 43 KB rank-2 edit in place (~3s, zero decode overhead).
+- **Fast boot & in-place abliteration:** Uses a SHA-256 verified prebuilt `sm_120` binary (~6–14s, automatic `--basalt-ref` source fallback) and applies mrfakename's checkpoint-matched 43 KB rank-2 edit (`1214` 80/80 tensors or `1017` 62/62 tensors) in place (~3s, zero decode overhead).
 
 See **[Architecture & Engineering](docs/architecture.md)** for staging tiers, lazy multi-window Engram, Basalt patches, and local development commands.
 

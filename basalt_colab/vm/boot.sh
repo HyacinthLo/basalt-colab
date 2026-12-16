@@ -6,7 +6,7 @@
 #        - ram+hybrid  (UD-IQ2_XXS): RAM backbone + lazy multi-window RAM (~83-86 GiB) + sparse SSD tail (~17-20 GiB, parallel at t=2s)
 #   2. Parallel: fetch/build patched Basalt + fetch sparse backbone + fetch 43 KB abliteration edit
 #                (+ parallel sparse SSD Engram tail download when PARALLEL_TAIL=1)
-#   3. In-place abliteration via standalone abliterate (~1.5-3s, 62/62 tensors, tunable UNCENSOR_SCALE)
+#   3. In-place abliteration via standalone abliterate (~1.5-3s, 80/80 tensors on 1214 or 62/62 on 1017, tunable UNCENSOR_SCALE)
 #   4. Start basalt serve + POST /v1/load (awaits v0.7.0+ async registration; punch-on-read; hybrid allocates 4 GiB RowCache & defers Engram open)
 #   5. Finalize RAM Engram windows from real post-/load MemAvailable (--finalize-engram) & join SSD tail
 #   6. Warmup (triggers lazy multi-window mmap) + open gate.py on :18080 + arm VM-side hard-cap backstop
@@ -20,7 +20,7 @@ export ROUTING_MODE=${ROUTING_MODE:-exact} POOL_WORKERS=${POOL_WORKERS:-0} ENGRA
 export ENGRAM_INFLIGHT=${ENGRAM_INFLIGHT:-256}
 export CONV_CACHE_MIB=${CONV_CACHE_MIB:-32768}
 export MODEL_QUANT=${MODEL_QUANT:-ud-iq1_m}
-export MODEL_ALIAS=${MODEL_ALIAS:-DeepSeek-V4.1-Flash-1017-UD-IQ1_M}
+export MODEL_ALIAS=${MODEL_ALIAS:-DeepSeek-V4.1-Flash-1214-UD-IQ1_M}
 export MODEL_URL=${MODEL_URL:-}
 [ -s /content/secrets/hf_hdr ] && export HF_HDR=/content/secrets/hf_hdr
 R=/content/res; V=/content/vm; D=/content/basalt
@@ -33,16 +33,29 @@ st() { echo "$(( $(date +%s) - T0 ))s $(date +%T) $*" >> $R/timeline.txt; }
 seen() { grep -qE "$1" $R/timeline.txt; }
 hdr() { echo "Authorization: Bearer $(cat /content/secrets/key)"; }
 
-# Read pinned URLs & SHA-256 from $V/manifest.json
-eval "$(python3 - "$V/manifest.json" "$MODEL_QUANT" <<'EOF'
-import json, shlex, sys
+# Read pinned URLs & SHA-256 from $V/manifest.json (resolving per-pack abliteration for 1214 vs 1017)
+eval "$(python3 - "$V/manifest.json" "$MODEL_QUANT" "$MODEL_URL" <<'EOF'
+import json, os, shlex, sys
 m = json.load(open(sys.argv[1]))
 q = sys.argv[2].strip().lower()
+custom_url = sys.argv[3].strip()
 packs = m.get("packs") or {}
-pack_url = (packs.get(q) or {}).get("url") or (m.get("pack_url", "") if q in ("ud-iq1_m", "iq1_m") else "")
+pack_info = packs.get(q) or {}
+pack_url = pack_info.get("url") or (m.get("pack_url", "") if q in ("ud-iq1_m", "iq1_m") else "")
+ablit_url = os.environ.get("ABLIT_URL") or pack_info.get("abliteration_url") or ""
+ablit_sha = os.environ.get("ABLIT_SHA") or pack_info.get("abliteration_sha256") or ""
+if not ablit_url:
+    eff_url = (custom_url or pack_url).lower()
+    if "1017" in eff_url and "1214" not in eff_url:
+        p1017 = packs.get("1017-ud-iq1_m") or packs.get("ud-iq2_xxs") or {}
+        ablit_url = p1017.get("abliteration_url", "")
+        ablit_sha = p1017.get("abliteration_sha256", "")
+if not ablit_url:
+    ablit_url = m.get("abliteration_url", "")
+    ablit_sha = m.get("abliteration_sha256", "")
 for env_k, val in (
-    ("ABLIT_URL", m.get("abliteration_url", "")),
-    ("ABLIT_SHA", m.get("abliteration_sha256", "")),
+    ("ABLIT_URL", ablit_url),
+    ("ABLIT_SHA", ablit_sha),
     ("MANIFEST_PREBUILT_URL", m.get("prebuilt_url", "")),
     ("MANIFEST_PREBUILT_SHA", m.get("prebuilt_sha256", "")),
     ("MANIFEST_PACK_URL", pack_url),

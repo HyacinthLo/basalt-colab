@@ -1,6 +1,6 @@
 # AGENT_START_HERE (`basalt-colab`)
 
-`basalt-colab` is a zero-dependency Python 3.11+ package (`dependencies = []`, Linux/macOS/Windows) that runs uncensored **DeepSeek-V4.1-Flash (`UD-IQ1_M` / `UD-IQ2_XXS` / `custom` via `--pack-url`)** on a single Google Colab G4 (RTX PRO 6000 Blackwell 96 GB) via **Basalt v0.8.0**, behind a local OpenAI + Anthropic + Unified Control Console gateway.
+`basalt-colab` is a zero-dependency Python 3.11+ package (`dependencies = []`, Linux/macOS/Windows) that runs uncensored **DeepSeek-V4.1-Flash (`1214 UD-IQ1_M` [default] / `1017 UD-IQ2_XXS` / `1017-ud-iq1_m` / `custom` via `--pack-url`)** on a single Google Colab G4 (RTX PRO 6000 Blackwell 96 GB) via **Basalt v0.8.0**, behind a local OpenAI + Anthropic + Unified Control Console gateway.
 
 ```text
 clients / browser --HTTP--> basalt-colab :18080 (/_console, /_control/*, /v1/*, /)

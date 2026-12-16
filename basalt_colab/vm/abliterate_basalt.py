@@ -2,8 +2,9 @@
 """Apply mrfakename abliteration-edit.npz in-place to a .basalt DeepSeek-V4.1-Flash pack.
 
 Uses the standalone compiled `abliterate` C binary (vm/abliterate.c -DABLITERATE_STANDALONE,
-zero llama.cpp / libggml-base dependency) to edit all 62 non-zero Q8_0 / Q5_K / Q6_K target
-tensors (`blk.<L>.(attn_output_b|ffn_down_shexp).weight`) inside the pack's `gguf` section.
+zero llama.cpp / libggml-base dependency) to edit all non-zero Q8_0 / Q5_K / Q6_K target
+tensors (`blk.<L>.(attn_output_b|ffn_down_shexp).weight`, 80/80 on 1214 or 62/62 on 1017)
+inside the pack's `gguf` section (supports BASALTMF v2 and single-file v3).
 
 Usage:
   python3 abliterate_basalt.py MODEL.basalt EDIT.npz ABLITERATE_BIN [--dry-run] [--update-sha]
@@ -58,8 +59,12 @@ def load_edit_npz(path):
 
 def parse_basalt_header(hdr_bytes):
     assert len(hdr_bytes) == HEADER_BYTES
-    magic, ver, nsec, file_bytes = struct.unpack('<8sIIQ', hdr_bytes[:24])
-    assert magic == b'BASALTMF' and ver == 2, f'not a BASALTMF v2 file: magic={magic!r} ver={ver}'
+    magic, ver, nsec, file_bytes, part, extra_parts = struct.unpack('<8sIIQBB', hdr_bytes[:26])
+    assert magic == b'BASALTMF' and ver in (2, 3), f'not a BASALTMF v2/v3 file: magic={magic!r} ver={ver}'
+    if ver == 3:
+        assert part == 0 and extra_parts == 0, (
+            f'multi-part BASALTMF v3 pack (part={part}, extra_parts={extra_parts}) is not supported for in-place abliteration'
+        )
     secs = {}
     for i in range(nsec):
         entry_off = 64 + i * 128

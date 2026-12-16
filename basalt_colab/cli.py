@@ -96,7 +96,7 @@ USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash on Google Colab G
 usage: basalt-colab COMMAND [options]
   up [opts]                            start G4 (~1.5-2 min), print endpoints & live status
      -d, --detach, --no-watch          return immediately after G4 is ready (skip watch view)
-     --quant Q                         ud-iq1_m (default, 100% RAM) | ud-iq2_xxs (-13% KLD) | custom
+     --quant Q                         ud-iq1_m (default, 1214 100% RAM) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom
      --pack-url URL                    override .basalt URL (required for custom)
      --profile P                       exact (default, lossless) | solo (1 slot, 400M res) | balanced (opt-in lossy)
      --routing-mode M                  exact (default, lossless) | balanced (opt-in lossy: route-prior 0.1 + tail-skip 5)
@@ -472,7 +472,7 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
         return None
     print(f"{paint('Configuration', 'bold')}  {paint('Enter keeps the value in brackets', 'dim')}\n")
     new = cfg.clone()
-    new.basalt.quant = pick("Quant pack", "ud-iq1_m | ud-iq2_xxs | custom", cfg.basalt.quant, quant_value)
+    new.basalt.quant = pick("Quant pack", "ud-iq1_m (1214) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom", cfg.basalt.quant, quant_value)
     if new.basalt.quant == "custom":
         new.basalt.pack_url = pick(
             "Pack URL",
@@ -1168,7 +1168,7 @@ def _ask_effort_type(raw: str) -> str:
 
 def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-d", "--detach", "--no-watch", dest="detach", action="store_true", help="return immediately after G4 is ready")
-    p.add_argument("--quant", help="ud-iq1_m | ud-iq2_xxs | custom")
+    p.add_argument("--quant", help="ud-iq1_m (1214 default) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom")
     p.add_argument("--pack-url", dest="pack_url", help="override .basalt URL (required for custom)")
     p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")
     p.add_argument("--routing-mode", dest="routing_mode", help="exact (default, lossless) | balanced (opt-in lossy)")

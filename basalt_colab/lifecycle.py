@@ -130,7 +130,7 @@ STEPS = (
     ("engram_tail", r"engram tail done", "Engram SSD tail downloaded (parallel)"),
     ("model", r"backbone fetched \([^)]+\)", "model backbone downloaded"),
     ("build", r"basalt built", "Basalt built / ready"),
-    ("abliterate", r"abliteration applied", "abliteration baked into weights (62/62)"),
+    ("abliterate", r"abliteration applied", "abliteration baked into weights"),
     ("loaded", r"weights loaded", "model loaded onto GPU + RAM"),
     ("pinned", r"pin: ", "backbone storage punched & reclaimed"),
     ("engram_finalize", r"engram finalize ", "Engram RAM windows sized"),

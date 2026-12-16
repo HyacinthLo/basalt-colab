@@ -41,7 +41,7 @@ def main():
     }
     with open(os.path.join(R, "boot_check.json"), "w") as f:
         json.dump(check, f)
-    st("boot start engine=basalt model=%s ref=%s mode=%s" % (env.get("MODEL_ALIAS", "DeepSeek-V4.1-Flash-1017-UD-IQ1_M"), env.get("BASALT_REF", "pinned"), MODE))
+    st("boot start engine=basalt model=%s ref=%s mode=%s" % (env.get("MODEL_ALIAS", "DeepSeek-V4.1-Flash-1214-UD-IQ1_M"), env.get("BASALT_REF", "pinned"), MODE))
     time.sleep(BOOT_S / 2)
     if MODE == "fail":
         st("backbone FAILED")

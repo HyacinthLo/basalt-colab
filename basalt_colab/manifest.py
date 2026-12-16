@@ -16,6 +16,8 @@ class PackSpec:
     top1: float | None = None
     estimated_speed_tok_s: float = 150.0
     description: str = ""
+    abliteration_url: str = ""
+    abliteration_sha256: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +39,17 @@ class Manifest:
 
     def pack(self, quant: str) -> PackSpec | None:
         return self.packs.get(quant.strip().lower())
+
+    def abliteration_for(self, quant: str, pack_url: str = "") -> tuple[str, str]:
+        p = self.pack(quant)
+        if p and p.abliteration_url:
+            return p.abliteration_url, p.abliteration_sha256
+        url_l = pack_url.lower()
+        if "1017" in url_l and "1214" not in url_l:
+            p1017 = self.pack("1017-ud-iq1_m") or self.pack("ud-iq2_xxs")
+            if p1017 and p1017.abliteration_url:
+                return p1017.abliteration_url, p1017.abliteration_sha256
+        return self.abliteration_url, self.abliteration_sha256
 
     def colab_cli_pinned_version(self) -> str:
         _, sep, ver = self.colab_cli.partition("==")
@@ -60,6 +73,8 @@ def load_manifest(vm_dir: Path) -> Manifest:
             top1=None if info.get("top1") is None else float(info["top1"]),
             estimated_speed_tok_s=float(info.get("estimated_speed_tok_s", raw.get("estimated_speed_tok_s", 160.4))),
             description=str(info.get("description", "")),
+            abliteration_url=str(info.get("abliteration_url", "")),
+            abliteration_sha256=str(info.get("abliteration_sha256", "")),
         )
     colab_cli = raw.get("colab_cli", "google-colab-cli==0.8.1")
     raw_supported = raw.get("colab_cli_supported")

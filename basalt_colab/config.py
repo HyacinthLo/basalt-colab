@@ -30,6 +30,12 @@ QUANT_ALIASES = {
     "iq1_m": "ud-iq1_m",
     "ud-iq1_m": "ud-iq1_m",
     "ud_iq1_m": "ud-iq1_m",
+    "1214-iq1_m": "ud-iq1_m",
+    "1214-ud-iq1_m": "ud-iq1_m",
+    "1214_ud_iq1_m": "ud-iq1_m",
+    "1017-iq1_m": "1017-ud-iq1_m",
+    "1017-ud-iq1_m": "1017-ud-iq1_m",
+    "1017_ud_iq1_m": "1017-ud-iq1_m",
     "iq2_xxs": "ud-iq2_xxs",
     "ud-iq2_xxs": "ud-iq2_xxs",
     "ud_iq2_xxs": "ud-iq2_xxs",
@@ -37,14 +43,15 @@ QUANT_ALIASES = {
 }
 
 QUANT_DEFAULT_MODEL_ALIAS = {
-    "ud-iq1_m": "DeepSeek-V4.1-Flash-1017-UD-IQ1_M",
+    "ud-iq1_m": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
     "ud-iq2_xxs": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
-    "custom": "DeepSeek-V4.1-Flash-1017-Custom",
+    "1017-ud-iq1_m": "DeepSeek-V4.1-Flash-1017-UD-IQ1_M",
+    "custom": "DeepSeek-V4.1-Flash-1214-Custom",
 }
 
 DEFAULT_QUANT = "ud-iq1_m"
 DEFAULT_MODEL_ALIAS = QUANT_DEFAULT_MODEL_ALIAS[DEFAULT_QUANT]
-VALID_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "custom")
+VALID_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom")
 VALID_DRAFT_EXPERTS = (0, 32, 64, 96, 128)
 VALID_ROUTING_MODES = ("exact", "balanced")
 ROUTING_MODE_FLAGS: dict[str, dict[str, Any]] = {
@@ -72,7 +79,7 @@ class ConfigError(ValueError):
 
 
 def quant_value(text: str) -> str | None:
-    """Normalizes quantization preset names (ud-iq1_m, ud-iq2_xxs, custom)."""
+    """Normalizes quantization preset names (ud-iq1_m, ud-iq2_xxs, 1017-ud-iq1_m, custom)."""
     return QUANT_ALIASES.get(str(text).strip().lower())
 
 
@@ -816,7 +823,7 @@ class BootOverrides:
         if self.quant is not None:
             q = quant_value(self.quant)
             if not q:
-                raise ConfigError(f"invalid --quant {self.quant!r} (expected ud-iq1_m, ud-iq2_xxs, or custom)")
+                raise ConfigError(f"invalid --quant {self.quant!r} (expected ud-iq1_m, ud-iq2_xxs, 1017-ud-iq1_m, or custom)")
             want.basalt.quant = q
         if self.pack_url is not None:
             want.basalt.pack_url = self.pack_url.strip()

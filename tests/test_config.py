@@ -36,10 +36,26 @@ class ConfigAndUnitTests(unittest.TestCase):
         m = manifest.load_manifest(self.p.vm_dir)
         self.assertEqual(m.basalt_tag, "v0.8.0")
         self.assertEqual(m.pack_model_id, config.DEFAULT_MODEL_ALIAS)
+        self.assertEqual(m.pack_model_id, "DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
         self.assertIsNotNone(m.pack("ud-iq1_m"))
         self.assertIsNotNone(m.pack("ud-iq2_xxs"))
+        self.assertIsNotNone(m.pack("1017-ud-iq1_m"))
         self.assertIsNone(m.pack("ud-q2_k_xl"))
+        self.assertIn("1214-UD-IQ1_M.basalt", m.pack("ud-iq1_m").url)
         self.assertIn("UD-IQ2_XXS.basalt", m.pack("ud-iq2_xxs").url)
+        # Per-pack abliteration: 1214 uses 1214 edit, 1017 packs use 1017 edit, custom detects 1017 vs 1214
+        u1214, s1214 = m.abliteration_for("ud-iq1_m")
+        u1017_xxs, s1017_xxs = m.abliteration_for("ud-iq2_xxs")
+        u1017_iq1, s1017_iq1 = m.abliteration_for("1017-ud-iq1_m")
+        u_cust_1017, s_cust_1017 = m.abliteration_for("custom", "https://example.test/DeepSeek-V4.1-Flash-1017-X.basalt")
+        u_cust_1214, s_cust_1214 = m.abliteration_for("custom", "https://example.test/DeepSeek-V4.1-Flash-1214-X.basalt")
+        self.assertIn("1214-abliterated", u1214)
+        self.assertRegex(s1214, r"^[0-9a-f]{64}$")
+        self.assertIn("1017-abliterated", u1017_xxs)
+        self.assertEqual((u1017_xxs, s1017_xxs), (u1017_iq1, s1017_iq1))
+        self.assertEqual((u_cust_1017, s_cust_1017), (u1017_iq1, s1017_iq1))
+        self.assertEqual((u_cust_1214, s_cust_1214), (u1214, s1214))
+        self.assertNotEqual(s1214, s1017_xxs)
         self.assertEqual(colab.missing_vm_files(self.p.vm_dir), [])
 
     def test_config_toml_roundtrip_validation_and_hot_cold_diff(self) -> None:
@@ -82,8 +98,8 @@ class ConfigAndUnitTests(unittest.TestCase):
             [32768, 262144, 524288, 1048576, 5120, None, None, None],
         )
         self.assertEqual(
-            [config.quant_value(v) for v in ("iq1_m", "UD-IQ2_XXS", "q2_k_xl", "custom", "nvfp4")],
-            ["ud-iq1_m", "ud-iq2_xxs", None, "custom", None],
+            [config.quant_value(v) for v in ("iq1_m", "1214-ud-iq1_m", "1017-ud-iq1_m", "UD-IQ2_XXS", "q2_k_xl", "custom", "nvfp4")],
+            ["ud-iq1_m", "ud-iq1_m", "1017-ud-iq1_m", "ud-iq2_xxs", None, "custom", None],
         )
 
         # Validation rejects out-of-range values
@@ -130,9 +146,9 @@ class ConfigAndUnitTests(unittest.TestCase):
         cust.basalt.quant = "custom"
         with self.assertRaises(config.ConfigError):
             cust.boot_vars(manifest=m)
-        cust.basalt.pack_url = "https://huggingface.co/me/ds41/resolve/main/DeepSeek-V4.1-Flash-1017-Custom.basalt"
+        cust.basalt.pack_url = "https://huggingface.co/me/ds41/resolve/main/DeepSeek-V4.1-Flash-1214-Custom.basalt"
         bv2 = cust.boot_vars(manifest=m)
-        self.assertEqual(bv2["MODEL_ALIAS"], "DeepSeek-V4.1-Flash-1017-Custom")
+        self.assertEqual(bv2["MODEL_ALIAS"], "DeepSeek-V4.1-Flash-1214-Custom")
         self.assertEqual(bv2["MODEL_URL"], cust.basalt.pack_url)
 
     def test_legacy_state_migration(self) -> None:
@@ -308,6 +324,21 @@ class ConfigAndUnitTests(unittest.TestCase):
             bb_jobs, eng_jobs, tail_jobs = bj.build_jobs("https://example.test/m.basalt", fb, parsed, "/mnt/ram/model.basalt", "/mnt/ram/engram.bin")
             self.assertEqual((len(eng_jobs), len(tail_jobs)), (1, 0))
             self.assertEqual(sum(j["size"] for j in bb_jobs), 65536 + 4096 + 1048576 + 262144 + 65536 + 4194304)
+
+            # Single-file BASALTMF v3 (e.g. DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt) parses cleanly; multi-part v3 fails fast
+            hdr_v3 = bytearray(hdr)
+            struct.pack_into("<8sIIQBB", hdr_v3, 0, b"BASALTMF", 3, len(sections), file_bytes, 0, 0)
+            fb_v3, parsed_v3 = bj.parse_header(bytes(hdr_v3))
+            self.assertEqual((fb_v3, len(parsed_v3)), (file_bytes, len(sections)))
+            fb_ab_v3, secs_ab_v3 = ab.parse_basalt_header(bytes(hdr_v3))
+            self.assertEqual((fb_ab_v3, set(secs_ab_v3)), (file_bytes, {s[0] for s in sections}))
+
+            hdr_v3_multi = bytearray(hdr_v3)
+            struct.pack_into("<8sIIQBB", hdr_v3_multi, 0, b"BASALTMF", 3, len(sections), file_bytes, 0, 1)
+            with self.assertRaises(AssertionError):
+                bj.parse_header(bytes(hdr_v3_multi))
+            with self.assertRaises(AssertionError):
+                ab.parse_basalt_header(bytes(hdr_v3_multi))
 
             # Split Engram build_jobs produces contiguous head + tail summing to total engram
             _, head_j, split_tail_j = bj.build_jobs(
