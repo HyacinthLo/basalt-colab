@@ -34,7 +34,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
     def test_manifest_and_vm_files_in_sync(self) -> None:
         m = manifest.load_manifest(self.p.vm_dir)
-        self.assertEqual(m.basalt_tag, "v0.8.0")
+        self.assertEqual(m.basalt_tag, "v0.10.0")
         self.assertEqual(m.pack_model_id, config.DEFAULT_MODEL_ALIAS)
         self.assertEqual(m.pack_model_id, "DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
         self.assertIsNotNone(m.pack("ud-iq1_m"))

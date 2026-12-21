@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Surgical Colab G4 patches for jesdga95/basalt v0.8.0 (BASALT_COLAB_PATCH).
+"""Surgical Colab G4 patches for jesdga95/basalt v0.10.0 (BASALT_COLAB_PATCH).
 
 Note: Basalt v0.6.0 upstreamed O_DIRECT->EINVAL tmpfs fallback (#835) and alloc_ram
 MADV_HUGEPAGE (#834). Remaining patches enable zero-SSD-expert ~95s boot and
@@ -146,13 +146,13 @@ def main():
             (
                 '''    if (impl_->fd < 0) {
         impl_->no_buffering = false;
-        err = "DirectFile: cannot open " + path;
+        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";
         return false;
     }
     return finish_open(path, err, workers);''',
                 '''    if (impl_->fd < 0) {
         impl_->no_buffering = false;
-        err = "DirectFile: cannot open " + path;
+        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";
         return false;
     }
     const char* eng_head = std::getenv("BASALT_ENGRAM_FILE");
@@ -172,7 +172,10 @@ def main():
             ),
             (
                 '''    if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
-    impl_->size = (uint64_t) st.st_size;''',
+    impl_->size = (uint64_t) st.st_size;
+#if defined(BASALT_HAS_IO_URING)
+    if (impl_->uring.init(512)) return true;
+#endif''',
                 '''    if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
     if (impl_->fd2 >= 0) {
@@ -181,7 +184,10 @@ def main():
         if (impl_->size % alignment() != 0) { err = "DirectFile: split head size must be page-aligned"; close(); return false; }
         impl_->split_bytes = impl_->size;
         impl_->size += (uint64_t) st2.st_size;
-    }''',
+    }
+#if defined(BASALT_HAS_IO_URING)
+    if (impl_->fd2 < 0 && impl_->uring.init(512)) return true;
+#endif''',
             ),
             (
                 '''    if (impl_->fd >= 0) ::close(impl_->fd);
@@ -478,22 +484,22 @@ def main():
                 '#include <cstdlib>\n#include <cstring>\n#include <fstream>\n#include <sstream>\n#ifdef __linux__\n#include <fcntl.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <unistd.h>\n#endif',
             ),
             (
-                '''    std::vector<uint8_t> next;      // per-set replacement pointer
+                '''    uint64_t sets = 0;
     uint64_t used = 0;''',
-                '''    std::vector<uint8_t> next;      // per-set replacement pointer
+                '''    uint64_t sets = 0;
     uint64_t used = 0;
     std::vector<std::pair<uint32_t, uint32_t>> skip_ranges; // BASALT_COLAB_ENGRAM_MMAP: skip cold 4-gram admission''',
             ),
             (
-                '''    void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0) return;
-        const uint64_t s = mix(row) % sets;''',
-                '''    void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0) return;
+                '''    const uint8_t* find(uint32_t row) { return touch(row, nullptr); }
+    void insert(uint32_t row, const uint8_t* bytes) { touch(row, bytes); }''',
+                '''    const uint8_t* find(uint32_t row) { return touch(row, nullptr); }
+    void insert(uint32_t row, const uint8_t* bytes) {
         for (const auto& r : skip_ranges) {
             if (row >= r.first && row < r.second) return;
         }
-        const uint64_t s = mix(row) % sets;''',
+        touch(row, bytes);
+    }''',
             ),
             (
                 '''struct PleReader::Impl {
@@ -679,7 +685,7 @@ def main():
             if (m.error.empty()) m.error = lerr.empty() ? "PleReader: lazy open failed" : lerr;
             m.tickets[id].pending = 0;
             lk.unlock();
-            m.cv_done.notify_all();
+            m.signal_done();
             return Ticket{id};
         }
     }
