@@ -18,7 +18,7 @@ Local OpenAI &amp; Anthropic gateway · Unified Web Control Console · Zero-depe
 
 ## Highlights
 
-- **Fast, lossless inference:** **100–193 tok/s** decode on a single Colab G4 with 100% lossless `exact` routing, DSpark speculative decoding (native MXFP8/MXFP4 on `1214`, `Q8_0` on `1017`), elastic shared FP8 KV up to **1M** (`max_running = 0` uses Basalt `v0.7.2+`'s 1-slot default for max VRAM residency; set `2..64` for concurrent slots), **32 GiB** disk conversation cache, and zero-idle-VRAM dynamic vision.
+- **Fast, lossless inference:** **100–208 tok/s** decode on a single Colab G4 with 100% lossless `exact` routing, DSpark speculative decoding (native MXFP8/MXFP4 on `1214`, `Q8_0` on `1017`), elastic shared FP8 KV up to **1M** (`max_running = 0` uses Basalt `v0.7.2+`'s 1-slot default for max VRAM residency; set `2..64` for concurrent slots), **32 GiB** disk conversation cache, and zero-idle-VRAM dynamic vision.
 - **One-command coding agent setup:** Native `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/models/{id}`, `/v1/cache/clear`, and `/apply-template` behind `http://127.0.0.1:18080`, with live-synced configs for **DeepSeek Harness (`dsh`)**, **Claude Code**, **Codex CLI**, **OpenCode**, Cursor, and SDKs.
 - **Built-in Web Control Console:** Start/stop G4, hot-reload `config.toml`, copy client configs, watch live `tok/s` & VRAM hit rate, and track Compute Unit (CU) spend at `/_console`.
 - **Strong cost protection:** Automatic idle stop, hard session cap, instant disconnect cancel, detached watchdog, and VM-side backstop timer.
@@ -41,7 +41,7 @@ pip install --no-deps --no-build-isolation -e .
 Start your G4 endpoint (first run automatically installs `google-colab-cli==0.8.1` and walks through Google OAuth):
 
 ```bash
-basalt-colab up                     # default 1214 UD-IQ1_M (80s boot, 166–188 tok/s)
+basalt-colab up                     # default 1214 UD-IQ1_M (88s boot, 168–208 tok/s)
 basalt-colab up --quant ud-iq2_xxs  # 1017 2-bit tier (129s boot, 108–143 tok/s)
 basalt-colab console                # open http://127.0.0.1:18080/_console (0 CU)
 basalt-colab connect dsh            # print config for dsh | claude | codex | opencode | openai
@@ -54,21 +54,21 @@ basalt-colab down                   # stop G4 immediately (0 CU)
 
 Measured on a single Google Colab G4 (**RTX PRO 6000 Blackwell 96 GB**, 176.9 GiB RAM) with lossless `exact` routing, DSpark speculative draft (native MXFP8/MXFP4 on `1214`, `Q8_0` on `1017`), and in-place rank-2 abliteration active (`ud-iq1_m` defaults to **DeepSeek-V4.1-Flash-1214** with parallel tool calling and mrfakename 1214 80/80 abliteration; `--quant 1017-ud-iq1_m` and `--quant ud-iq2_xxs` stay available with 1017 62/62 abliteration):
 
-| Metric | `ud-iq1_m` *(default · 1214 · `v0.8.0`)*<sup>1</sup> | `ud-iq2_xxs` *(1017 · `v0.6.1`)*<sup>1</sup> |
+| Metric | `ud-iq1_m` *(default · 1214 · `v0.10.0`)*<sup>1</sup> | `ud-iq2_xxs` *(1017 · `v0.6.1`)*<sup>1</sup> |
 | --- | --- | --- |
 | Pack size / storage mode | 260 GB (`BASALTMF v3`) · `ram+ram` (100% RAM+VRAM, 0 SSD I/O) | 285 GB (`BASALTMF v2`) · `ram+hybrid` (0 SSD experts, 80.1 GiB RAM Engram + 22.9 GiB SSD) |
 | Checkpoint & quality | **1214** (parallel tool calls, KL `0.052` abliterated) · 1-bit Dynamic V3.1 | **1017** · KLD `0.2408` (**-13.4%** vs 1017 IQ1_M) · Top-1 `85.15%` |
-| Cold start (`prebuilt` `sm_120`) | **80s** (`10s` prebuilt + `uv.lock`, `2s` 80/80 abliterate, `10.7s` load, `255/384` VRAM experts) | **129s** (`14.6s` load, `4,366 MiB` free VRAM) |
-| `/v1/chat/completions` | **166.9 tok/s** (512-tok codegen, `0.2s` TTFT, `97.7%` VRAM hit, `0.6%` PCIe) | **124.9–143.4 tok/s** (`0.7s` TTFT) |
-| Parallel tool calling | **187.7 tok/s** (`0.4s` TTFT, `94.3%` VRAM hit, 2 parallel calls in `1.06s`) | Supported |
-| `/v1/completions` *(raw)* | Verified (`0.29s` end-to-end) | **124.8 tok/s** (`0.2s` TTFT) |
-| `/v1/responses` (Codex) | **151–193.8 tok/s** (`0.53s` end-to-end) | **110.0 tok/s** (`0.3s` TTFT) |
-| `/v1/messages` (Claude Code) | **123.5–152.5 tok/s** (`0.53s` end-to-end) | **107.5 tok/s** (`0.6s` TTFT) |
-| Multimodal vision (`--image`) | **166.7 tok/s** (`527 ms` dynamic encode, `2.03s` end-to-end) | Supported |
+| Cold start (`prebuilt` `sm_120`) | **88s** (`9s` prebuilt + `uv.lock`, `2s` 80/80 abliterate, `10.7s` load, `80.6 GiB` VRAM + `51.3 GiB` RAM) | **129s** (`14.6s` load, `4,366 MiB` free VRAM) |
+| `/v1/chat/completions` | **191.9 tok/s** (512-tok codegen, `0.2s` TTFT, `97.5%` VRAM hit, `0.6%` PCIe, `acc=72%`) | **124.9–143.4 tok/s** (`0.7s` TTFT) |
+| Parallel tool calling | **208.2 tok/s** (`0.3s` TTFT, `94.6%` VRAM hit, 2 parallel calls in `0.85s`, `acc=76%`) | Supported |
+| `/v1/completions` *(raw)* | Verified (`0.30s` end-to-end) | **124.8 tok/s** (`0.2s` TTFT) |
+| `/v1/responses` (Codex) | **138.8–193.8 tok/s** (`0.32s` e2e, single-channel `reasoning.summary` verified) | **110.0 tok/s** (`0.3s` TTFT) |
+| `/v1/messages` (Claude Code) | **167.5 tok/s** (`0.1s` TTFT, `0.39s` e2e, `96.1%` VRAM hit) | **107.5 tok/s** (`0.6s` TTFT) |
+| Multimodal vision (`--image`) | **178.6 tok/s** (`520 ms` single / `474 ms` 2-adjacent-image dynamic encode, `1.03–1.19s` e2e) | Supported |
 | 9.4K long-prompt prefill | Supported (`0 ms` Engram overhead) | **2,045.2 tok/s** (`4.59s`, 0 Engram wait) |
 | Concurrent decode | **159.0 tok/s** (`78.7 + 80.3`, 2 streams) | Supported (`max_running = 2..64` elastic KV pool) |
 
-<sub><sup>1</sup> Live Colab G4 E2E verified on Basalt `v0.8.0` + `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (`80s` VM boot, `80.6 GiB` VRAM + `51.3 GiB` RAM, `model.basalt` punched to `1.6 GiB`, `166.9–187.7 tok/s`, `94.1–97.7%` VRAM hit, `0.6–2.1%` PCIe, `0 ms` Engram, plus `/openapi.json` & `POST /v1/cache/clear`; concurrent 2-stream & peak Responses numbers from `v0.5.7` 1017 baseline) and Basalt `v0.6.1` (`ud-iq2_xxs`, `1,256 MiB` VRAM & `4.3 GiB` RAM free after 9.4K prefill, 0 OOM). Basalt `v0.10.0` (pinned & prebuilt `sm_120`) adds uncapped native-Linux page-locked RAM expert residency, Linux `io_uring` `DirectFile` + on-demand LRU `RowCache`, DeepSeek-V4.1-Flash MXFP8/MXFP4/BF16 & CUDA graph capture fixes (`#2836`), >131K streaming conversation resume + branched disk checkpoint retention, single-channel Responses thinking for Codex, Anthropic `/v1/messages` overflow compaction wording, adjacent multi-image support, and DSML tool-call fixes.</sub>
+<sub><sup>1</sup> Live Colab G4 E2E verified (`16/16` pass) on Basalt `v0.10.0` + `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (`88s` VM boot, `9s` prebuilt + `uv.lock`, `2s` 80/80 abliterate, `10.7s` load placing `80.6 GiB` VRAM + `51.3 GiB` RAM, `model.basalt` punched to `1.6 GiB`, `191.9 tok/s` sustained 512-tok codegen [**+15%** vs `v0.8.0`], `208.2 tok/s` parallel tool calling, `167.5 tok/s` Anthropic `/v1/messages`, single-channel Codex `/v1/responses` thinking, `178.6 tok/s` single & adjacent 2-image dynamic vision, `/openapi.json`, `/apply-template`, and `POST /v1/cache/clear`; concurrent 2-stream & peak Responses numbers from `v0.5.7` 1017 baseline) and Basalt `v0.6.1` (`ud-iq2_xxs`, `1,256 MiB` VRAM & `4.3 GiB` RAM free after 9.4K prefill, 0 OOM).</sub>
 
 ---
 
