@@ -357,8 +357,17 @@ def _split_engram_bytes(engram_bytes, ram_total_gib, ram_budget_gib, reserve_gib
     return head, int(engram_bytes) - head
 
 
-def plan_storage(backbone_bytes, engram_bytes, ram_total_gib, disk_free_gib, vram_gib=96.0, explicit_budget_gib=0, ssd_dir='/content'):
-    """Computes zero-SSD-expert staging plan (ram+ram, ram+hybrid/ram+ssd, or ssd+hybrid/ssd+ssd)."""
+def plan_storage(
+    backbone_bytes,
+    engram_bytes,
+    ram_total_gib,
+    disk_free_gib,
+    vram_gib=96.0,
+    explicit_budget_gib=0,
+    ssd_dir='/content',
+    wave_enabled=False,
+):
+    """Computes zero-SSD-expert staging plan (ram+ram, ram+hybrid/ram+ssd, opt-in wave/wave+*, or ssd+hybrid/ssd+ssd)."""
     ssd_dir = (ssd_dir or '/content').rstrip('/') or '/content'
     bb_gib = backbone_bytes / GIB
     eng_gib = engram_bytes / GIB
@@ -386,7 +395,7 @@ def plan_storage(backbone_bytes, engram_bytes, ram_total_gib, disk_free_gib, vra
     if both_fit_ram:
         stage_mode = 'ram+ram'
         model_path = '/mnt/ram/model.basalt'
-        engram_path = '/mnt/ram/engram.bin'
+        engram_path = '/mnt/ram/engram.bin' if engram_bytes > 0 else ''
         punch_file = '/mnt/ram/model.basalt'
         auto_budget = max(55, min(160, int(ram_needed_gib + 4)))
         ram_budget = int(explicit_budget_gib) if int(explicit_budget_gib) > 0 else int(auto_budget)
@@ -417,6 +426,44 @@ def plan_storage(backbone_bytes, engram_bytes, ram_total_gib, disk_free_gib, vra
             engram_head_bytes = 0
             engram_tail_bytes = int(engram_bytes)
             parallel_tail = True
+    elif wave_enabled:
+        # Stage 1 Micro-Wave (dormant unless explicitly opted in via --enable-wave):
+        # 0 bytes backbone on SSD! Base non-expert sections + active micro-wave chunk live in
+        # /mnt/ram/model.basalt (fetched -> loaded -> punched in ascending file-offset order).
+        model_path = '/mnt/ram/model.basalt'
+        punch_file = '/mnt/ram/model.basalt'
+        auto_budget = max(100, int(ram_total_gib - 26))
+        ram_budget = int(explicit_budget_gib) if int(explicit_budget_gib) > 0 else int(auto_budget)
+        if engram_bytes <= 0:
+            stage_mode = 'wave'
+            engram_path = ''
+            engram_head_bytes = 0
+            engram_tail_bytes = 0
+            parallel_tail = False
+        else:
+            est_ram_experts = int(explicit_budget_gib) if int(explicit_budget_gib) > 0 else max(55, int(ram_needed_gib + 6))
+            head_b, tail_b = _split_engram_bytes(engram_bytes, ram_total_gib, est_ram_experts)
+            if head_b > 0:
+                if tail_b / GIB > float(disk_free_gib) - 8.0:
+                    raise RuntimeError(
+                        f'Engram tail ({tail_b / GIB:.1f} GiB) does not fit in {ssd_dir} disk ({disk_free_gib:.1f} GiB free)'
+                    )
+                stage_mode = 'wave+hybrid'
+                engram_path = '/mnt/ram/engram.bin'
+                engram_tail_path = f'{ssd_dir}/engram_tail.bin'
+                engram_head_bytes = head_b
+                engram_tail_bytes = tail_b
+                parallel_tail = True
+            else:
+                if eng_gib > float(disk_free_gib) - 8.0:
+                    raise RuntimeError(
+                        f'Engram ({eng_gib:.1f} GiB) does not fit in {ssd_dir} disk ({disk_free_gib:.1f} GiB free)'
+                    )
+                stage_mode = 'wave+ssd'
+                engram_path = f'{ssd_dir}/engram.bin'
+                engram_head_bytes = 0
+                engram_tail_bytes = int(engram_bytes)
+                parallel_tail = True
     else:
         if bb_gib > float(disk_free_gib) - 6.0:
             raise RuntimeError(
@@ -446,7 +493,7 @@ def plan_storage(backbone_bytes, engram_bytes, ram_total_gib, disk_free_gib, vra
                     f'Engram ({eng_gib:.1f} GiB) does not fit in {ssd_dir} disk ({disk_free_gib:.1f} GiB free)'
                 )
             stage_mode = 'ssd+ssd'
-            engram_path = f'{ssd_dir}/engram.bin'
+            engram_path = f'{ssd_dir}/engram.bin' if engram_bytes > 0 else ''
             engram_head_bytes = 0
             engram_tail_bytes = int(engram_bytes)
             parallel_tail = False
@@ -467,7 +514,16 @@ def plan_storage(backbone_bytes, engram_bytes, ram_total_gib, disk_free_gib, vra
     }
 
 
-def build_jobs(url, file_bytes, sections, backbone_dest, engram_dest, engram_tail_dest='', engram_head_bytes=0):
+def build_jobs(
+    url,
+    file_bytes,
+    sections,
+    backbone_dest,
+    engram_dest,
+    engram_tail_dest='',
+    engram_head_bytes=0,
+    exclude_experts=False,
+):
     backbone_jobs = [{
         'url': url,
         'dest': backbone_dest,
@@ -483,6 +539,8 @@ def build_jobs(url, file_bytes, sections, backbone_dest, engram_dest, engram_tai
         if s['name'] == 'engram':
             assert eng_sec is None, 'multiple engram sections found'
             eng_sec = s
+        elif exclude_experts and s['name'] == 'experts':
+            continue
         else:
             backbone_jobs.append({
                 'url': url,
@@ -492,7 +550,8 @@ def build_jobs(url, file_bytes, sections, backbone_dest, engram_dest, engram_tai
                 'dest_off': s['offset'],
                 'size': s['bytes'],
             })
-    assert eng_sec is not None, 'expected 1 engram section, found 0'
+    if eng_sec is None:
+        return backbone_jobs, [], []
 
     eng_total = eng_sec['bytes']
     if engram_tail_dest and 0 < int(engram_head_bytes) < eng_total:
@@ -618,6 +677,10 @@ def main():
     ap.add_argument('--test-punch', default=None, help='Probe FALLOC_FL_PUNCH_HOLE support in directory')
     ap.add_argument('--plan', action='store_true',
                     help='Read remote 64 KiB header and emit shell exports for optimal storage staging')
+    ap.add_argument('--enable-wave', action='store_true',
+                    help='Opt-in to Stage 1 Micro-Wave zero-SSD backbone streaming when backbone exceeds /mnt/ram (off by default)')
+    ap.add_argument('--exclude-experts', action='store_true',
+                    help='Omit the `experts` section from --backbone-jobs (streamed on demand by Loader::run in wave modes)')
     ap.add_argument('--ssd-dir', default='/content')
     ap.add_argument('--ram-total-gib', type=float, default=176.0)
     ap.add_argument('--disk-free-gib', type=float, default=220.0)
@@ -674,6 +737,8 @@ def main():
 
     if args.plan:
         bb_bytes, eng_bytes = summarize_sections(sections)
+        exp_sec = next((s for s in sections if s['name'] == 'experts' and s['bytes'] > 0), None)
+        experts_range = f"{exp_sec['offset']}:{exp_sec['offset'] + exp_sec['bytes']}" if exp_sec else ''
         try:
             plan = plan_storage(
                 bb_bytes,
@@ -683,6 +748,7 @@ def main():
                 vram_gib=args.vram_gib,
                 explicit_budget_gib=args.ram_budget,
                 ssd_dir=args.ssd_dir,
+                wave_enabled=(bool(args.enable_wave) and bool(experts_range)),
             )
         except RuntimeError as e:
             sys.stderr.write(f'PLAN ERROR: {e}\n')
@@ -701,6 +767,7 @@ def main():
             ('ENGRAM_GIB', str(plan['engram_gib'])),
             ('RAM_NEEDED_GIB', str(plan['ram_needed_gib'])),
             ('MODEL_FILE_BYTES', str(file_bytes)),
+            ('EXPERTS_RANGE', experts_range),
             ('MODEL_URL', url),
         ):
             print(f'export {k}={shlex.quote(v)}')
@@ -715,12 +782,13 @@ def main():
         args.engram_dest,
         engram_tail_dest=args.engram_tail_dest,
         engram_head_bytes=args.engram_head_bytes,
+        exclude_experts=args.exclude_experts,
     )
 
-    eng_sec = next(s for s in sections if s['name'] == 'engram' and s['bytes'] > 0)
-    eng_total = eng_sec['bytes']
+    eng_sec = next((s for s in sections if s['name'] == 'engram' and s['bytes'] > 0), None)
+    eng_total = eng_sec['bytes'] if eng_sec is not None else 0
 
-    if args.engram_plan_out and args.engram_tail_dest:
+    if args.engram_plan_out and args.engram_tail_dest and eng_sec is not None:
         meta = read_meta(url, sections, hf_hdr)
         engram_info = extract_engram_subtables(meta, eng_total)
         if args.no_initial_ssd:
@@ -750,8 +818,9 @@ def main():
     if args.engram_tail_jobs and tail_jobs:
         _write_json(args.engram_tail_jobs, tail_jobs)
     if args.engram_size_out:
+        eng_out = eng_total if (args.engram_plan_out or not eng_jobs) else eng_jobs[0]['size']
         with open(args.engram_size_out, 'w') as f:
-            f.write(str(eng_total if args.engram_plan_out else eng_jobs[0]['size']) + '\n')
+            f.write(str(eng_out) + '\n')
 
     bb_gb = sum(j['size'] for j in bb_jobs) / 1e9
     eng_gb = sum(j['size'] for j in eng_jobs) / 1e9

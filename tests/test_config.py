@@ -377,7 +377,7 @@ class ConfigAndUnitTests(unittest.TestCase):
             self.assertLessEqual(p_iq2["engram_tail_bytes"], int(28 * GIB))
             self.assertEqual(p_iq2["engram_head_bytes"] + p_iq2["engram_tail_bytes"], int(103.0 * GIB))
 
-            # Larger custom pack (> tmpfs, <= VRAM+RAM zero-SSD-expert cap) falls back cleanly to ssd+hybrid
+            # Larger custom pack (> tmpfs, <= VRAM+RAM zero-SSD-expert cap) stays on ssd+hybrid by default (wave dormant)
             p_ssd = bj.plan_storage(
                 int(205.0 * GIB), int(103.0 * GIB), ram_total_gib=176.9, disk_free_gib=236.0, vram_gib=95.6,
             )
@@ -385,6 +385,44 @@ class ConfigAndUnitTests(unittest.TestCase):
                 (p_ssd["stage_mode"], p_ssd["model_path"], p_ssd["engram_path"], p_ssd["engram_tail_path"], p_ssd["parallel_tail"]),
                 ("ssd+hybrid", "/content/model.basalt", "/mnt/ram/engram.bin", "/content/engram_tail.bin", False),
             )
+
+            # Opt-in Stage 1 Micro-Wave (wave_enabled=True): 0 bytes backbone on SSD for both Engram and zero-Engram packs
+            p_wave_hyb = bj.plan_storage(
+                int(194.3 * GIB), int(125.9 * GIB), ram_total_gib=176.9, disk_free_gib=236.0, vram_gib=95.6, wave_enabled=True,
+            )
+            self.assertEqual(
+                (p_wave_hyb["stage_mode"], p_wave_hyb["model_path"], p_wave_hyb["engram_path"], p_wave_hyb["engram_tail_path"], p_wave_hyb["parallel_tail"]),
+                ("wave+hybrid", "/mnt/ram/model.basalt", "/mnt/ram/engram.bin", "/content/engram_tail.bin", True),
+            )
+            self.assertEqual(p_wave_hyb["punch_file"], "/mnt/ram/model.basalt")
+            self.assertEqual(p_wave_hyb["engram_head_bytes"] + p_wave_hyb["engram_tail_bytes"], int(125.9 * GIB))
+
+            # Zero-Engram large pack (e.g. Mistral 5 Flash 422B MXFP4 ~228 GiB) fits zero-SSD via opt-in `wave`
+            p_wave_noeng = bj.plan_storage(
+                int(228.0 * GIB), 0, ram_total_gib=176.9, disk_free_gib=220.0, vram_gib=95.6, wave_enabled=True,
+            )
+            self.assertEqual(
+                (p_wave_noeng["stage_mode"], p_wave_noeng["model_path"], p_wave_noeng["engram_path"], p_wave_noeng["engram_tail_path"], p_wave_noeng["parallel_tail"]),
+                ("wave", "/mnt/ram/model.basalt", "", "", False),
+            )
+            self.assertEqual(p_wave_noeng["punch_file"], "/mnt/ram/model.basalt")
+
+            # Stage 1 Micro-Wave exclude_experts=True omits `experts` section while preserving full sparse dest_size
+            bb_base, _, _ = bj.build_jobs(
+                "https://example.test/m.basalt", fb, parsed, "/mnt/ram/model.basalt", "/mnt/ram/engram.bin",
+                exclude_experts=True,
+            )
+            self.assertEqual(sum(j["size"] for j in bb_base), 65536 + 4096 + 1048576 + 262144 + 65536)
+            self.assertTrue(all(j["dest_size"] == fb for j in bb_base))
+
+            # Zero-Engram pack build_jobs returns empty engram lists cleanly
+            noeng_secs = [s for s in parsed if s["name"] != "engram"]
+            bb_ne, eng_ne, tail_ne = bj.build_jobs(
+                "https://example.test/m.basalt", fb, noeng_secs, "/mnt/ram/model.basalt", "",
+                exclude_experts=True,
+            )
+            self.assertEqual((len(eng_ne), len(tail_ne)), (0, 0))
+            self.assertEqual(sum(j["size"] for j in bb_ne), 65536 + 4096 + 1048576 + 262144 + 65536)
 
             with self.assertRaises(RuntimeError):
                 bj.plan_storage(int(294.2 * GIB), int(104.4 * GIB), ram_total_gib=176.9, disk_free_gib=236.0, vram_gib=95.6)
@@ -497,6 +535,22 @@ class ConfigAndUnitTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr + log_file.read_text(encoding="utf-8"))
             self.assertEqual(hashlib.sha256(dest.read_bytes()).hexdigest(), hashlib.sha256(payload).hexdigest())
             self.assertIn("DONE", log_file.read_text(encoding="utf-8"))
+
+            # Verify --keepalive zero-fork HTTP/1.1 Keep-Alive + os.pwrite path (used by wave_fetch.sh)
+            dest_ka = self.tmp / "fetched_ka.bin"
+            jobs_ka = self.tmp / "jobs_ka.json"
+            log_ka = self.tmp / "pfetch_ka.log"
+            injected_503[0] = True
+            jobs_ka.write_text(json.dumps([dict(j, dest=str(dest_ka)) for j in jobs]), encoding="utf-8")
+            r_ka = subprocess.run(
+                [sys.executable, str(self.p.vm_dir / "pfetch.py"), str(jobs_ka),
+                 "--keepalive", "--workers", "4", "--chunk-mb", "1", "--min-avail-mib", "1",
+                 "--tag", "unit-ka", "--log", str(log_ka)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_ka.returncode, 0, r_ka.stderr + log_ka.read_text(encoding="utf-8"))
+            self.assertEqual(hashlib.sha256(dest_ka.read_bytes()).hexdigest(), hashlib.sha256(payload).hexdigest())
+            self.assertIn("(keepalive,", log_ka.read_text(encoding="utf-8"))
         finally:
             srv.shutdown()
             srv.server_close()
@@ -876,7 +930,12 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertNotIn('-r "$S/requirements.txt"', build_sh)
         self.assertIn('grep -a -q "BASALT_ENGRAM_LAZY_OPEN"', build_sh)
         self.assertIn('grep -a -q "BASALT_ENGRAM_INFLIGHT"', build_sh)
-        self.assertNotIn("BASALT_WAVE_FETCH_CMD", build_sh)
+        self.assertIn(
+            '{ [ -z "${BASALT_WAVE_FETCH_CMD:-}" ] || grep -a -q "BASALT_WAVE_FETCH_CMD" "$S/bin/basalt"; }',
+            build_sh,
+        )
+        boot_sh = (self.p.vm_dir / "boot.sh").read_text(encoding="utf-8")
+        self.assertIn("export ENABLE_WAVE=${ENABLE_WAVE:-0}", boot_sh)
 
     def test_stage0_and_multiwindow_engram_planner(self) -> None:
         sys.path.insert(0, str(self.p.vm_dir))
@@ -1015,11 +1074,11 @@ class ConfigAndUnitTests(unittest.TestCase):
             serve_sh = (self.p.vm_dir / "serve.sh").read_text(encoding="utf-8")
             self.assertIn("stage0: selected fast local scratch", boot_sh)
             self.assertIn("--finalize-engram", boot_sh)
-            self.assertNotIn("BASALT_WAVE_FETCH_CMD", boot_sh)
+            self.assertIn('BASALT_WAVE_FETCH_CMD="$V/wave_fetch.sh"', boot_sh)
             self.assertIn("BASALT_ENGRAM_LAZY_OPEN=1", boot_sh)
             self.assertIn("BASALT_ENGRAM_LAYOUT", serve_sh)
             self.assertIn("BASALT_ENGRAM_INFLIGHT", serve_sh)
-            self.assertNotIn("BASALT_WAVE_FETCH_CMD", serve_sh)
+            self.assertIn("BASALT_WAVE_FETCH_CMD", serve_sh)
 
             # 6) lifecycle.STEPS matches ram+ram and hybrid multi-window timeline lines
             from basalt_colab import clients, lifecycle

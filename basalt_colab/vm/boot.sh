@@ -22,6 +22,7 @@ export CONV_CACHE_MIB=${CONV_CACHE_MIB:-32768}
 export MODEL_QUANT=${MODEL_QUANT:-ud-iq1_m}
 export MODEL_ALIAS=${MODEL_ALIAS:-DeepSeek-V4.1-Flash-1214-UD-IQ1_M}
 export MODEL_URL=${MODEL_URL:-}
+export ENABLE_WAVE=${ENABLE_WAVE:-0}
 [ -s /content/secrets/hf_hdr ] && export HF_HDR=/content/secrets/hf_hdr
 R=/content/res; V=/content/vm; D=/content/basalt
 mkdir -p $R /mnt/ram /content/patch $D
@@ -133,10 +134,12 @@ VRAM_GIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/
 VRAM_GIB=${VRAM_GIB:-96.0}
 mountpoint -q /mnt/ram || mount -t tmpfs -o size=${TMPFS_GIB}G tmpfs /mnt/ram
 
-# Inspect remote 64 KiB .basalt header and plan ram+ram / ram+hybrid / ssd+hybrid (fail-fast if > VM RAM+VRAM)
+# Inspect remote 64 KiB .basalt header and plan ram+ram / ram+hybrid / opt-in wave* / ssd+hybrid (fail-fast if > VM RAM+VRAM)
+PLAN_WAVE_ARGS=()
+[ "$ENABLE_WAVE" = 1 ] && PLAN_WAVE_ARGS=(--enable-wave)
 PLAN_OUT=$(python3 $V/basalt_jobs.py --plan --quant "$MODEL_QUANT" --url "$MODEL_URL" \
   --ssd-dir "$SSD_DIR" --ram-total-gib "$RAM_GIB" --disk-free-gib "$DISK_FREE_GIB" --vram-gib "$VRAM_GIB" \
-  --ram-budget "$RAM_BUDGET" 2> $R/plan_err.txt) || {
+  --ram-budget "$RAM_BUDGET" "${PLAN_WAVE_ARGS[@]}" 2> $R/plan_err.txt) || {
   st "storage plan FAILED ($(tr '\n' ' ' < $R/plan_err.txt))"
   exit 1
 }
@@ -156,6 +159,17 @@ if [[ "$STAGE_MODE" == ssd+* ]]; then
   st "punch probe $SSD_DIR ok"
 fi
 
+# Stage 1 Micro-Wave (dormant unless ENABLE_WAVE=1 selects wave / wave+*):
+# stream experts on demand in /mnt/ram/model.basalt (0 bytes backbone on SSD)
+WAVE_JOB_ARGS=()
+if [[ "$STAGE_MODE" == wave || "$STAGE_MODE" == wave+* ]] && [ -n "${EXPERTS_RANGE:-}" ]; then
+  export BASALT_WAVE_FETCH_CMD="$V/wave_fetch.sh"
+  export BASALT_EXPERTS_RANGE="$EXPERTS_RANGE"
+  export BASALT_WAVE_CHUNK_GIB="${WAVE_CHUNK_GIB:-12}"
+  export MODEL_FILE_BYTES
+  WAVE_JOB_ARGS=(--exclude-experts)
+fi
+
 if [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
   # Hybrid modes: allocate RowCache during /load, defer Engram mmap/open until post-/load real MemAvailable finalize
   export BASALT_ENGRAM_LAZY_OPEN=1
@@ -169,7 +183,7 @@ if [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
     --engram-dest "$ENGRAM_PATH" --engram-jobs "$R/j_basalt_eng.json" \
     --engram-tail-dest "$ENGRAM_TAIL_PATH" --engram-head-bytes "${ENGRAM_HEAD_BYTES:-0}" \
     --engram-tail-jobs "$R/j_basalt_eng_tail.json" \
-    --engram-size-out "$R/engram_size.txt" "${PLAN_EXTRA_ARGS[@]}" > $R/fetch.log 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
+    --engram-size-out "$R/engram_size.txt" "${WAVE_JOB_ARGS[@]}" "${PLAN_EXTRA_ARGS[@]}" > $R/fetch.log 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
   ENGRAM_TOTAL_SIZE=$(cat $R/engram_size.txt)
   # Pre-create logical full-size 0-block sparse SSD file for parallel/delta range writes
   python3 -I -c "
@@ -182,15 +196,17 @@ else
   python3 $V/basalt_jobs.py --quant "$MODEL_QUANT" --url "$MODEL_URL" \
     --backbone-dest "$MODEL_PATH" --backbone-jobs "$R/j_basalt_bb.json" \
     --engram-dest "$ENGRAM_PATH" --engram-jobs "$R/j_basalt_eng.json" \
-    --engram-size-out "$R/engram_size.txt" > $R/fetch.log 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
+    --engram-size-out "$R/engram_size.txt" "${WAVE_JOB_ARGS[@]}" > $R/fetch.log 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
   ENGRAM_HEAD_SIZE=$(cat $R/engram_size.txt)
-  # Pre-create 0-block sparse Engram file so PleReader::open sees exact logical size during /load
-  python3 -I -c "
+  if [ -n "${ENGRAM_PATH:-}" ] && [ "${ENGRAM_HEAD_SIZE:-0}" -gt 0 ]; then
+    # Pre-create 0-block sparse Engram file so PleReader::open sees exact logical size during /load
+    python3 -I -c "
 import os
 f = os.open('$ENGRAM_PATH', os.O_WRONLY | os.O_CREAT, 0o644)
 os.ftruncate(f, int('$ENGRAM_HEAD_SIZE'))
 os.close(f)
 "
+  fi
 fi
 
 # Launch parallel build + abliteration fetch + backbone fetch (+ SSD Engram tail if PARALLEL_TAIL=1!)
@@ -307,13 +323,15 @@ if [ "${BASALT_ENGRAM_LAZY_OPEN:-0}" = 1 ]; then
       && st "engram tail delta done ($ENGRAM_TAIL_PATH)" || { st "engram tail delta FAILED"; exit 1; }
   fi
 else
-  # Non-hybrid fast path (ram+ram UD-IQ1_M, ram+ssd, ssd+ssd)
-  if [ "$STAGE_MODE" != "ram+ssd" ] || [ "${PARALLEL_TAIL:-0}" = 0 ]; then
-    ENG_WORKERS=$WORKERS
-    ENG_CHUNK=128
-    [[ "$ENGRAM_PATH" != /mnt/ram/* ]] && { ENG_WORKERS=$SSD_WORKERS; ENG_CHUNK=64; }
-    python3 $V/pfetch.py $R/j_basalt_eng.json --workers $ENG_WORKERS --chunk-mb $ENG_CHUNK --tag basalt-eng --log $R/fetch.log \
-      && st "engram done ($ENGRAM_PATH)" || { [ -n "$PID_TAIL" ] && kill $PID_TAIL 2>/dev/null || true; st "engram FAILED"; exit 1; }
+  # Non-hybrid fast path (ram+ram UD-IQ1_M, ram+ssd, ssd+ssd, or zero-Engram wave)
+  if [ -n "${ENGRAM_PATH:-}" ] && [ -s "$R/j_basalt_eng.json" ] && grep -q '"url"' "$R/j_basalt_eng.json"; then
+    if [ "$STAGE_MODE" != "ram+ssd" ] || [ "${PARALLEL_TAIL:-0}" = 0 ]; then
+      ENG_WORKERS=$WORKERS
+      ENG_CHUNK=128
+      [[ "$ENGRAM_PATH" != /mnt/ram/* ]] && { ENG_WORKERS=$SSD_WORKERS; ENG_CHUNK=64; }
+      python3 $V/pfetch.py $R/j_basalt_eng.json --workers $ENG_WORKERS --chunk-mb $ENG_CHUNK --tag basalt-eng --log $R/fetch.log \
+        && st "engram done ($ENGRAM_PATH)" || { [ -n "$PID_TAIL" ] && kill $PID_TAIL 2>/dev/null || true; st "engram FAILED"; exit 1; }
+    fi
   fi
   if [ -n "$PID_TAIL" ]; then
     wait $PID_TAIL
