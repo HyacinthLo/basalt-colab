@@ -128,15 +128,19 @@ def _python_from_script(path: Path) -> str | None:
     if not lines:
         return None
     shebang = lines[0][2:].strip()
+    shebang_unquoted = shebang.strip('"').strip("'")
+    if _is_python_name(os.path.basename(shebang_unquoted)) and os.path.exists(shebang_unquoted):
+        return shebang_unquoted
     try:
-        tokens = shlex.split(shebang)
+        tokens = shlex.split(shebang, posix=not IS_WIN)
     except ValueError:
         tokens = shebang.split()
     if not tokens:
         return None
-    first = tokens[0]
+    first = tokens[0].strip('"').strip("'")
     if os.path.basename(first) == "env":
         for tok in tokens[1:]:
+            tok = tok.strip('"').strip("'")
             if tok.startswith("-") or "=" in tok:
                 continue
             if _is_python_name(os.path.basename(tok)):
@@ -242,10 +246,12 @@ def find_colab_python(colab_exe: str | None = None) -> str | None:
         py = _python_from_windows_exe(real_path)
         if py:
             return py
-    else:
-        py = _python_from_script(real_path)
-        if py:
-            return py
+
+    py = _python_from_script(real_path)
+    if py:
+        return py
+
+    if not IS_WIN:
         sib = real_path.parent / "python3"
         if sib.is_file():
             return str(sib)

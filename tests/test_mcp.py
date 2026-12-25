@@ -256,12 +256,14 @@ class TestColabMcpAndRates(unittest.TestCase):
         # Nonexistent explicit path returns None
         self.assertIsNone(mcp.find_colab_python(colab_exe=str(self.tmp / "nonexistent-colab")))
 
-        # Script shebang extracts target Python cleanly
+        # Script shebang extracts target Python cleanly (on POSIX and Windows Git Bash / text scripts)
         fake_py = self.tmp / "python3"
         fake_py.write_text("", encoding="utf-8")
         fake_colab_script = self.tmp / "colab"
         fake_colab_script.write_text(f"#!{fake_py}\nimport sys\n", encoding="utf-8")
-        self.assertEqual(mcp.find_colab_python(colab_exe=str(fake_colab_script)), str(fake_py))
+        got_script = mcp.find_colab_python(colab_exe=str(fake_colab_script))
+        self.assertIsNotNone(got_script)
+        self.assertEqual(Path(got_script or "").resolve(), fake_py.resolve())
 
         # pip/uv space-safe wrapper script
         spaced_dir = self.tmp / "with space"
@@ -270,7 +272,34 @@ class TestColabMcpAndRates(unittest.TestCase):
         spaced_py.write_text("", encoding="utf-8")
         trampoline = self.tmp / "colab_trampoline"
         trampoline.write_text(f"#!/bin/sh\n'''exec' '{spaced_py}' \"$0\" \"$@\"\n' '''\n", encoding="utf-8")
-        self.assertEqual(mcp.find_colab_python(colab_exe=str(trampoline)), str(spaced_py))
+        got_tramp = mcp.find_colab_python(colab_exe=str(trampoline))
+        self.assertIsNotNone(got_tramp)
+        self.assertEqual(Path(got_tramp or "").resolve(), spaced_py.resolve())
+
+        # Windows .exe launcher: sibling python.exe and embedded #!...python.exe trailer
+        win_venv = self.tmp / "win_venv"
+        win_venv.mkdir()
+        win_py = win_venv / "python.exe"
+        win_py.write_bytes(b"MZ")
+        win_colab = win_venv / "colab.exe"
+        win_colab.write_bytes(b"MZ")
+        got_sib = mcp.find_colab_python(colab_exe=str(win_colab))
+        self.assertIsNotNone(got_sib)
+        self.assertEqual(Path(got_sib or "").resolve(), win_py.resolve())
+
+        win_bin = self.tmp / "win_bin"
+        win_bin.mkdir()
+        win_tramp = win_bin / "colab.exe"
+        win_tramp.write_bytes(b"MZ\x00\x00#!" + str(win_py).encode("utf-8") + b"\r\nPK\x03\x04")
+        got_embed = mcp.find_colab_python(colab_exe=str(win_tramp))
+        self.assertIsNotNone(got_embed)
+        self.assertEqual(Path(got_embed or "").resolve(), win_py.resolve())
+
+        # Simulate Windows mode (IS_WIN=True) on text shebang scripts too
+        with mock.patch.object(mcp, "IS_WIN", True):
+            got_win_script = mcp.find_colab_python(colab_exe=str(fake_colab_script))
+            self.assertIsNotNone(got_win_script)
+            self.assertEqual(Path(got_win_script or "").resolve(), fake_py.resolve())
 
     def test_mcp_discovery_token_refresh_retries_handover_and_dual_teardown(self) -> None:
         state = _MockMcpState()
