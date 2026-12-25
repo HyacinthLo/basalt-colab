@@ -87,7 +87,7 @@ basalt-colab restart                      # apply cold engine changes cleanly
 
 ### Hot Reload vs Cold Restart
 
-- **Hot (applied live, 0 downtime via `/_control/reload`):** `colab.idle_min`, `colab.max_hours`, `colab.wait_gpu`, `colab.wait_gpu_min`, `colab.orphan_boot_s`, `proxy.strict_model`, `basalt.effort`.
+- **Hot (applied live, 0 downtime via `/_control/reload`):** `colab.idle_min`, `colab.max_hours`, `colab.wait_gpu`, `colab.wait_gpu_min`, `colab.orphan_boot_s`, `colab.alloc_backend`, `colab.mcp_quota_project`, `proxy.strict_model`, `basalt.effort`.
 - **Cold (applied on next `up` / `restart`):** All engine-level `basalt.*` fields (`quant`, `pack_url`, `ref`, `max_context`, `max_running`, `kv`, `vision`, `spec`, `draft_experts`, `routing_mode`, `engram_cache_mib`, `conv_cache_mib`, `vram_reserve_mib`, `resident_budget_gib`, `answer_room`, `uncensor*`, `workers`, `sampling.*`).
 
 ### Performance Profiles
@@ -110,16 +110,21 @@ basalt-colab restart                      # apply cold engine changes cleanly
 
 ## 4. Troubleshooting
 
-### Colab `503 Service Unavailable` When Allocating G4
+### G4 Allocation: Colab Remote MCP + `colab` CLI Takeover (and `503` / `FAILED_PRECONDITION` Retries)
 
-Colab's regional G4 capacity is temporarily full or another session is using your quota:
+By default (`colab.alloc_backend = "auto"`), `basalt-colab` allocates G4 runtimes through **Google Colab Remote MCP** (`https://colaboratory.googleapis.com/mcp`) reusing your existing `google-colab-cli` OAuth credentials, then registers the allocated runtime directly into `google-colab-cli`'s `SessionState` store (reconciling its endpoint via `list_assignments()`) so `upload`, `exec`, SSH tunnel, and `stop` all run natively through `colab`:
 
 ```bash
-basalt-colab up --wait-gpu 60   # server-hold-aware ~35–38s cycle up to 60 min (0 = unlimited)
-colab sessions                  # check active Colab sessions
+basalt-colab doctor                                # check Colab MCP & quota project readiness (0 CU)
+basalt-colab up --wait-gpu 60                      # MCP-first allocation with paced retries up to 60 min (0 = unlimited)
+basalt-colab up --alloc-backend cli --wait-gpu 60  # force legacy `colab new` allocation path
+basalt-colab config set mcp_quota_project MY_PROJ  # pin an explicit GCP X-Goog-User-Project (auto-discovered by default)
+colab sessions                                     # inspect active Colab sessions
 ```
 
-`--wait-gpu` disables `google-colab-cli`'s nested internal retries (`COLAB_CLI_ASSIGN_RETRIES=0`, `COLAB_CLI_REQUEST_TIMEOUT=90`) and adapts to Google's ~30.15s server-side long-poll on `POST /tun/m/assign`: after a confirmed `>=25s` server hold it sleeps only **3–6s** (~83% active window coverage at ~1.6 POST/min, `<=31s` cancel latency), while enforcing a `42–52s` floor on fast 503s and an escalating **3–7 min** cooldown on `429`/`412` throttle responses. On uncertain outcomes (`ReadTimeout`/`502`/`504`/`412`), it reconciles via `colab sessions` and aborts immediately if an unmanaged `[?]` orphan runtime appears so compute units never leak. Real auth/quota/`411`/rejected-accelerator errors fail fast (ignoring accidental status-code hex substrings in Colab notebook hashes); if a newly entitled account hits persistent 503s, open `https://colab.research.google.com/` once in a browser to accept Terms of Service. `basalt-colab` only manages its configured `[colab].session` (default `basalt-ds41`) and never touches your other Colab VMs.
+- **Auto-discovery & transparent fallback:** When `colab.mcp_quota_project` is blank, `basalt-colab` probes your active GCP projects with read-only `list_runtimes` and caches the working `X-Goog-User-Project` in `state/mcp_state.json`. If no GCP quota project is accessible (or MCP returns `403` / API disabled), `alloc_backend = "auto"` transparently falls back to legacy `colab new` (set `alloc_backend = "mcp"` to require MCP strictly, or `"cli"` to skip MCP).
+- **Idempotent retries & server-hold pacing:** On MCP `DEADLINE_EXCEEDED`, `basalt-colab` preserves the identical UUID4 `requestId` so retries wait on the in-flight creation without spawning duplicate VMs, and reconciles newly created runtimes via `list_runtimes` (never touching pre-existing unrelated Colab sessions). MCP `FAILED_PRECONDITION` and legacy `colab new` 503s both use single-layer server-hold-aware pacing (3–6s rest after a `>=25s` server hold; `42–52s` cycle floor on fast failures), while rate-limit responses (`RESOURCE_EXHAUSTED` / `429` / CLI `412`) trigger an escalating **3–7 min** cooldown.
+- **Zero-leak handover & dual teardown:** If native `colab` CLI takeover fails or boot is cancelled mid-handover, `basalt-colab` immediately tears down the runtime. During `down`, idle auto-stop, hard cap, or `_watchdog` recovery, `basalt-colab` stops via `colab stop` and verifies deletion via MCP `list_runtimes` / `delete_runtime`, and refreshes >60 min proxy tokens via MCP `get_runtime` during tunnel repair. Real auth/quota/rejected-accelerator errors fail fast; if a newly entitled account hits persistent failures, open `https://colab.research.google.com/` once in a browser to accept Terms of Service. `basalt-colab` only manages its configured `[colab].session` (default `basalt-ds41`) and never touches your other Colab VMs.
 
 ### Headless Linux / WSL2 / Docker / SSH Keyring Errors
 

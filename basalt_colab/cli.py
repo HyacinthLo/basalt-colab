@@ -74,6 +74,7 @@ from basalt_colab.config import (
 )
 from basalt_colab.lifecycle import UPSTREAM_TIMEOUT, mmss, run_watchdog, stop_cloud
 from basalt_colab.manifest import Manifest, load_manifest
+from basalt_colab.mcp import mcp_doctor_status
 from basalt_colab.paths import IS_WIN, Paths, get_paths, migrate_legacy_state
 from basalt_colab.proxy import serve, write_opencode_config
 from basalt_colab.term import (
@@ -102,6 +103,7 @@ usage: basalt-colab COMMAND [options]
      --routing-mode M                  exact (default, lossless) | balanced (opt-in lossy: route-prior 0.1 + tail-skip 5)
      --max-running N                   max concurrent slots (0=engine default 1 in v0.7.2+; 2..64 concurrent)
      --uncensor-scale S                refusal-removal multiplier (0.0=off, 1.0=default, 1.15-1.25=stronger)
+     --alloc-backend B                 auto (default: Colab MCP + CLI takeover, CLI fallback) | mcp | cli
      --wait-gpu [MIN]                  retry G4 allocation (default 120m; 0 = unlimited; fail-fast on auth/quota errors)
      --no-notify                       disable terminal bell on ready/failure
      --basalt-ref REF                  build an upstream Basalt tag/branch/SHA from source
@@ -117,13 +119,14 @@ usage: basalt-colab COMMAND [options]
   env [--sh|--powershell|--json]       print live-synced OPENAI_*, ANTHROPIC_*, BASALT_API_KEY exports
   ask [opts] TEXT                      one-shot stream (--effort VAL, --max, --no-think, --hide-think, --max-tokens N, --image PATH)
   logs [-f|--follow] [--local|--vm]    local proxy log (-f live tail) plus VM boot timeline, Basalt server & engine logs
-  doctor                               diagnose Python, OpenSSH, Colab CLI, OAuth balance, config.toml, VM payload & port
+  doctor                               diagnose Python, OpenSSH, Colab CLI, OAuth balance, Colab MCP, config.toml, VM payload & port
   setup                                install Colab CLI, complete Google OAuth, create keys & migrate legacy state/
   serve [--detached]                   run the local proxy in the foreground (Ctrl+C stops the GPU too)
 
 env: BASALT_COLAB_HOME, BASALT_COLAB_PORT, BASALT_COLAB_BIND, BASALT_COLAB_QUANT, BASALT_COLAB_PACK_URL,
      BASALT_COLAB_PROFILE, BASALT_COLAB_ROUTING_MODE, BASALT_COLAB_ANSWER_ROOM (auto|0..65536),
      BASALT_COLAB_UNCENSOR, BASALT_COLAB_UNCENSOR_SCALE, BASALT_COLAB_IDLE_MIN, BASALT_COLAB_MAX_HOURS,
+     BASALT_COLAB_ALLOC_BACKEND (auto|mcp|cli), BASALT_COLAB_MCP_QUOTA_PROJECT,
      BASALT_COLAB_WAIT_GPU, BASALT_COLAB_WAIT_GPU_MIN, BASALT_COLAB_NO_NOTIFY, BASALT_COLAB_REF,
      BASALT_COLAB_MAX_CONTEXT (32K..1M), BASALT_COLAB_PARALLEL (1-4), BASALT_COLAB_KV (fp8|fp16),
      BASALT_COLAB_EFFORT, BASALT_COLAB_STRICT_MODEL, HF_TOKEN, BASALT_COLAB_YES=1"""
@@ -347,7 +350,7 @@ def endpoint_info(paths: Paths, cfg: Config, manifest: Manifest, port: int, bal:
     ):
         print(f"  {name:<10} {paint(value, 'cyan')}")
     bal_str = f" · balance {bal:.1f}" if bal is not None else ""
-    print("\n" + paint(f"  About {manifest.g4_cu_per_hour:.0f} compute units/hr{bal_str} · stops after {minutes(cfg.colab.idle_min)} idle", "dim"))
+    print("\n" + paint(f"  About {manifest.g4_cu_per_hour:g} compute units/hr{bal_str} · stops after {minutes(cfg.colab.idle_min)} idle", "dim"))
 
 
 def stopped_note(kind: str, rest: str) -> None:
@@ -504,7 +507,7 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
 def cmd_setup(paths: Paths, cfg: Config, manifest: Manifest) -> None:
     bal = ensure_setup(paths, cfg, manifest)
     print(f"Setup done. Config: {paths.config_file}")
-    print(f"Colab balance: {bal:.1f} compute units (~{bal / manifest.g4_cu_per_hour:.0f} GPU hours).")
+    print(f"Colab balance: {bal:.1f} compute units (~{bal / manifest.g4_cu_per_hour:.1f} GPU hours at {manifest.g4_cu_per_hour:g} CU/hr).")
     print(f"Next: {cli_name()} up   (or {cli_name()} console)")
 
 
@@ -1112,6 +1115,17 @@ def cmd_doctor(paths: Paths, cfg: Config, manifest: Manifest) -> None:
     if c_ok:
         bal, _ = colab_usage()
         check("Colab OAuth", bal is not None, f"balance {bal:.1f} CU" if bal is not None else f"not logged in (run {cli_name()} setup)")
+        if bal is not None:
+            if cfg.colab.alloc_backend == "cli":
+                check("Colab MCP", True, "disabled (colab.alloc_backend = cli)")
+            else:
+                mcp_ok, mcp_detail = mcp_doctor_status(paths, cfg, colab_exe=colab_cmd()[0])
+                if mcp_ok:
+                    check("Colab MCP", True, mcp_detail)
+                elif cfg.colab.alloc_backend == "auto":
+                    warn("Colab MCP", f"unavailable ({mcp_detail}); will fall back to colab CLI")
+                else:
+                    check("Colab MCP", False, f"unavailable ({mcp_detail})")
     missing_vm = missing_vm_files(paths.vm_dir)
     check("VM payload", not missing_vm, f"{paths.vm_dir} (Basalt {manifest.basalt_tag})" if not missing_vm else f"missing: {', '.join(missing_vm)}")
     check("Config", True, f"{paths.config_file} ({'saved' if paths.config_file.exists() else 'defaults'}) · {cfg.describe_engine()}")
@@ -1174,6 +1188,7 @@ def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--routing-mode", dest="routing_mode", help="exact (default, lossless) | balanced (opt-in lossy)")
     p.add_argument("--max-running", dest="max_running", type=int, help="max concurrent slots (0=default 1 in v0.7.2+, 1-64)")
     p.add_argument("--uncensor-scale", dest="uncensor_scale", type=float, help="refusal-removal multiplier (0.0-2.0)")
+    p.add_argument("--alloc-backend", dest="alloc_backend", help="auto (default: MCP first + CLI fallback) | mcp | cli")
     p.add_argument(
         "--wait-gpu",
         dest="wait_gpu",
@@ -1257,7 +1272,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("--local", action="store_true", help="local proxy log only")
     p_logs.add_argument("--vm", action="store_true", help="VM logs only")
 
-    sub.add_parser("doctor", help="diagnose Python, OpenSSH, Colab CLI, OAuth balance, config, VM payload & port")
+    sub.add_parser("doctor", help="diagnose Python, OpenSSH, Colab CLI, OAuth balance, Colab MCP, config, VM payload & port")
     sub.add_parser("setup", help="install Colab CLI, complete Google OAuth, create keys & migrate legacy state/")
 
     p_serve = sub.add_parser("serve", help="run the local proxy in the foreground")
@@ -1305,6 +1320,7 @@ def main(argv: list[str] | None = None) -> None:
             overrides = BootOverrides(
                 wait_gpu=True if ns.wait_gpu is not None else None,
                 wait_gpu_min=None if ns.wait_gpu in (None, _WAIT_GPU_DEFAULT) else float(ns.wait_gpu),
+                alloc_backend=ns.alloc_backend,
                 basalt_ref=ns.basalt_ref,
                 quant=ns.quant,
                 pack_url=ns.pack_url,

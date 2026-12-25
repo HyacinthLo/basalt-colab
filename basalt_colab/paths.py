@@ -56,6 +56,10 @@ class Paths:
     def serve_out_file(self) -> Path:
         return self.state_dir / "serve.out"
 
+    @property
+    def mcp_state_file(self) -> Path:
+        return self.state_dir / "mcp_state.json"
+
     def ensure_dirs(self) -> None:
         self.config_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)

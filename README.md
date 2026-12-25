@@ -120,7 +120,7 @@ flowchart TB
   style G4 fill:#6e76810f,stroke:#8b949e,stroke-width:1.2px,stroke-dasharray:4 4
 ```
 
-- **Local gateway & SSH tunnel:** Serves `/_console`, Basalt's native Web UI (`/`), and OpenAI/Anthropic `/v1/*` endpoints on `:18080`, forwarding over an authenticated `google-colab-cli` SSH tunnel to `gate.py` -> Basalt `v0.10.0`.
+- **MCP-first allocation & local gateway:** Allocates G4 via Colab Remote MCP (`https://colaboratory.googleapis.com/mcp`, reusing `google-colab-cli`'s OAuth credentials with automatic `colab new` fallback) and hands the runtime natively to `google-colab-cli` for upload, `exec`, SSH tunnel (`gate.py` -> Basalt `v0.10.0`), and dual-verified teardown. Serves `/_console`, Basalt's native Web UI (`/`), and OpenAI/Anthropic `/v1/*` endpoints on `:18080`.
 - **Zero-SSD-expert memory tiers:** Hot experts and elastic FP8 KV stay in 96 GB VRAM, the remaining experts stay in pinned host RAM (0 routed experts spill to SSD), punch-on-read reclaims the tmpfs backbone to `~1.6 GiB`, and hybrid tiers keep hot Engram windows in RAM with only the cold tail + `32 GiB` conversation cache on SSD.
 - **Fast boot & in-place abliteration:** Uses a SHA-256 verified prebuilt `sm_120` binary (~6–14s, automatic `--basalt-ref` source fallback) and applies mrfakename's checkpoint-matched 43 KB rank-2 edit (`1214` 80/80 tensors or `1017` 62/62 tensors) in place (~3s, zero decode overhead).
 
@@ -130,7 +130,7 @@ See **[Architecture & Engineering](docs/architecture.md)** for staging tiers, la
 
 ## Cost & Safety
 
-Colab G4 bills **~8.9 CU/hour** while running and **0 CU** when stopped (~22 hrs/mo on Google AI Pro, ~11 hrs/mo on Colab Pro). Six independent safeguards protect your balance:
+Colab G4 bills **~12.35 CU/hour** while running and **0 CU** when stopped (~16 hrs/mo on Google AI Pro, ~8 hrs/mo on Colab Pro). Six independent safeguards protect your balance:
 
 - **0.5s disconnect cancel** aborts active GPU decode if a client hangs up, and **orphan-boot abort** (`30s`) cancels cold starts with no waiting clients.
 - **Idle auto-stop** (`30 min`, hot-reloadable) and **hard session cap** (`6 hr`, hot-reloadable) stop G4 automatically.

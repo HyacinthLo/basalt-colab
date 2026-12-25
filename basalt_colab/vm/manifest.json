@@ -43,6 +43,6 @@
   "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
   "colab_cli": "google-colab-cli==0.8.1",
   "colab_cli_supported": ["0.7.5", "0.7.6", "0.8.0", "0.8.1"],
-  "g4_cu_per_hour": 8.9,
+  "g4_cu_per_hour": 12.35,
   "estimated_speed_tok_s": 160.4
 }

@@ -38,13 +38,15 @@ Next, [`basalt_jobs.py`](../basalt_colab/vm/basalt_jobs.py) reads the remote 64 
 
 ---
 
-## 4. Six-Layer Cost Protection
+## 4. Allocation Strategy & Six-Layer Cost Protection
+
+- **MCP-first allocation + native `colab` CLI takeover ([`mcp.py`](../basalt_colab/mcp.py)):** Under default `colab.alloc_backend = "auto"`, `basalt-colab` calls Colab Remote MCP (`https://colaboratory.googleapis.com/mcp`, pure stdlib JSON-RPC 2.0) using OAuth2 tokens read through a cross-env stdin/stdout bridge to `google-colab-cli` (supporting isolated `uv tool` / `pipx` / `pyenv` Python environments with zero runtime deps). Once `create_runtime` provisions a G4, the bridge reconciles its `endpoint` against `list_assignments()`, writes `SessionState` into `google-colab-cli`'s store, and verifies `colab exec` takeover so upload, boot, SSH tunnel, and `stop` run natively via `colab`. `DEADLINE_EXCEEDED` preserves the same UUID4 `requestId` plus `list_runtimes` baseline-diff reconciliation; tunnel repair refreshes >60 min proxy tokens via `get_runtime`; teardown verifies zero leftover runtimes via both `colab stop` and MCP `delete_runtime`. If no GCP quota project is accessible, `auto` falls back cleanly to legacy `colab new`.
 
 1. **`0.5s` `MSG_PEEK` disconnect cancel** (`proxy.py`) — aborts active GPU prefill/decode and cancels cold-start waits when a client hangs up.
 2. **Orphan cold-start abort** (`orphan_boot_s = 30s`) — cancels VM boot if all waiting clients disconnect.
 3. **Idle auto-stop** (`idle_min = 30m`, hot-reloadable) — stops G4 automatically when idle.
 4. **Proxy hard cap** (`max_hours = 6h`, hot-reloadable) — enforces maximum session duration.
-5. **Detached `_watchdog` process** — survives a `SIGKILL` of the local proxy.
+5. **Detached `_watchdog` process** — survives a `SIGKILL` of the local proxy (stops via `colab stop` + MCP `delete_runtime` fallback).
 6. **VM-side hard-cap timer** (`boot.sh`) — kills Basalt and wipes `/content/secrets` if your laptop sleeps or loses network.
 
 ---

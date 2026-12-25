@@ -94,7 +94,7 @@ def load_manifest(vm_dir: Path) -> Manifest:
         abliteration_url=raw["abliteration_url"],
         abliteration_sha256=raw["abliteration_sha256"],
         colab_cli=colab_cli,
-        g4_cu_per_hour=float(raw.get("g4_cu_per_hour", 8.9)),
+        g4_cu_per_hour=float(raw.get("g4_cu_per_hour", 12.35)),
         estimated_speed_tok_s=float(raw.get("estimated_speed_tok_s", 160.4)),
         packs=packs,
         colab_cli_supported=supported,

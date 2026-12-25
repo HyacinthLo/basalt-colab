@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from enum import StrEnum
 from typing import Any
@@ -42,6 +43,18 @@ from basalt_colab.colab import (
 )
 from basalt_colab.config import BootOverrides, Config, ConfigError, diff_hot_cold
 from basalt_colab.manifest import Manifest
+from basalt_colab.mcp import (
+    ColabCliBridge,
+    ColabMcpClient,
+    McpAuthError,
+    McpError,
+    McpErrorKind,
+    McpUnavailableError,
+    classify_mcp_error,
+    ensure_mcp_runtime_deleted,
+    prepare_mcp_client,
+    refresh_mcp_session_token,
+)
 from basalt_colab.paths import IS_WIN, Paths
 from basalt_colab.usage import UsageLedger
 
@@ -100,14 +113,15 @@ def alloc_retry_delay(
     delay_scale: float = 1.0,
     consecutive_rate_limits: int = 0,
 ) -> float:
-    """Computes jittered single-layer sleep between single-shot `colab new` attempts.
+    """Computes jittered single-layer sleep between single-shot G4 allocation attempts.
 
-    With COLAB_CLI_ASSIGN_RETRIES=0, each normal 503 on `POST /tun/m/assign` already holds ~30.15s
-    server-side before returning. When `attempt_dt >= 25s` confirms that full server hold, a short
-    3-6s jittered rest maximizes active server-window coverage (~83%) at ~1.6 POST/min (strictly
-    serialized, close to google-colab-cli's 1.49 POST/min first-retry rate). If Colab ever returns
-    a fast 503 (<25s), a 42-52s cycle floor prevents bursting; 429/412 triggers an escalating
-    180-240s -> 300-420s cooldown.
+    Applies to both Colab Remote MCP `create_runtime` and legacy `colab new`
+    (`COLAB_CLI_ASSIGN_RETRIES=0`). Normal capacity failures (`FAILED_PRECONDITION` on MCP or
+    503 on `POST /tun/m/assign`) often hold ~30s server-side before returning. When
+    `attempt_dt >= 25s` confirms that full server hold, a short 3-6s jittered rest maximizes
+    active server-window coverage (~83%) while staying strictly serialized. Fast failures (<25s)
+    enforce a 42-52s cycle floor; rate-limit errors (429 / `RESOURCE_EXHAUSTED` / CLI 412)
+    trigger an escalating 180-240s -> 300-420s cooldown.
     """
     scale = max(0.02, delay_scale)
     if rate_limited:
@@ -211,7 +225,9 @@ def run_watchdog(paths: Paths, session: str, t0: float, deadline: float, idle_mi
                 if not session_alive(session):
                     break
                 time.sleep(5)
-            logger.log(f"watchdog {session}: session {'STILL ACTIVE' if session_alive(session) else 'stopped'}")
+            mcp_still = ensure_mcp_runtime_deleted(paths, s or {}, logger)
+            still_alive = session_alive(session) or mcp_still
+            logger.log(f"watchdog {session}: session {'STILL ACTIVE' if still_alive else 'stopped'}")
             return
         time.sleep(max(0.2, min(poll, deadline - now)))
 
@@ -236,7 +252,7 @@ def stop_cloud(
     reason: str,
     served: int = 0,
 ) -> tuple[bool, float | None, float | None]:
-    """Kills tunnel, wipes VM secrets, stops Colab session, records usage.jsonl; returns (still_alive, cu, ran_s)."""
+    """Kills tunnel, wipes VM secrets, stops Colab session (CLI + MCP fallback), records usage.jsonl."""
     session = (s or {}).get("name") or cfg.colab.session
     s = s or {"name": session}
     kill_rec(s.get("tunnel"))
@@ -249,9 +265,12 @@ def stop_cloud(
                 break
             time.sleep(5)
     still = session_alive(session)
+    if s.get("mcp_runtime_name"):
+        mcp_still = ensure_mcp_runtime_deleted(paths, s, logger)
+        still = still or mcp_still
     bal, _ = colab_usage()
     alloc_t0 = s.get("allocated_ts") or s.get("t0")
-    billed = was_alive or (s.get("stages") or {}).get("allocated") is not None
+    billed = was_alive or bool(s.get("mcp_runtime_name")) or (s.get("stages") or {}).get("allocated") is not None
     alloc_ts = float(alloc_t0) if (alloc_t0 is not None and billed) else None
     ran = max(0.0, time.time() - alloc_ts) if alloc_ts is not None else None
     cu = (ran / 3600.0 * manifest.g4_cu_per_hour) if ran is not None else None
@@ -572,6 +591,194 @@ class Manager:
             self._check_stop()
             time.sleep(min(0.5, max(0.05, end - time.time())))
 
+    def _handover_mcp_runtime(
+        self,
+        *,
+        client: ColabMcpClient,
+        bridge: ColabCliBridge,
+        quota_project: str,
+        session: str,
+        rt: dict[str, Any],
+        s: dict[str, Any],
+        baseline_endpoints: set[str],
+    ) -> None:
+        """Registers an MCP-allocated G4 runtime in google-colab-cli and verifies native CLI takeover."""
+        if not rt.get("connectionInfo") and rt.get("name"):
+            g_res = client.get_runtime(quota_project, str(rt["name"]), timeout=30.0)
+            if g_res.http_status == 200 and not g_res.is_error and g_res.structured.get("connectionInfo"):
+                rt = g_res.structured
+        rt_name = str(rt.get("name") or "")
+        s["alloc_backend"] = "mcp"
+        s["mcp_runtime_name"] = rt_name
+        s["mcp_quota_project"] = quota_project
+        save_session(self.paths, s)
+
+        def _cleanup_on_abort() -> None:
+            colab_run(["stop", "-s", session], 60)
+            if rt_name:
+                client.delete_runtime(quota_project, rt_name, timeout=30.0)
+
+        try:
+            self._check_stop()
+            info = bridge.register_session(
+                session,
+                rt,
+                accelerator="G4",
+                shape="SHAPE_STANDARD",
+                baseline_endpoints=sorted(baseline_endpoints),
+            )
+            s["mcp_endpoint"] = info["endpoint"]
+            s["mcp_token_expires_at"] = info.get("expire_time", "")
+            save_session(self.paths, s)
+            self._check_stop()
+            rc, out = colab_run(["exec", "-s", session, "--timeout", "45"], 60, "print('CLI_TAKEOVER_OK')")
+            if rc != 0 or "CLI_TAKEOVER_OK" not in out:
+                raise StartError(f"colab CLI takeover check failed after MCP allocation (rc={rc}): {out.strip()[-200:]}")
+            self.logger.log(
+                f"MCP G4 allocated ({rt_name}, endpoint={info['endpoint']}) and handed over to colab CLI [{session}]"
+            )
+        except BaseException:
+            _cleanup_on_abort()
+            raise
+
+    def _alloc_via_mcp(
+        self,
+        *,
+        cfg: Config,
+        session: str,
+        s: dict[str, Any],
+        alloc_backend: str,
+        wait_gpu: bool,
+        wait_limit_min: float,
+        alloc_start: float,
+        deadline: float | None,
+        max_attempts: int | None,
+        delay_scale: float,
+        baseline_endpoints: set[str],
+    ) -> bool:
+        """Allocates a G4 via Colab Remote MCP and hands over natively to google-colab-cli.
+
+        Returns True on success, False to fall back to legacy `colab new` (only in `auto` mode),
+        or raises StartError on permanent/exhausted/orphan/cancelled failures.
+        """
+        try:
+            client, bridge, quota_project, _ = prepare_mcp_client(self.paths, cfg)
+        except (McpUnavailableError, McpAuthError, McpError) as exc:
+            if alloc_backend == "auto":
+                self.logger.log(f"MCP allocator unavailable ({exc}); falling back to colab CLI")
+                return False
+            raise StartError(f"MCP allocation unavailable: {exc}") from exc
+
+        self.logger.log(f"allocating G4 via Colab Remote MCP (quota_project={quota_project})")
+        ok_base, base_rts, _ = client.list_runtimes(quota_project, timeout=30.0)
+        baseline_names = {str(r.get("name")) for r in base_rts if r.get("name")} if ok_base else set()
+
+        attempt = 0
+        consecutive_rl = 0
+        pending_request_id = ""
+        while True:
+            self._check_stop()
+            req_id = pending_request_id or str(uuid.uuid4())
+            res = client.create_runtime(
+                quota_project,
+                request_id=req_id,
+                accelerator="G4",
+                shape="SHAPE_STANDARD",
+                timeout=120.0,
+            )
+            kind = classify_mcp_error(res)
+            if kind is McpErrorKind.OK and (res.structured.get("connectionInfo") or res.structured.get("name")):
+                self._handover_mcp_runtime(
+                    client=client,
+                    bridge=bridge,
+                    quota_project=quota_project,
+                    session=session,
+                    rt=res.structured,
+                    s=s,
+                    baseline_endpoints=baseline_endpoints,
+                )
+                with self.cond:
+                    self.alloc_note = ""
+                    self._bump()
+                return True
+
+            attempt += 1
+            brief = " ".join(res.text.split())[-240:] or f"HTTP {res.http_status}"
+            if kind is McpErrorKind.UNAVAILABLE_BACKEND:
+                if alloc_backend == "auto":
+                    self.logger.log(f"MCP create_runtime unavailable ({brief}); falling back to colab CLI")
+                    return False
+                raise StartError(f"MCP allocation rejected ({brief})")
+
+            rate_limited = kind is McpErrorKind.RATE_LIMIT
+            if kind is McpErrorKind.DEADLINE:
+                # Preserve the exact requestId so retry waits on the in-flight creation without duplicating it.
+                pending_request_id = req_id
+                consecutive_rl = 0
+            else:
+                pending_request_id = ""
+                consecutive_rl = consecutive_rl + 1 if rate_limited else 0
+
+            self.logger.log(
+                f"MCP allocation attempt {attempt} failed in {res.elapsed_s:.1f}s ({kind}"
+                f"{f', rate-limit cooldown #{consecutive_rl}' if rate_limited else ''}): {brief}"
+            )
+            self._check_stop()
+
+            if kind in (McpErrorKind.DEADLINE, McpErrorKind.UNCERTAIN):
+                ok_chk, rts_now, _ = client.list_runtimes(quota_project, timeout=30.0)
+                if ok_chk:
+                    new_rts = [r for r in rts_now if str(r.get("name") or "") not in baseline_names]
+                    for rt in new_rts:
+                        spec = rt.get("runtimeSpec") or {}
+                        if spec.get("accelerator") == "G4":
+                            self.logger.log(
+                                f"MCP allocation attempt {attempt} reconciled via list_runtimes: {rt.get('name')}"
+                            )
+                            self._handover_mcp_runtime(
+                                client=client,
+                                bridge=bridge,
+                                quota_project=quota_project,
+                                session=session,
+                                rt=rt,
+                                s=s,
+                                baseline_endpoints=baseline_endpoints,
+                            )
+                            with self.cond:
+                                self.alloc_note = ""
+                                self._bump()
+                            return True
+                    if new_rts:
+                        names = ", ".join(str(r.get("name") or "?") for r in new_rts)
+                        raise StartError(
+                            f"MCP allocation timed out or failed after provisioning unexpected runtime(s) {names} "
+                            "(aborting to avoid leaking compute units)"
+                        )
+
+            is_permanent = kind in (McpErrorKind.PERMANENT, McpErrorKind.AUTH)
+            hit_attempts = max_attempts is not None and attempt >= max_attempts
+            hit_deadline = deadline is not None and time.time() >= deadline
+            if is_permanent or hit_attempts or hit_deadline:
+                raise StartError("no G4 GPU from Colab MCP (none free, or plan has no compute units): " + brief[-200:])
+
+            wait_s = alloc_retry_delay(
+                attempt,
+                res.elapsed_s,
+                rate_limited=rate_limited,
+                wait_gpu=wait_gpu,
+                delay_scale=delay_scale,
+                consecutive_rate_limits=consecutive_rl,
+            )
+            elapsed_s = time.time() - alloc_start
+            cap_note = f" / {wait_limit_min:g}m" if (wait_gpu and wait_limit_min > 0) else ""
+            rl_note = ", cooldown" if rate_limited else ""
+            with self.cond:
+                self.alloc_note = (
+                    f"waiting for G4 GPU via MCP (attempt {attempt + 1}, elapsed {mmss(elapsed_s)}{cap_note}{rl_note}, retry in {max(1, int(wait_s))}s)"
+                )
+                self._bump()
+            self._sleep_cancelable(wait_s)
+
     def _launch(self, *, baseline_orphans: set[str] | None = None) -> dict[str, Any]:
         cfg = self.cfg
         session = cfg.colab.session
@@ -579,6 +786,7 @@ class Manager:
             applied = self._overrides.apply_to(cfg, manifest=self.manifest)
             cfg.basalt = applied.basalt
             env_vars = cfg.boot_vars(manifest=self.manifest)
+            alloc_backend = self._overrides.resolve_alloc_backend(cfg)
         except ConfigError as e:
             raise StartError(str(e)) from e
         try:
@@ -608,6 +816,7 @@ class Manager:
             "model": model_id,
             "quant": cfg.basalt.quant,
             "basalt_ref": env_vars.get("BASALT_REF") or self.manifest.basalt_tag,
+            "alloc_backend": alloc_backend,
             "cold_signature": cfg.cold_signature(),
         }
         save_session(self.paths, s)
@@ -616,7 +825,7 @@ class Manager:
         self.sess = s
         self.logger.log(
             f"up: {model_id} ({cfg.describe_engine()}, {cfg.describe_uncensor()}), balance {bal:.2f} CU, "
-            f"hard stop {cfg.colab.max_hours:.1f} h, idle stop {cfg.colab.idle_min:.1f} min"
+            f"alloc {alloc_backend}, hard stop {cfg.colab.max_hours:.1f} h, idle stop {cfg.colab.idle_min:.1f} min"
         )
         wait_gpu, wait_limit_min = self._overrides.resolve_wait_gpu(cfg)
         alloc_start = time.time()
@@ -627,84 +836,109 @@ class Manager:
             deadline = alloc_start + 300.0
             max_attempts = 4
         delay_scale = min(1.0, poll_interval() / 15.0)
-        alloc_env = {"COLAB_CLI_ASSIGN_RETRIES": "0", "COLAB_CLI_REQUEST_TIMEOUT": "90"}
         known_orphans = set(baseline_orphans or ())
-        out = ""
-        attempt = 0
-        consecutive_rl = 0
-        while True:
-            att_t0 = time.monotonic()
-            rc, out = colab_run(["new", "-s", session, "--gpu", "G4"], 120, extra_env=alloc_env)
-            attempt_dt = time.monotonic() - att_t0
-            if rc == 0 and "READY" in out:
-                with self.cond:
-                    self.alloc_note = ""
-                    self._bump()
-                break
-            attempt += 1
-            rate_limited = bool(RATE_LIMIT_ALLOC_ERR_RE.search(out))
-            is_precond = bool(PRECONDITION_ALLOC_ERR_RE.search(out))
-            is_uncertain = rc == 124 or bool(UNCERTAIN_ALLOC_ERR_RE.search(out))
-            consecutive_rl = consecutive_rl + 1 if rate_limited else 0
-            self.logger.log(
-                f"allocation attempt {attempt} failed in {attempt_dt:.1f}s"
-                f"{f' (rate-limit cooldown #{consecutive_rl})' if rate_limited else ''}: {brief_alloc_error(out, 360)}"
-            )
-            self._check_stop()
-            if is_uncertain or is_precond:
-                rc_chk, named_now, orphans_now = list_colab_sessions(timeout=30)
-                if rc_chk == 0:
-                    if session in named_now:
-                        self.logger.log(f"allocation attempt {attempt} reconciled via colab sessions: [{session}] is active")
-                        with self.cond:
-                            self.alloc_note = ""
-                            self._bump()
-                        break
-                    new_orphans = sorted(orphans_now - known_orphans)
-                    if new_orphans:
-                        ep_hint = f"`colab stop -s {new_orphans[0]}`" if len(new_orphans) == 1 else "`colab sessions` / `colab stop -s <endpoint>`"
-                        raise StartError(
-                            "Colab allocation timed out or failed after provisioning an unmanaged orphan runtime "
-                            f"[?] {', '.join(new_orphans)} (aborting to avoid leaking compute units; "
-                            f"check `colab sessions`, stop via {ep_hint}, or terminate it in https://colab.research.google.com/)"
-                        )
-                    if is_precond and named_now:
-                        self.logger.log(
-                            f"412 precondition failed while other Colab session(s) are active: {', '.join(sorted(named_now))}"
-                        )
-            if attempt == 3 and not rate_limited and not is_uncertain:
-                self.logger.log(
-                    "hint: repeated 503s usually mean regional G4 capacity is full; if this is a brand-new or "
-                    "newly entitled Colab account, open https://colab.research.google.com/ once in a browser to accept TOS"
-                )
-            is_permanent = bool(PERMANENT_ALLOC_ERR_RE.search(out))
-            hit_attempts = max_attempts is not None and attempt >= max_attempts
-            hit_deadline = deadline is not None and time.time() >= deadline
-            if is_permanent or hit_attempts or hit_deadline:
-                brief = brief_alloc_error(out, 240)
-                raise StartError("no G4 GPU from Colab (none free, or plan has no compute units): " + brief)
-            wait_s = alloc_retry_delay(
-                attempt,
-                attempt_dt,
-                rate_limited=rate_limited,
+
+        allocated_via_mcp = False
+        if alloc_backend in ("auto", "mcp"):
+            allocated_via_mcp = self._alloc_via_mcp(
+                cfg=cfg,
+                session=session,
+                s=s,
+                alloc_backend=alloc_backend,
                 wait_gpu=wait_gpu,
+                wait_limit_min=wait_limit_min,
+                alloc_start=alloc_start,
+                deadline=deadline,
+                max_attempts=max_attempts,
                 delay_scale=delay_scale,
-                consecutive_rate_limits=consecutive_rl,
+                baseline_endpoints=known_orphans,
             )
-            elapsed_s = time.time() - alloc_start
-            cap_note = f" / {wait_limit_min:g}m" if (wait_gpu and wait_limit_min > 0) else ""
-            rl_note = ", cooldown" if rate_limited else ""
-            with self.cond:
-                self.alloc_note = (
-                    f"waiting for G4 GPU (attempt {attempt + 1}, elapsed {mmss(elapsed_s)}{cap_note}{rl_note}, retry in {max(1, int(wait_s))}s)"
+
+        if not allocated_via_mcp:
+            s["alloc_backend"] = "cli"
+            save_session(self.paths, s)
+            alloc_env = {"COLAB_CLI_ASSIGN_RETRIES": "0", "COLAB_CLI_REQUEST_TIMEOUT": "90"}
+            out = ""
+            attempt = 0
+            consecutive_rl = 0
+            while True:
+                att_t0 = time.monotonic()
+                rc, out = colab_run(["new", "-s", session, "--gpu", "G4"], 120, extra_env=alloc_env)
+                attempt_dt = time.monotonic() - att_t0
+                if rc == 0 and "READY" in out:
+                    with self.cond:
+                        self.alloc_note = ""
+                        self._bump()
+                    break
+                attempt += 1
+                rate_limited = bool(RATE_LIMIT_ALLOC_ERR_RE.search(out))
+                is_precond = bool(PRECONDITION_ALLOC_ERR_RE.search(out))
+                is_uncertain = rc == 124 or bool(UNCERTAIN_ALLOC_ERR_RE.search(out))
+                consecutive_rl = consecutive_rl + 1 if rate_limited else 0
+                self.logger.log(
+                    f"allocation attempt {attempt} failed in {attempt_dt:.1f}s"
+                    f"{f' (rate-limit cooldown #{consecutive_rl})' if rate_limited else ''}: {brief_alloc_error(out, 360)}"
                 )
-                self._bump()
-            self._sleep_cancelable(wait_s)
+                self._check_stop()
+                if is_uncertain or is_precond:
+                    rc_chk, named_now, orphans_now = list_colab_sessions(timeout=30)
+                    if rc_chk == 0:
+                        if session in named_now:
+                            self.logger.log(f"allocation attempt {attempt} reconciled via colab sessions: [{session}] is active")
+                            with self.cond:
+                                self.alloc_note = ""
+                                self._bump()
+                            break
+                        new_orphans = sorted(orphans_now - known_orphans)
+                        if new_orphans:
+                            ep_hint = (
+                                f"`colab stop -s {new_orphans[0]}`"
+                                if len(new_orphans) == 1
+                                else "`colab sessions` / `colab stop -s <endpoint>`"
+                            )
+                            raise StartError(
+                                "Colab allocation timed out or failed after provisioning an unmanaged orphan runtime "
+                                f"[?] {', '.join(new_orphans)} (aborting to avoid leaking compute units; "
+                                f"check `colab sessions`, stop via {ep_hint}, or terminate it in https://colab.research.google.com/)"
+                            )
+                        if is_precond and named_now:
+                            self.logger.log(
+                                f"412 precondition failed while other Colab session(s) are active: {', '.join(sorted(named_now))}"
+                            )
+                if attempt == 3 and not rate_limited and not is_uncertain:
+                    self.logger.log(
+                        "hint: repeated 503s usually mean regional G4 capacity is full; if this is a brand-new or "
+                        "newly entitled Colab account, open https://colab.research.google.com/ once in a browser to accept TOS"
+                    )
+                is_permanent = bool(PERMANENT_ALLOC_ERR_RE.search(out))
+                hit_attempts = max_attempts is not None and attempt >= max_attempts
+                hit_deadline = deadline is not None and time.time() >= deadline
+                if is_permanent or hit_attempts or hit_deadline:
+                    brief = brief_alloc_error(out, 240)
+                    raise StartError("no G4 GPU from Colab (none free, or plan has no compute units): " + brief)
+                wait_s = alloc_retry_delay(
+                    attempt,
+                    attempt_dt,
+                    rate_limited=rate_limited,
+                    wait_gpu=wait_gpu,
+                    delay_scale=delay_scale,
+                    consecutive_rate_limits=consecutive_rl,
+                )
+                elapsed_s = time.time() - alloc_start
+                cap_note = f" / {wait_limit_min:g}m" if (wait_gpu and wait_limit_min > 0) else ""
+                rl_note = ", cooldown" if rate_limited else ""
+                with self.cond:
+                    self.alloc_note = (
+                        f"waiting for G4 GPU (attempt {attempt + 1}, elapsed {mmss(elapsed_s)}{cap_note}{rl_note}, retry in {max(1, int(wait_s))}s)"
+                    )
+                    self._bump()
+                self._sleep_cancelable(wait_s)
         s["allocated_ts"] = time.time()
         self._stage(s, "allocated", t0)
-        self.logger.log(f"G4 allocated after {s['stages']['allocated']:.0f} s")
+        via_str = " via MCP" if allocated_via_mcp else ""
+        self.logger.log(f"G4 allocated{via_str} after {s['stages']['allocated']:.0f} s")
         with self.cond:
-            self.steps.append(("allocated", time.time(), "G4 GPU allocated"))
+            self.steps.append(("allocated", time.time(), f"G4 GPU allocated{via_str}"))
             self._bump()
         bundle = self.paths.state_dir / "bundle.tgz"
         try:
@@ -842,6 +1076,9 @@ class Manager:
             self.logger.log("tunnel exited, checking the session")
             session = self.cfg.colab.session
             s = self.sess or load_session(self.paths) or {"name": session}
+            if s.get("mcp_runtime_name"):
+                if refresh_mcp_session_token(self.paths, s, self.logger):
+                    save_session(self.paths, s)
             reason = "session gone"
             if session_alive(session):
                 reason = "tunnel failed 3 times"
@@ -1013,6 +1250,7 @@ class Manager:
                 "effort": self.cfg.basalt.effort,
                 "wait_gpu": self.cfg.colab.wait_gpu,
                 "wait_gpu_min": self.cfg.colab.wait_gpu_min,
+                "alloc_backend": s.get("alloc_backend") or self.cfg.colab.alloc_backend,
                 "strict_model": self.cfg.proxy.strict_model,
                 "started": s.get("started"),
                 "stages": s.get("stages"),

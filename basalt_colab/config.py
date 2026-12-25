@@ -54,6 +54,7 @@ DEFAULT_MODEL_ALIAS = QUANT_DEFAULT_MODEL_ALIAS[DEFAULT_QUANT]
 VALID_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom")
 VALID_DRAFT_EXPERTS = (0, 32, 64, 96, 128)
 VALID_ROUTING_MODES = ("exact", "balanced")
+VALID_ALLOC_BACKENDS = ("auto", "mcp", "cli")
 ROUTING_MODE_FLAGS: dict[str, dict[str, Any]] = {
     "exact": {},
     "balanced": {"route-prior": 0.1, "route-tail-skip": 5},
@@ -69,6 +70,8 @@ HOT_FIELDS = frozenset({
     "colab.wait_gpu",
     "colab.wait_gpu_min",
     "colab.orphan_boot_s",
+    "colab.alloc_backend",
+    "colab.mcp_quota_project",
     "proxy.strict_model",
     "basalt.effort",
 })
@@ -81,6 +84,14 @@ class ConfigError(ValueError):
 def quant_value(text: str) -> str | None:
     """Normalizes quantization preset names (ud-iq1_m, ud-iq2_xxs, 1017-ud-iq1_m, custom)."""
     return QUANT_ALIASES.get(str(text).strip().lower())
+
+
+def alloc_backend_value(text: str) -> str | None:
+    """Normalizes G4 allocation backend: auto (MCP first + CLI fallback), mcp (MCP only), or cli (legacy colab new)."""
+    t = str(text).strip().lower().replace("_", "-")
+    aliases = {"default": "auto", "mcp-first": "auto", "mcp-only": "mcp", "legacy": "cli", "colab-cli": "cli"}
+    t = aliases.get(t, t)
+    return t if t in VALID_ALLOC_BACKENDS else None
 
 
 def routing_mode_value(text: str) -> str | None:
@@ -161,6 +172,8 @@ class ColabConfig:
     wait_gpu: bool = False
     wait_gpu_min: float = 120.0
     orphan_boot_s: float = 30.0
+    alloc_backend: str = "auto"
+    mcp_quota_project: str = ""
 
 
 @dataclass(slots=True)
@@ -380,6 +393,10 @@ class Config:
             raise ConfigError("config sections [colab], [proxy], [basalt], [basalt.sampling] must be tables")
 
         dc, dp, db = ColabConfig(), ProxyConfig(), BasaltConfig()
+        ab_in = c_raw.get("alloc_backend", dc.alloc_backend)
+        ab_parsed = alloc_backend_value(ab_in)
+        if ab_parsed is None:
+            raise ConfigError(f"colab.alloc_backend must be one of {VALID_ALLOC_BACKENDS}, got {ab_in!r}")
         colab = ColabConfig(
             session=str(c_raw.get("session", dc.session)).strip(),
             idle_min=float(c_raw.get("idle_min", dc.idle_min)),
@@ -388,6 +405,8 @@ class Config:
             wait_gpu=_parse_bool(c_raw.get("wait_gpu", dc.wait_gpu)),
             wait_gpu_min=float(c_raw.get("wait_gpu_min", dc.wait_gpu_min)),
             orphan_boot_s=float(c_raw.get("orphan_boot_s", dc.orphan_boot_s)),
+            alloc_backend=ab_parsed,
+            mcp_quota_project=str(c_raw.get("mcp_quota_project", dc.mcp_quota_project)).strip(),
         )
         proxy = ProxyConfig(
             bind=str(p_raw.get("bind", dp.bind)).strip(),
@@ -487,6 +506,10 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("colab.wait_gpu_min must be 0 (unlimited) or 0.1..1440")
     if cfg.colab.orphan_boot_s < 0.5:
         raise ConfigError("colab.orphan_boot_s must be >= 0.5")
+    if cfg.colab.alloc_backend not in VALID_ALLOC_BACKENDS:
+        raise ConfigError(f"colab.alloc_backend must be one of {VALID_ALLOC_BACKENDS}, got {cfg.colab.alloc_backend!r}")
+    if cfg.colab.mcp_quota_project and not re.match(r"^[A-Za-z0-9._:/-]+$", cfg.colab.mcp_quota_project):
+        raise ConfigError(f"invalid colab.mcp_quota_project: {cfg.colab.mcp_quota_project!r}")
 
     if not (1 <= cfg.proxy.port <= 65535):
         raise ConfigError("proxy.port must be 1..65535")
@@ -555,6 +578,13 @@ def apply_env_overrides(cfg: Config) -> Config:
         c.colab.wait_gpu_min = float(env["BASALT_COLAB_WAIT_GPU_MIN"])
     if env.get("BASALT_COLAB_ORPHAN_BOOT_S"):
         c.colab.orphan_boot_s = float(env["BASALT_COLAB_ORPHAN_BOOT_S"])
+    if env.get("BASALT_COLAB_ALLOC_BACKEND"):
+        ab = alloc_backend_value(env["BASALT_COLAB_ALLOC_BACKEND"])
+        if ab is None:
+            raise ConfigError(f"invalid BASALT_COLAB_ALLOC_BACKEND: {env['BASALT_COLAB_ALLOC_BACKEND']!r}")
+        c.colab.alloc_backend = ab
+    if env.get("BASALT_COLAB_MCP_QUOTA_PROJECT"):
+        c.colab.mcp_quota_project = env["BASALT_COLAB_MCP_QUOTA_PROJECT"].strip()
     if env.get("BASALT_COLAB_BIND"):
         c.proxy.bind = env["BASALT_COLAB_BIND"].strip()
     if env.get("BASALT_COLAB_PORT"):
@@ -641,6 +671,8 @@ def dump_toml(cfg: Config) -> str:
         f"wait_gpu = {_toml_val(c.wait_gpu)}",
         f"wait_gpu_min = {_toml_val(c.wait_gpu_min)}",
         f"orphan_boot_s = {_toml_val(c.orphan_boot_s)}",
+        f"alloc_backend = {_toml_val(c.alloc_backend)}",
+        f"mcp_quota_project = {_toml_val(c.mcp_quota_project)}",
         "",
         "[proxy]",
         f"bind = {_toml_val(p.bind)}",
@@ -756,7 +788,7 @@ def set_config_value(cfg: Config, key: str, raw_value: str) -> tuple[Config, str
         data["basalt"]["sampling"][parts[2]] = None if val_str.lower() in ("", "none", "null", "unset", "-") else val_str
     else:
         sec, field_name = parts[0], parts[1]
-        data[sec][field_name] = "" if (field_name in ("pack_url", "ref", "model_alias") and val_str in ("-", "none", "auto")) else val_str
+        data[sec][field_name] = "" if (field_name in ("pack_url", "ref", "model_alias", "mcp_quota_project") and val_str in ("-", "none", "auto")) else val_str
     updated = Config.from_dict(data)
     return updated, canonical, _flatten(updated.to_dict())[canonical]
 
@@ -767,6 +799,7 @@ class BootOverrides:
 
     wait_gpu: bool | None = None
     wait_gpu_min: float | None = None
+    alloc_backend: str | None = None
     basalt_ref: str | None = None
     quant: str | None = None
     pack_url: str | None = None
@@ -789,6 +822,7 @@ class BootOverrides:
         return cls(
             wait_gpu=wg,
             wait_gpu_min=wgm,
+            alloc_backend=None if raw.get("alloc_backend") is None else str(raw["alloc_backend"]).strip(),
             basalt_ref=None if raw.get("basalt_ref") is None else str(raw["basalt_ref"]).strip(),
             quant=None if raw.get("quant") is None else str(raw["quant"]).strip(),
             pack_url=None if raw.get("pack_url") is None else str(raw["pack_url"]).strip(),
@@ -800,7 +834,7 @@ class BootOverrides:
 
     def to_dict(self) -> dict[str, Any]:
         fields = (
-            "wait_gpu", "wait_gpu_min", "basalt_ref", "quant", "pack_url",
+            "wait_gpu", "wait_gpu_min", "alloc_backend", "basalt_ref", "quant", "pack_url",
             "uncensor_scale", "profile", "routing_mode", "max_running",
         )
         return {k: getattr(self, k) for k in fields if getattr(self, k) is not None}
@@ -810,9 +844,19 @@ class BootOverrides:
         limit = cfg.colab.wait_gpu_min if self.wait_gpu_min is None else self.wait_gpu_min
         return wait, limit
 
+    def resolve_alloc_backend(self, cfg: Config) -> str:
+        if self.alloc_backend is None:
+            return cfg.colab.alloc_backend
+        ab = alloc_backend_value(self.alloc_backend)
+        if ab is None:
+            raise ConfigError(f"invalid --alloc-backend {self.alloc_backend!r} (expected auto, mcp, or cli)")
+        return ab
+
     def apply_to(self, cfg: Config, *, manifest: Manifest | None = None) -> Config:
         """Returns a validated cloned Config with all non-None boot overrides applied."""
         want = cfg.clone()
+        if self.alloc_backend is not None:
+            want.colab.alloc_backend = self.resolve_alloc_backend(want)
         if self.profile is not None:
             p = profile_value(self.profile)
             if not p:
@@ -850,6 +894,7 @@ def config_meta() -> dict[str, Any]:
     return {
         "profiles": {k: dict(v) for k, v in PERFORMANCE_PROFILES.items()},
         "quants": list(VALID_QUANTS),
+        "alloc_backends": list(VALID_ALLOC_BACKENDS),
         "hot_fields": sorted(HOT_FIELDS),
     }
 

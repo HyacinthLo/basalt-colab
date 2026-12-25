@@ -64,7 +64,7 @@ def main():
             print('[colab] Warning: failed to fetch compute-unit info: 401', file=sys.stderr)
             return 1
         print('Current balance: %s compute units\nUsage rate: %.2f/hr\nActive assignments: %d'
-              % (os.environ.get('FAKE_BALANCE', '300.00'), 6.5 * len(s), len(s)))
+              % (os.environ.get('FAKE_BALANCE', '300.00'), 12.35 * len(s), len(s)))
     elif cmd == 'sessions':
         if not s:
             print('[colab] No active sessions found on server.')

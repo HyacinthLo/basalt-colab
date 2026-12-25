@@ -24,7 +24,7 @@ jobs:
       - name: Compile check
         run: python -m compileall -q basalt_colab tests
       - name: Run cross-platform unit tests
-        run: python -m unittest tests/test_config.py -v
+        run: python -m unittest tests/test_config.py tests/test_mcp.py -v
       - name: Verify CLI entrypoint & packaged assets
         shell: python
         run: |
