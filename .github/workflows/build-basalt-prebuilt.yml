@@ -1,10 +1,18 @@
-name: Build Prebuilt Basalt (sm_120, DeepSeek-V4.1-Flash)
+name: Build Prebuilt Basalt (sm_120)
 
 on:
   workflow_dispatch:
     inputs:
+      model:
+        description: "Model family to build"
+        type: choice
+        options:
+          - deepseek41
+          - mistral5-flash
+          - all
+        default: deepseek41
       basalt_tag:
-        description: "Basalt git tag/ref to build (empty = read basalt_colab/vm/manifest.json)"
+        description: "DeepSeek-V4.1 Basalt git tag/ref override (empty = read manifest.json)"
         required: false
         default: ""
   push:
@@ -22,6 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.decide.outputs.should_build }}
+      should_build_mistral5: ${{ steps.decide.outputs.should_build_mistral5 }}
     steps:
       - name: Checkout (shallow history for diff)
         if: github.event_name == 'push'
@@ -37,36 +46,43 @@ jobs:
 
           event = os.environ.get("EVENT_NAME", "")
           if event == "workflow_dispatch":
-              print("should_build=true")
+              model = (os.environ.get("INPUT_MODEL") or "deepseek41").strip().lower()
+              print(f"should_build={'true' if model in ('deepseek41', 'all') else 'false'}")
+              print(f"should_build_mistral5={'true' if model in ('mistral5-flash', 'all') else 'false'}")
               raise SystemExit(0)
 
           before = os.environ.get("BEFORE_SHA", "")
           after = os.environ.get("AFTER_SHA", "HEAD")
           if not before or set(before) == {"0"}:
               print("should_build=true")
+              print("should_build_mistral5=false")
               raise SystemExit(0)
 
-          # Ensure base commit is reachable (falls back to HEAD~1 if needed)
           r = subprocess.run(["git", "cat-file", "-e", f"{before}^{{commit}}"], capture_output=True)
           base = before if r.returncode == 0 else "HEAD~1"
           changed = set(
               subprocess.check_output(["git", "diff", "--name-only", base, after], text=True).splitlines()
           )
+          ds_build = False
+          m5_build = False
           if "basalt_colab/vm/patch_basalt.py" in changed or "basalt_colab/vm/abliterate.c" in changed:
-              print("should_build=true")
-              raise SystemExit(0)
+              ds_build = True
           if "basalt_colab/vm/manifest.json" in changed:
               old_raw = subprocess.check_output(["git", "show", f"{base}:basalt_colab/vm/manifest.json"], text=True)
               old_m = json.loads(old_raw)
               new_m = json.load(open("basalt_colab/vm/manifest.json"))
-              keys = ("basalt_repo", "basalt_tag", "basalt_commit")
-              if any(old_m.get(k) != new_m.get(k) for k in keys):
-                  print("should_build=true")
-                  raise SystemExit(0)
-          print("should_build=false")
+              if any(old_m.get(k) != new_m.get(k) for k in ("basalt_repo", "basalt_tag", "basalt_commit")):
+                  ds_build = True
+              old_m5 = (old_m.get("models") or {}).get("mistral5-flash") or {}
+              new_m5 = (new_m.get("models") or {}).get("mistral5-flash") or {}
+              if new_m5 and any(old_m5.get(k) != new_m5.get(k) for k in ("basalt_repo", "basalt_ref", "basalt_commit", "basalt_models")):
+                  m5_build = True
+          print(f"should_build={'true' if ds_build else 'false'}")
+          print(f"should_build_mistral5={'true' if m5_build else 'false'}")
           EOF
         env:
           EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODEL: ${{ inputs.model }}
           BEFORE_SHA: ${{ github.event.before }}
           AFTER_SHA: ${{ github.sha }}
 
@@ -138,6 +154,87 @@ jobs:
           name: Prebuilt Basalt ${{ steps.meta.outputs.tag }} (Colab G4 sm_120)
           body: |
             Patched `jesdga95/basalt` `${{ steps.meta.outputs.tag }}` (`-DBASALT_MODELS=deepseek41`, `sm_120`) + standalone `abliterate` binary for Google Colab G4.
+
+            - Archive: `${{ steps.pkg.outputs.name }}`
+            - SHA-256: `${{ steps.pkg.outputs.sha256 }}`
+          files: |
+            /tmp/${{ steps.pkg.outputs.name }}
+            /tmp/${{ steps.pkg.outputs.name }}.sha256
+
+  build-mistral5-sm120:
+    needs: check
+    if: needs.check.outputs.should_build_mistral5 == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:13.0.0-devel-ubuntu24.04
+    steps:
+      - name: Checkout basalt-colab
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq git cmake ninja-build python3 gcc g++ curl
+
+      - name: Read Mistral 5 manifest metadata
+        id: meta
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json
+          m = json.load(open("basalt_colab/vm/manifest.json"))
+          ms = (m.get("models") or {})["mistral5-flash"]
+          commit = ms["basalt_commit"]
+          print(f"repo={ms.get('basalt_repo') or m['basalt_repo']}")
+          print(f"ref={ms['basalt_ref']}")
+          print(f"commit={commit}")
+          print(f"short={commit[:9]}")
+          print(f"models={ms.get('basalt_models') or 'mistral5'}")
+          EOF
+
+      - name: Clone exact zero-patch Basalt revision
+        run: |
+          git clone --filter=blob:none --no-checkout "${{ steps.meta.outputs.repo }}" /tmp/basalt
+          git -C /tmp/basalt fetch --depth 1 origin "${{ steps.meta.outputs.ref }}" \
+            || git -C /tmp/basalt fetch origin "${{ steps.meta.outputs.ref }}"
+          if ! git -C /tmp/basalt checkout "${{ steps.meta.outputs.commit }}" 2>/dev/null; then
+            git -C /tmp/basalt fetch origin "${{ steps.meta.outputs.commit }}"
+            git -C /tmp/basalt checkout "${{ steps.meta.outputs.commit }}"
+          fi
+          test "$(git -C /tmp/basalt rev-parse HEAD)" = "${{ steps.meta.outputs.commit }}"
+
+      - name: Build zero-patch Basalt (sm_120, mistral5)
+        run: |
+          cmake -S /tmp/basalt -B /tmp/basalt/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=120 \
+            -DBASALT_MODELS="${{ steps.meta.outputs.models }}" \
+            -DBUILD_TESTING=OFF
+          cmake --build /tmp/basalt/build -j "$(nproc)" --target basalt basalt-vision
+          mkdir -p /tmp/dist/bin
+          cp /tmp/basalt/bin/basalt /tmp/dist/bin/basalt
+          cp /tmp/basalt/bin/basalt-vision /tmp/dist/bin/basalt-vision
+          strip /tmp/dist/bin/basalt /tmp/dist/bin/basalt-vision || true
+
+      - name: Package tarball & SHA-256
+        id: pkg
+        run: |
+          NAME="basalt-mistral5-${{ steps.meta.outputs.short }}-sm120-linux-x64.tar.gz"
+          tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner -cf - -C /tmp/dist bin/basalt bin/basalt-vision | gzip -n > "/tmp/$NAME"
+          SHA=$(sha256sum "/tmp/$NAME" | awk '{print $1}')
+          echo "$SHA  $NAME" > "/tmp/$NAME.sha256"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Packaged $NAME (sha256: $SHA)"
+
+      - name: Publish prerelease to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: prebuilt-mistral5-${{ steps.meta.outputs.short }}
+          name: Prebuilt Basalt Mistral 5 @ ${{ steps.meta.outputs.short }} (Colab G4 sm_120)
+          prerelease: true
+          make_latest: false
+          body: |
+            Experimental zero-patch build of `${{ steps.meta.outputs.repo }}` (`${{ steps.meta.outputs.ref }}` @ `${{ steps.meta.outputs.commit }}`, `-DBASALT_MODELS=${{ steps.meta.outputs.models }}`, `sm_120`, CUDA 13.0) for Google Colab G4.
 
             - Archive: `${{ steps.pkg.outputs.name }}`
             - SHA-256: `${{ steps.pkg.outputs.sha256 }}`
