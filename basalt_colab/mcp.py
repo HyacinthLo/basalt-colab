@@ -312,7 +312,7 @@ def classify_mcp_error(res: McpCallResult) -> McpErrorKind:
         return McpErrorKind.DEADLINE
     if res.http_status == 401 or "UNAUTHENTICATED" in up:
         return McpErrorKind.AUTH
-    if "FAILED_PRECONDITION" in up or res.http_status == 503 or "UNAVAILABLE" in up:
+    if "FAILED_PRECONDITION" in up or "PRECONDITION CHECK FAILED" in up or res.http_status == 503 or "UNAVAILABLE" in up:
         return McpErrorKind.CAPACITY
     if (
         res.http_status == 403

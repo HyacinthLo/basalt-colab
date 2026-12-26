@@ -213,9 +213,13 @@ class TestColabMcpAndRates(unittest.TestCase):
         self.assertFalse(is_err2)
         self.assertEqual(sc2["name"], "runtimes/abc")
 
-        # Crucial: MCP FAILED_PRECONDITION is CAPACITY, NOT RATE_LIMIT
+        # Crucial: MCP FAILED_PRECONDITION (and live server's bare "Precondition check failed.") is CAPACITY, NOT RATE_LIMIT
         self.assertIs(
             mcp.classify_mcp_error(mcp.McpCallResult(200, True, {}, "FAILED_PRECONDITION: Precondition check failed.")),
+            mcp.McpErrorKind.CAPACITY,
+        )
+        self.assertIs(
+            mcp.classify_mcp_error(mcp.McpCallResult(200, True, {}, "Precondition check failed.")),
             mcp.McpErrorKind.CAPACITY,
         )
         self.assertIs(
