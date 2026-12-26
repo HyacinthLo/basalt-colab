@@ -21,6 +21,26 @@ class PackSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class ModelSpec:
+    name: str
+    experimental: bool = False
+    basalt_repo: str = ""
+    basalt_ref: str = ""
+    basalt_commit: str = ""
+    basalt_models: str = ""
+    zero_patch: bool = False
+    prebuilt_url: str = ""
+    prebuilt_sha256: str = ""
+    pack_url: str = ""
+    model_alias: str = ""
+    default_quant: str = ""
+    default_spec: int = 4
+    size_gb: int = 0
+    estimated_speed_tok_s: float = 0.0
+    description: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class Manifest:
     basalt_repo: str
     basalt_tag: str
@@ -35,10 +55,14 @@ class Manifest:
     g4_cu_per_hour: float
     estimated_speed_tok_s: float
     packs: dict[str, PackSpec] = field(default_factory=dict)
+    models: dict[str, ModelSpec] = field(default_factory=dict)
     colab_cli_supported: tuple[str, ...] = ("0.7.5", "0.7.6", "0.8.0", "0.8.1")
 
     def pack(self, quant: str) -> PackSpec | None:
         return self.packs.get(quant.strip().lower())
+
+    def model(self, name: str) -> ModelSpec | None:
+        return self.models.get(name.strip().lower())
 
     def abliteration_for(self, quant: str, pack_url: str = "") -> tuple[str, str]:
         p = self.pack(quant)
@@ -76,6 +100,26 @@ def load_manifest(vm_dir: Path) -> Manifest:
             abliteration_url=str(info.get("abliteration_url", "")),
             abliteration_sha256=str(info.get("abliteration_sha256", "")),
         )
+    models: dict[str, ModelSpec] = {}
+    for mname, info in (raw.get("models") or {}).items():
+        models[mname.lower()] = ModelSpec(
+            name=mname.lower(),
+            experimental=bool(info.get("experimental", False)),
+            basalt_repo=str(info.get("basalt_repo", raw.get("basalt_repo", ""))),
+            basalt_ref=str(info.get("basalt_ref", "")),
+            basalt_commit=str(info.get("basalt_commit", "")),
+            basalt_models=str(info.get("basalt_models", "")),
+            zero_patch=bool(info.get("zero_patch", False)),
+            prebuilt_url=str(info.get("prebuilt_url", "")),
+            prebuilt_sha256=str(info.get("prebuilt_sha256", "")),
+            pack_url=str(info.get("pack_url", "")),
+            model_alias=str(info.get("model_alias", "")),
+            default_quant=str(info.get("default_quant", "")),
+            default_spec=int(info.get("default_spec", 4)),
+            size_gb=int(info.get("size_gb", 0)),
+            estimated_speed_tok_s=float(info.get("estimated_speed_tok_s", 0.0)),
+            description=str(info.get("description", "")),
+        )
     colab_cli = raw.get("colab_cli", "google-colab-cli==0.8.1")
     raw_supported = raw.get("colab_cli_supported")
     if isinstance(raw_supported, list) and raw_supported:
@@ -97,5 +141,6 @@ def load_manifest(vm_dir: Path) -> Manifest:
         g4_cu_per_hour=float(raw.get("g4_cu_per_hour", 12.35)),
         estimated_speed_tok_s=float(raw.get("estimated_speed_tok_s", 160.4)),
         packs=packs,
+        models=models,
         colab_cli_supported=supported,
     )

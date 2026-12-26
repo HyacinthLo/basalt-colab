@@ -19,6 +19,7 @@ export VRAM_RESERVE=${VRAM_RESERVE:-450} RAM_BUDGET=${RAM_BUDGET:-0}
 export ROUTING_MODE=${ROUTING_MODE:-exact} POOL_WORKERS=${POOL_WORKERS:-0} ENGRAM_CACHE_MIB=${ENGRAM_CACHE_MIB:-4096}
 export ENGRAM_INFLIGHT=${ENGRAM_INFLIGHT:-256}
 export CONV_CACHE_MIB=${CONV_CACHE_MIB:-32768}
+export MODEL_FAMILY=${MODEL_FAMILY:-deepseek41}
 export MODEL_QUANT=${MODEL_QUANT:-ud-iq1_m}
 export MODEL_ALIAS=${MODEL_ALIAS:-DeepSeek-V4.1-Flash-1214-UD-IQ1_M}
 export MODEL_URL=${MODEL_URL:-}
@@ -34,31 +35,42 @@ st() { echo "$(( $(date +%s) - T0 ))s $(date +%T) $*" >> $R/timeline.txt; }
 seen() { grep -qE "$1" $R/timeline.txt; }
 hdr() { echo "Authorization: Bearer $(cat /content/secrets/key)"; }
 
-# Read pinned URLs & SHA-256 from $V/manifest.json (resolving per-pack abliteration for 1214 vs 1017)
-eval "$(python3 - "$V/manifest.json" "$MODEL_QUANT" "$MODEL_URL" <<'EOF'
+# Read pinned URLs & SHA-256 from $V/manifest.json (resolving per-model & per-pack metadata)
+eval "$(python3 - "$V/manifest.json" "$MODEL_FAMILY" "$MODEL_QUANT" "$MODEL_URL" <<'EOF'
 import json, os, shlex, sys
 m = json.load(open(sys.argv[1]))
-q = sys.argv[2].strip().lower()
-custom_url = sys.argv[3].strip()
+fam = sys.argv[2].strip().lower()
+q = sys.argv[3].strip().lower()
+custom_url = sys.argv[4].strip()
+ms = (m.get("models") or {}).get(fam) if fam != "deepseek41" else None
 packs = m.get("packs") or {}
 pack_info = packs.get(q) or {}
-pack_url = pack_info.get("url") or (m.get("pack_url", "") if q in ("ud-iq1_m", "iq1_m") else "")
-ablit_url = os.environ.get("ABLIT_URL") or pack_info.get("abliteration_url") or ""
-ablit_sha = os.environ.get("ABLIT_SHA") or pack_info.get("abliteration_sha256") or ""
-if not ablit_url:
-    eff_url = (custom_url or pack_url).lower()
-    if "1017" in eff_url and "1214" not in eff_url:
-        p1017 = packs.get("1017-ud-iq1_m") or packs.get("ud-iq2_xxs") or {}
-        ablit_url = p1017.get("abliteration_url", "")
-        ablit_sha = p1017.get("abliteration_sha256", "")
-if not ablit_url:
-    ablit_url = m.get("abliteration_url", "")
-    ablit_sha = m.get("abliteration_sha256", "")
+if ms:
+    pack_url = ms.get("pack_url", "")
+    ablit_url = ""
+    ablit_sha = ""
+    prebuilt_url = ms.get("prebuilt_url", "")
+    prebuilt_sha = ms.get("prebuilt_sha256", "")
+else:
+    pack_url = pack_info.get("url") or (m.get("pack_url", "") if q in ("ud-iq1_m", "iq1_m") else "")
+    ablit_url = os.environ.get("ABLIT_URL") or pack_info.get("abliteration_url") or ""
+    ablit_sha = os.environ.get("ABLIT_SHA") or pack_info.get("abliteration_sha256") or ""
+    if not ablit_url:
+        eff_url = (custom_url or pack_url).lower()
+        if "1017" in eff_url and "1214" not in eff_url:
+            p1017 = packs.get("1017-ud-iq1_m") or packs.get("ud-iq2_xxs") or {}
+            ablit_url = p1017.get("abliteration_url", "")
+            ablit_sha = p1017.get("abliteration_sha256", "")
+    if not ablit_url:
+        ablit_url = m.get("abliteration_url", "")
+        ablit_sha = m.get("abliteration_sha256", "")
+    prebuilt_url = m.get("prebuilt_url", "")
+    prebuilt_sha = m.get("prebuilt_sha256", "")
 for env_k, val in (
     ("ABLIT_URL", ablit_url),
     ("ABLIT_SHA", ablit_sha),
-    ("MANIFEST_PREBUILT_URL", m.get("prebuilt_url", "")),
-    ("MANIFEST_PREBUILT_SHA", m.get("prebuilt_sha256", "")),
+    ("MANIFEST_PREBUILT_URL", prebuilt_url),
+    ("MANIFEST_PREBUILT_SHA", prebuilt_sha),
     ("MANIFEST_PACK_URL", pack_url),
 ):
     print(f"export {env_k}={shlex.quote(str(val))}")
@@ -67,11 +79,11 @@ EOF
 
 [ -n "$MODEL_URL" ] || MODEL_URL="$MANIFEST_PACK_URL"
 if [ -z "$MODEL_URL" ]; then
-  st "MODEL_URL missing for quant=$MODEL_QUANT FAILED"
+  st "MODEL_URL missing for model=$MODEL_FAMILY quant=$MODEL_QUANT FAILED"
   exit 1
 fi
 
-st "boot start engine=basalt quant=$MODEL_QUANT model=$MODEL_ALIAS ref=${BASALT_REF:-pinned} ctx=$CTX max_running=$MAX_RUNNING kv=$KV_TYPE vision=$VISION_MODE route=$ROUTING_MODE vram_res=$VRAM_RESERVE uncensored=$UNCENSOR scale=$UNCENSOR_SCALE"
+st "boot start engine=basalt family=$MODEL_FAMILY quant=$MODEL_QUANT model=$MODEL_ALIAS ref=${BASALT_REF:-pinned} ctx=$CTX max_running=$MAX_RUNNING kv=$KV_TYPE vision=$VISION_MODE route=$ROUTING_MODE vram_res=$VRAM_RESERVE uncensored=$UNCENSOR scale=$UNCENSOR_SCALE"
 
 # Stage 0: Probe for fast local NVMe scratch mount (>600 MiB/s synced write, >=120 GiB free); fallback to /content
 SSD_DIR=/content
@@ -126,6 +138,69 @@ PYEOF
 fi
 export SSD_DIR
 export CONV_CACHE_DIR="${CONV_CACHE_DIR:-$SSD_DIR/conv_cache}"
+
+# Experimental zero-patch Mistral 5 Flash 422B path (adaptive NVMe / LD_PRELOAD vfile staging)
+if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
+  STAGE_WORK="$SSD_DIR/stage_flash"
+  mkdir -p "$STAGE_WORK"
+  { bash $V/build.sh > $R/basalt_build.log 2>&1 && st "basalt built" || st "basalt build FAILED ($(tail -1 $R/build.txt 2>/dev/null))"; } &
+  PID_BUILD=$!
+  { python3 $V/stage_flash.py \
+      --url "$MODEL_URL" \
+      --work-dir "$STAGE_WORK" \
+      --filename "Mistral-5-Flash-Preview-MXFP4.basalt" \
+      --tier auto \
+      --subconns 4 \
+      --conns 16 \
+      ${HF_HDR:+--auth-file "$HF_HDR"} \
+      --vfile-src "$V/basalt_vfile.c" \
+      > $R/fetch.log 2>&1 \
+    && st "flash staged ($STAGE_WORK)" || st "flash stage FAILED ($(tail -3 $R/fetch.log 2>/dev/null | tr '\n' ' '))"; } &
+  PID_STAGE=$!
+  wait $PID_BUILD $PID_STAGE
+  seen FAILED && { st "mistral5-flash fetch/build FAILED, stopping"; exit 1; }
+  # shellcheck source=/dev/null
+  source "$STAGE_WORK/stage_env.sh"
+  export MODEL_PATH="$FLASH_PACK_PATH"
+  export FLASH_LD_PRELOAD FLASH_VFILE_CONFIG
+  st "storage plan mode=${FLASH_STAGE_TIER:-ld_preload} family=mistral5-flash ssd_dir=$SSD_DIR"
+
+  bash $V/serve.sh
+  st "server started"
+  for k in $(seq 1 120); do
+    curl -sf -o /dev/null -H "$(hdr)" http://127.0.0.1:$PORT/health && { st "basalt http ready"; break; }
+    [ -d /proc/$(cat $R/server.pid) ] || { st "server died ($(tail -5 $R/server.log 2>/dev/null | tr '\n' ' '))"; exit 1; }
+    sleep 0.5
+  done
+
+  LOAD_BODY=$(python3 -c 'import json, os; print(json.dumps({"model": os.environ["MODEL_ALIAS"]}))')
+  curl -sf --max-time 1800 -X POST -H "$(hdr)" -H "Content-Type: application/json" -d "$LOAD_BODY" \
+    http://127.0.0.1:$PORT/v1/load > $R/load.json 2>&1 && st "weights loaded" || {
+      st "weights load FAILED ($(tail -5 $R/server.log 2>/dev/null | tr '\n' ' '))"; exit 1;
+    }
+
+  VRAM=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
+  if [ "${VRAM:-0}" -lt 60000 ]; then
+    st "GUARD: VRAM ${VRAM} MiB after /load FAILED"; exit 1
+  fi
+  st "pin: VRAM ${VRAM} MiB, tier=${FLASH_STAGE_TIER:-ld_preload}"
+  free -b > $R/free_after_engram.txt
+  touch $R/READY
+
+  curl -sf --max-time 180 -H "$(hdr)" http://127.0.0.1:$PORT/v1/chat/completions -H "Content-Type: application/json" \
+    -d "{\"model\":\"$MODEL_ALIAS\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK.\"}],\"max_tokens\":8,\"temperature\":0,\"reasoning_effort\":\"low\"}" \
+    > $R/warmup.json && st "first token (warmup done)" || { st "warmup FAILED"; exit 1; }
+
+  setsid nohup python3 $V/gate.py 18080 $PORT > $R/gate.log 2>&1 < /dev/null &
+  for k in $(seq 1 50); do grep -q "gate open" $R/gate.log 2>/dev/null && break; sleep 0.1; done
+  grep -q "gate open" $R/gate.log && st "gate open 18080" || st "gate FAILED"
+
+  if [ -n "${MAX_HOURS:-}" ]; then
+    CAP_S=$(python3 -c "print(max(600, int(float('$MAX_HOURS') * 3600) + 300))" 2>/dev/null || echo 21900)
+    setsid bash -c "sleep $CAP_S; pkill -f '[g]ate.py' || true; kill \$(cat $R/server.pid 2>/dev/null) 2>/dev/null || true; rm -rf /content/secrets" > /dev/null 2>&1 < /dev/null &
+  fi
+  exit 0
+fi
 
 RAM_GIB=$(awk '/MemTotal/ {printf "%.1f", $2/1048576}' /proc/meminfo)
 TMPFS_GIB=$(awk '/MemTotal/ {print int($2/1048576) - 6}' /proc/meminfo)

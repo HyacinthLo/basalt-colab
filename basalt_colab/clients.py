@@ -131,10 +131,12 @@ def opencode_config_dict(ep: ClientEndpoint, *, key_mode: str = "env") -> dict[s
         api_key_val = f"{{file:{clean_key}}}"
     else:
         api_key_val = "{env:OPENAI_API_KEY}"
+    is_m5 = "mistral" in ep.model.lower()
+    display_family = "Mistral-5-Flash-Preview" if is_m5 else "DeepSeek-V4.1-Flash"
     models = {
         ep.model: dict(
             {
-                "name": f"DeepSeek-V4.1-Flash {ep.quant.upper()} (Basalt, effort {ep.effort})",
+                "name": f"{display_family} {ep.quant.upper()} (Basalt, effort {ep.effort})",
                 "tool_call": True,
                 "reasoning": True,
                 "interleaved": {"field": "reasoning_content"},
@@ -149,7 +151,7 @@ def opencode_config_dict(ep: ClientEndpoint, *, key_mode: str = "env") -> dict[s
         "provider": {
             "basalt": {
                 "npm": "@ai-sdk/openai-compatible",
-                "name": "DeepSeek-V4.1-Flash on Colab (Basalt)",
+                "name": f"{display_family} on Colab (Basalt)",
                 "options": {
                     "baseURL": ep.openai_base_url,
                     "apiKey": api_key_val,

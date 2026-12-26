@@ -69,16 +69,31 @@ DEEPSEEK_EFFORT_ALIASES: dict[str, str] = {
 }
 
 
-def _normalize_effort(val: Any) -> Any:
+MISTRAL5_EFFORT_ALIASES: dict[str, str] = {
+    "xhigh": "max",
+    "maximum": "max",
+    "extreme": "max",
+    "default": "high",
+}
+
+
+def _normalize_effort(val: Any, *, mistral5: bool = False) -> Any:
     if isinstance(val, str):
-        mapped = DEEPSEEK_EFFORT_ALIASES.get(val.strip().lower())
+        t = val.strip().lower()
+        aliases = MISTRAL5_EFFORT_ALIASES if mistral5 else DEEPSEEK_EFFORT_ALIASES
+        mapped = aliases.get(t)
         if mapped is not None:
             return mapped
+        if mistral5 and t.isdigit():
+            n = int(t)
+            return "low" if n <= 40 else ("medium" if n <= 70 else ("high" if n <= 90 else "max"))
+    elif mistral5 and isinstance(val, int) and not isinstance(val, bool):
+        return "low" if val <= 40 else ("medium" if val <= 70 else ("high" if val <= 90 else "max"))
     return val
 
 
 def rewrite_request(body: bytes, cfg: Config, path: str = "/v1/chat/completions") -> bytes:
-    """Single-model routing (unless strict_model), DeepSeek effort alias normalization, and default effort injection."""
+    """Single-model routing (unless strict_model), effort alias normalization, and default effort injection."""
     try:
         req = json.loads(body)
     except ValueError:
@@ -86,42 +101,42 @@ def rewrite_request(body: bytes, cfg: Config, path: str = "/v1/chat/completions"
     if not isinstance(req, dict):
         return body
     changed = False
+    is_m5 = cfg.basalt.is_mistral5
     target_model = cfg.basalt.effective_model_alias
     if not cfg.proxy.strict_model and req.get("model") != target_model:
         req["model"] = target_model
         changed = True
 
-    # Normalize compatibility effort aliases (e.g. Codex default "medium" -> "high") so Basalt DS4.1 never 500s.
+    # Normalize compatibility effort aliases (e.g. Codex default "medium" -> "high"; numeric -> low/high/max on Mistral 5).
     if path in ("/v1/chat/completions", "/apply-template"):
         if "reasoning_effort" in req:
-            norm = _normalize_effort(req["reasoning_effort"])
+            norm = _normalize_effort(req["reasoning_effort"], mistral5=is_m5)
             if norm != req["reasoning_effort"]:
                 req["reasoning_effort"] = norm
                 changed = True
         ctk = req.get("chat_template_kwargs")
         if isinstance(ctk, dict) and "reasoning_effort" in ctk:
-            norm = _normalize_effort(ctk["reasoning_effort"])
+            norm = _normalize_effort(ctk["reasoning_effort"], mistral5=is_m5)
             if norm != ctk["reasoning_effort"]:
                 req["chat_template_kwargs"] = dict(ctk, reasoning_effort=norm)
                 changed = True
     elif path == "/v1/responses":
         reasoning = req.get("reasoning")
         if isinstance(reasoning, dict) and "effort" in reasoning:
-            norm = _normalize_effort(reasoning["effort"])
+            norm = _normalize_effort(reasoning["effort"], mistral5=is_m5)
             if norm != reasoning["effort"]:
                 req["reasoning"] = dict(reasoning, effort=norm)
                 changed = True
     elif path in ("/v1/messages", "/v1/messages/count_tokens"):
         oc = req.get("output_config")
         if isinstance(oc, dict) and "effort" in oc:
-            norm = _normalize_effort(oc["effort"])
+            norm = _normalize_effort(oc["effort"], mistral5=is_m5)
             if norm != oc["effort"]:
                 req["output_config"] = dict(oc, effort=norm)
                 changed = True
 
-    # Basalt DeepSeek-V4.1 & official DeepSeek API both default to "high" (75);
-    # only inject when the user explicitly configured a non-default effort (e.g. "low", "50", "max").
-    effort = str(cfg.basalt.effort).strip().lower()
+    # Both DeepSeek-V4.1 and Mistral 5 default to "high"; only inject when user configured a non-default effort.
+    effort = str(_normalize_effort(cfg.basalt.effort, mistral5=is_m5)).strip().lower()
     if effort != "high":
         if path in ("/v1/chat/completions", "/apply-template") and req.get("reasoning_effort") is None:
             req["reasoning_effort"] = effort

@@ -7,6 +7,7 @@ S=/content/src/basalt
 R=/content/res
 BIN="$S/bin/basalt"
 [ -x "$BIN" ] || BIN="$S/build/bin/basalt"
+export MODEL_FAMILY=${MODEL_FAMILY:-deepseek41}
 export PORT=${PORT:-18081}
 export CTX=${CTX:-262144}
 export MAX_RUNNING=${MAX_RUNNING:-0}
@@ -31,6 +32,8 @@ mkdir -p "$CONV_CACHE_DIR"
 
 python3 - "$R/basalt_config.json" <<'EOF'
 import json, os, sys
+fam = os.environ.get("MODEL_FAMILY", "deepseek41").strip().lower()
+is_m5 = fam == "mistral5-flash"
 ar = os.environ["ANSWER_ROOM"]
 spec = int(os.environ["SPEC_MAX"])
 max_running = int(os.environ.get("MAX_RUNNING", "0"))
@@ -42,10 +45,11 @@ model = {
     "kv": os.environ["KV_TYPE"],
     "vision": os.environ["VISION_MODE"],
     "spec": spec,
-    "draft-experts": int(os.environ["DRAFT_EXPERTS"]) if spec > 0 else 0,
     "answer-room": int(ar) if ar.isdigit() else ar,
     "idle-unload": 0,
 }
+if not is_m5:
+    model["draft-experts"] = int(os.environ["DRAFT_EXPERTS"]) if spec > 0 else 0
 if max_running > 0:
     model["max-running"] = max_running
 sampling_raw = os.environ.get("BASALT_SAMPLING_JSON", "").strip()
@@ -61,7 +65,7 @@ if int(os.environ["RAM_BUDGET"]) > 0:
 if int(os.environ["POOL_WORKERS"]) > 0:
     engine["pool-workers"] = int(os.environ["POOL_WORKERS"])
 rt = os.environ.get("ROUTING_MODE", "exact").strip().lower()
-if rt == "balanced":
+if not is_m5 and rt == "balanced":
     engine["route-prior"] = 0.1
     engine["route-tail-skip"] = 5
 if int(os.environ["CONV_CACHE_MIB"]) > 0:
@@ -84,39 +88,42 @@ EOF
 if [ -d /mnt/ram/pydeps ]; then
   export PYTHONPATH="/mnt/ram/pydeps${PYTHONPATH:+:$PYTHONPATH}"
 fi
-export BASALT_ENGRAM_FILE="$ENGRAM_PATH"
-if [ "${BASALT_ENGRAM_LAZY_OPEN:-0}" = 1 ] && [ -n "${BASALT_ENGRAM_LAYOUT:-}" ]; then
-  export BASALT_ENGRAM_LAZY_OPEN=1
-  export BASALT_ENGRAM_LAYOUT
-  export BASALT_ENGRAM_CACHE_MIB="$ENGRAM_CACHE_MIB"
-  export BASALT_ENGRAM_INFLIGHT="$ENGRAM_INFLIGHT"
-else
-  if [[ "$ENGRAM_PATH" == /mnt/ram/* ]]; then
-    export BASALT_ENGRAM_MMAP=1
-  fi
-  if [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
-    export BASALT_ENGRAM_TAIL_FILE="$ENGRAM_TAIL_PATH"
+if [ "$MODEL_FAMILY" != "mistral5-flash" ]; then
+  export BASALT_ENGRAM_FILE="$ENGRAM_PATH"
+  if [ "${BASALT_ENGRAM_LAZY_OPEN:-0}" = 1 ] && [ -n "${BASALT_ENGRAM_LAYOUT:-}" ]; then
+    export BASALT_ENGRAM_LAZY_OPEN=1
+    export BASALT_ENGRAM_LAYOUT
     export BASALT_ENGRAM_CACHE_MIB="$ENGRAM_CACHE_MIB"
     export BASALT_ENGRAM_INFLIGHT="$ENGRAM_INFLIGHT"
-  elif [[ "$ENGRAM_PATH" == /mnt/ram/* ]]; then
-    # Pure RAM Engram uses zero-copy mmap() directly; disable redundant RowCache
-    export BASALT_ENGRAM_CACHE_MIB=0
   else
-    export BASALT_ENGRAM_CACHE_MIB="$ENGRAM_CACHE_MIB"
-    export BASALT_ENGRAM_INFLIGHT="$ENGRAM_INFLIGHT"
+    if [[ "$ENGRAM_PATH" == /mnt/ram/* ]]; then
+      export BASALT_ENGRAM_MMAP=1
+    fi
+    if [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
+      export BASALT_ENGRAM_TAIL_FILE="$ENGRAM_TAIL_PATH"
+      export BASALT_ENGRAM_CACHE_MIB="$ENGRAM_CACHE_MIB"
+      export BASALT_ENGRAM_INFLIGHT="$ENGRAM_INFLIGHT"
+    elif [[ "$ENGRAM_PATH" == /mnt/ram/* ]]; then
+      # Pure RAM Engram uses zero-copy mmap() directly; disable redundant RowCache
+      export BASALT_ENGRAM_CACHE_MIB=0
+    else
+      export BASALT_ENGRAM_CACHE_MIB="$ENGRAM_CACHE_MIB"
+      export BASALT_ENGRAM_INFLIGHT="$ENGRAM_INFLIGHT"
+    fi
   fi
-fi
-if [ -n "${BASALT_PUNCH_FILE:-}" ]; then
-  export BASALT_PUNCH_FILE
-fi
-if [ -n "${BASALT_WAVE_FETCH_CMD:-}" ]; then
-  export BASALT_WAVE_FETCH_CMD BASALT_EXPERTS_RANGE BASALT_WAVE_CHUNK_GIB
-  export MODEL_URL MODEL_PATH MODEL_FILE_BYTES WORKERS
-  [ -n "${BOOT_T0:-}" ] && export BOOT_T0
-  [ -n "${HF_HDR:-}" ] && export HF_HDR
+  if [ -n "${BASALT_PUNCH_FILE:-}" ]; then
+    export BASALT_PUNCH_FILE
+  fi
+  if [ -n "${BASALT_WAVE_FETCH_CMD:-}" ]; then
+    export BASALT_WAVE_FETCH_CMD BASALT_EXPERTS_RANGE BASALT_WAVE_CHUNK_GIB
+    export MODEL_URL MODEL_PATH MODEL_FILE_BYTES WORKERS
+    [ -n "${BOOT_T0:-}" ] && export BOOT_T0
+    [ -n "${HF_HDR:-}" ] && export HF_HDR
+  fi
 fi
 echo "$BIN serve --config $R/basalt_config.json --api-key-file /content/secrets/key" > $R/serve_cmd.txt
 cd "$S"
-setsid nohup "$BIN" serve --config "$R/basalt_config.json" --api-key-file /content/secrets/key \
+setsid nohup env ${FLASH_LD_PRELOAD:+LD_PRELOAD="$FLASH_LD_PRELOAD"} ${FLASH_VFILE_CONFIG:+BASALT_VFILE_CONFIG="$FLASH_VFILE_CONFIG"} \
+  "$BIN" serve --config "$R/basalt_config.json" --api-key-file /content/secrets/key \
   > "$R/server.log" 2>&1 < /dev/null &
 echo $! > "$R/server.pid"

@@ -26,6 +26,22 @@ CONTEXT_ALIASES = {
     "1048k": 1048576,
 }
 
+DEFAULT_MODEL = "deepseek41"
+VALID_MODELS = ("deepseek41", "mistral5-flash")
+MODEL_ALIASES = {
+    "deepseek41": "deepseek41",
+    "deepseek-v4.1": "deepseek41",
+    "deepseek-v4.1-flash": "deepseek41",
+    "deepseek": "deepseek41",
+    "ds41": "deepseek41",
+    "mistral5-flash": "mistral5-flash",
+    "mistral5": "mistral5-flash",
+    "mistral-5-flash": "mistral5-flash",
+    "mistral-5-flash-preview": "mistral5-flash",
+    "m5f": "mistral5-flash",
+    "m5-flash": "mistral5-flash",
+}
+
 QUANT_ALIASES = {
     "iq1_m": "ud-iq1_m",
     "ud-iq1_m": "ud-iq1_m",
@@ -39,6 +55,8 @@ QUANT_ALIASES = {
     "iq2_xxs": "ud-iq2_xxs",
     "ud-iq2_xxs": "ud-iq2_xxs",
     "ud_iq2_xxs": "ud-iq2_xxs",
+    "mxfp4": "mxfp4",
+    "mx4": "mxfp4",
     "custom": "custom",
 }
 
@@ -46,12 +64,15 @@ QUANT_DEFAULT_MODEL_ALIAS = {
     "ud-iq1_m": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
     "ud-iq2_xxs": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
     "1017-ud-iq1_m": "DeepSeek-V4.1-Flash-1017-UD-IQ1_M",
+    "mxfp4": "Mistral-5-Flash-Preview-MXFP4",
     "custom": "DeepSeek-V4.1-Flash-1214-Custom",
 }
 
 DEFAULT_QUANT = "ud-iq1_m"
 DEFAULT_MODEL_ALIAS = QUANT_DEFAULT_MODEL_ALIAS[DEFAULT_QUANT]
-VALID_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom")
+DEEPSEEK_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom")
+MISTRAL5_QUANTS = ("mxfp4", "custom")
+VALID_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "mxfp4", "custom")
 VALID_DRAFT_EXPERTS = (0, 32, 64, 96, 128)
 VALID_ROUTING_MODES = ("exact", "balanced")
 VALID_ALLOC_BACKENDS = ("auto", "mcp", "cli")
@@ -81,8 +102,13 @@ class ConfigError(ValueError):
     """Raised when configuration values fail schema or range validation."""
 
 
+def model_value(text: str) -> str | None:
+    """Normalizes model family presets (deepseek41 [default] or mistral5-flash [experimental])."""
+    return MODEL_ALIASES.get(str(text).strip().lower().replace("_", "-"))
+
+
 def quant_value(text: str) -> str | None:
-    """Normalizes quantization preset names (ud-iq1_m, ud-iq2_xxs, 1017-ud-iq1_m, custom)."""
+    """Normalizes quantization preset names (ud-iq1_m, ud-iq2_xxs, 1017-ud-iq1_m, mxfp4, custom)."""
     return QUANT_ALIASES.get(str(text).strip().lower())
 
 
@@ -216,6 +242,7 @@ class SamplingConfig:
 
 @dataclass(slots=True)
 class BasaltConfig:
+    model: str = DEFAULT_MODEL
     quant: str = DEFAULT_QUANT
     pack_url: str = ""
     ref: str = ""
@@ -240,16 +267,39 @@ class BasaltConfig:
     sampling: SamplingConfig = field(default_factory=SamplingConfig)
 
     @property
+    def is_mistral5(self) -> bool:
+        return self.model == "mistral5-flash"
+
+    @property
+    def effective_quant(self) -> str:
+        if self.is_mistral5:
+            return "custom" if self.quant == "custom" else "mxfp4"
+        return self.quant
+
+    @property
+    def effective_spec(self) -> int:
+        if self.is_mistral5:
+            return min(self.spec, 4)
+        return self.spec
+
+    @property
     def effective_model_alias(self) -> str:
         raw = self.model_alias.strip()
         if raw and raw.lower() != "auto":
             return raw
+        if self.is_mistral5:
+            return "Mistral-5-Flash-Preview-Custom" if self.effective_quant == "custom" else "Mistral-5-Flash-Preview-MXFP4"
         return QUANT_DEFAULT_MODEL_ALIAS.get(self.quant, DEFAULT_MODEL_ALIAS)
 
     def resolved_pack_url(self, manifest: Manifest | None = None) -> str:
         if self.pack_url.strip():
             return self.pack_url.strip()
         if manifest is not None:
+            if self.is_mistral5:
+                ms = manifest.model(self.model)
+                if ms and ms.pack_url:
+                    return ms.pack_url
+                return ""
             spec = manifest.pack(self.quant)
             if spec and spec.url:
                 return spec.url
@@ -281,14 +331,22 @@ class Config:
 
     def describe_engine(self) -> str:
         ref = f"ref={self.basalt.ref} · " if self.basalt.ref else ""
-        rt = " · route exact" if self.basalt.routing_mode == "exact" else f" · route {self.basalt.routing_mode} (lossy)"
         slots = "auto" if self.basalt.max_running == 0 else str(self.basalt.max_running)
+        if self.basalt.is_mistral5:
+            return (
+                f"mistral5-flash (experimental) · {ref}{self.basalt.effective_quant.upper()} · "
+                f"{short_context(self.basalt.max_context)}×{slots} {self.basalt.kv.upper()} KV · "
+                f"vision {self.basalt.vision} · spec {self.basalt.effective_spec}"
+            )
+        rt = " · route exact" if self.basalt.routing_mode == "exact" else f" · route {self.basalt.routing_mode} (lossy)"
         return (
             f"{ref}{self.basalt.quant.upper()} · {short_context(self.basalt.max_context)}×{slots} "
             f"{self.basalt.kv.upper()} KV · vision {self.basalt.vision}{rt}"
         )
 
     def describe_uncensor(self) -> str:
+        if self.basalt.is_mistral5:
+            return "original"
         if not self.basalt.uncensor or self.basalt.uncensor_scale <= 0:
             return "original"
         if abs(self.basalt.uncensor_scale - 1.0) < 1e-6:
@@ -309,7 +367,8 @@ class Config:
         """Fields that require a VM restart if changed while G4 is running."""
         b = self.basalt
         return {
-            "quant": b.quant,
+            "model": b.model,
+            "quant": b.effective_quant,
             "pack_url": b.pack_url,
             "ref": b.ref,
             "model_alias": b.effective_model_alias,
@@ -317,45 +376,47 @@ class Config:
             "max_running": b.max_running,
             "kv": b.kv,
             "vision": b.vision,
-            "spec": b.spec,
-            "draft_experts": b.draft_experts,
-            "routing_mode": b.routing_mode,
+            "spec": b.effective_spec,
+            "draft_experts": 0 if b.is_mistral5 else b.draft_experts,
+            "routing_mode": "exact" if b.is_mistral5 else b.routing_mode,
             "pool_workers": b.pool_workers,
-            "engram_cache_mib": b.engram_cache_mib,
+            "engram_cache_mib": 0 if b.is_mistral5 else b.engram_cache_mib,
             "conv_cache_mib": b.conv_cache_mib,
             "vram_reserve_mib": b.vram_reserve_mib,
             "resident_budget_gib": b.resident_budget_gib,
             "answer_room": b.answer_room,
-            "uncensor": b.uncensor,
-            "uncensor_scale": b.uncensor_scale,
+            "uncensor": False if b.is_mistral5 else b.uncensor,
+            "uncensor_scale": 0.0 if b.is_mistral5 else b.uncensor_scale,
             "sampling": b.sampling.to_basalt_dict(),
         }
 
     def boot_vars(self, extra_env: dict[str, str] | None = None, manifest: Manifest | None = None) -> dict[str, str]:
         """Builds shell-safe environment variables passed to vm/boot.sh."""
         b = self.basalt
+        eff_quant = b.effective_quant
         pack_url = b.resolved_pack_url(manifest)
-        if b.quant == "custom" and not pack_url:
+        if eff_quant == "custom" and not pack_url:
             raise ConfigError("basalt.quant='custom' requires basalt.pack_url pointing to your .basalt pack")
-        uncensor_active = b.uncensor and b.uncensor_scale > 0.0
+        uncensor_active = (not b.is_mistral5) and b.uncensor and b.uncensor_scale > 0.0
         env: dict[str, str] = {
-            "MODEL_QUANT": b.quant,
+            "MODEL_FAMILY": b.model,
+            "MODEL_QUANT": eff_quant,
             "MODEL_ALIAS": b.effective_model_alias,
             "CTX": str(b.max_context),
             "MAX_RUNNING": str(b.max_running),
             "KV_TYPE": b.kv,
             "VISION_MODE": b.vision,
-            "SPEC_MAX": str(b.spec),
-            "DRAFT_EXPERTS": str(b.draft_experts),
-            "ROUTING_MODE": b.routing_mode,
+            "SPEC_MAX": str(b.effective_spec),
+            "DRAFT_EXPERTS": "0" if b.is_mistral5 else str(b.draft_experts),
+            "ROUTING_MODE": "exact" if b.is_mistral5 else b.routing_mode,
             "POOL_WORKERS": str(b.pool_workers),
-            "ENGRAM_CACHE_MIB": str(b.engram_cache_mib),
+            "ENGRAM_CACHE_MIB": "0" if b.is_mistral5 else str(b.engram_cache_mib),
             "CONV_CACHE_MIB": str(b.conv_cache_mib),
             "VRAM_RESERVE": str(b.vram_reserve_mib),
             "RAM_BUDGET": str(b.resident_budget_gib),
             "ANSWER_ROOM": str(b.answer_room),
             "UNCENSOR": "1" if uncensor_active else "0",
-            "UNCENSOR_SCALE": f"{b.uncensor_scale:g}",
+            "UNCENSOR_SCALE": "0" if b.is_mistral5 else f"{b.uncensor_scale:g}",
             "WORKERS": str(b.workers),
             "MAX_HOURS": str(self.colab.max_hours),
         }
@@ -420,7 +481,12 @@ class Config:
             min_p=None if s_raw.get("min_p") in (None, "") else float(s_raw["min_p"]),
             presence_penalty=None if s_raw.get("presence_penalty") in (None, "") else float(s_raw["presence_penalty"]),
         )
-        q_in = b_raw.get("quant", db.quant)
+        m_in = b_raw.get("model", db.model)
+        m_parsed = model_value(m_in)
+        if m_parsed is None:
+            raise ConfigError(f"basalt.model must be one of {VALID_MODELS}, got {m_in!r}")
+        default_q = "mxfp4" if m_parsed == "mistral5-flash" else db.quant
+        q_in = b_raw.get("quant", default_q)
         q_parsed = quant_value(q_in)
         if q_parsed is None:
             raise ConfigError(f"basalt.quant must be one of {VALID_QUANTS}, got {q_in!r}")
@@ -437,6 +503,7 @@ class Config:
         if ar_parsed is None:
             raise ConfigError(f"basalt.answer_room must be 'auto' or 0..65536, got {ar_in!r}")
         basalt = BasaltConfig(
+            model=m_parsed,
             quant=q_parsed,
             pack_url=str(b_raw.get("pack_url", db.pack_url)).strip(),
             ref=str(b_raw.get("ref", db.ref)).strip(),
@@ -445,7 +512,7 @@ class Config:
             max_running=int(b_raw.get("max_running", db.max_running)),
             kv=str(b_raw.get("kv", db.kv)).strip().lower(),
             vision=str(b_raw.get("vision", db.vision)).strip().lower(),
-            spec=int(b_raw.get("spec", db.spec)),
+            spec=int(b_raw.get("spec", 4 if m_parsed == "mistral5-flash" else db.spec)),
             draft_experts=int(b_raw.get("draft_experts", db.draft_experts)),
             routing_mode=rt_parsed,
             pool_workers=int(b_raw.get("pool_workers", db.pool_workers)),
@@ -515,8 +582,14 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("proxy.port must be 1..65535")
 
     b = cfg.basalt
+    if b.model not in VALID_MODELS:
+        raise ConfigError(f"basalt.model must be one of {VALID_MODELS}, got {b.model!r}")
     if b.quant not in VALID_QUANTS:
         raise ConfigError(f"basalt.quant must be one of {VALID_QUANTS}, got {b.quant!r}")
+    if b.model == "deepseek41" and b.quant not in DEEPSEEK_QUANTS:
+        raise ConfigError(f"basalt.quant={b.quant!r} is for basalt.model='mistral5-flash', not 'deepseek41'")
+    if b.model == "mistral5-flash" and b.quant not in MISTRAL5_QUANTS:
+        raise ConfigError(f"basalt.model='mistral5-flash' requires quant in {MISTRAL5_QUANTS}, got {b.quant!r}")
     if b.pack_url:
         if "'" in b.pack_url or not re.match(r"^https?://", b.pack_url):
             raise ConfigError(f"basalt.pack_url must be an http(s) URL without single quotes: {b.pack_url!r}")
@@ -528,8 +601,9 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("basalt.max_context must be 4096..1048576")
     if not (0 <= b.max_running <= 64):
         raise ConfigError("basalt.max_running must be 0 (auto) or 1..64")
-    if b.kv not in ("fp8", "fp16"):
-        raise ConfigError(f"basalt.kv must be 'fp8' or 'fp16', got {b.kv!r}")
+    valid_kv = ("fp8", "int8") if b.is_mistral5 else ("fp8", "fp16")
+    if b.kv not in valid_kv:
+        raise ConfigError(f"basalt.kv for {b.model} must be one of {valid_kv}, got {b.kv!r}")
     if b.vision not in ("dynamic", "off"):
         raise ConfigError(f"basalt.vision must be 'dynamic' or 'off', got {b.vision!r}")
     if not (0 <= b.spec <= 8):
@@ -591,6 +665,19 @@ def apply_env_overrides(cfg: Config) -> Config:
         c.proxy.port = int(env["BASALT_COLAB_PORT"])
     if env.get("BASALT_COLAB_STRICT_MODEL"):
         c.proxy.strict_model = _parse_bool(env["BASALT_COLAB_STRICT_MODEL"])
+    if env.get("BASALT_COLAB_MODEL"):
+        m = model_value(env["BASALT_COLAB_MODEL"])
+        if m is None:
+            raise ConfigError(f"invalid BASALT_COLAB_MODEL: {env['BASALT_COLAB_MODEL']!r}")
+        c.basalt.model = m
+        if not env.get("BASALT_COLAB_QUANT"):
+            if m == "mistral5-flash" and c.basalt.quant not in MISTRAL5_QUANTS:
+                c.basalt.quant = "mxfp4"
+            elif m == "deepseek41" and c.basalt.quant not in DEEPSEEK_QUANTS:
+                c.basalt.quant = DEFAULT_QUANT
+        if not env.get("BASALT_COLAB_KV"):
+            if (m == "mistral5-flash" and c.basalt.kv == "fp16") or (m == "deepseek41" and c.basalt.kv == "int8"):
+                c.basalt.kv = "fp8"
     if env.get("BASALT_COLAB_QUANT"):
         q = quant_value(env["BASALT_COLAB_QUANT"])
         if q is None:
@@ -661,7 +748,7 @@ def dump_toml(cfg: Config) -> str:
     """Serializes Config to a clean, human-readable TOML document."""
     c, p, b, s = cfg.colab, cfg.proxy, cfg.basalt, cfg.basalt.sampling
     lines = [
-        "# basalt-colab configuration (Basalt v0.10.0 + DeepSeek-V4.1-Flash on Colab G4)",
+        "# basalt-colab configuration (Basalt on Colab G4: deepseek41 default, mistral5-flash experimental)",
         "",
         "[colab]",
         f"session = {_toml_val(c.session)}",
@@ -680,6 +767,7 @@ def dump_toml(cfg: Config) -> str:
         f"strict_model = {_toml_val(p.strict_model)}",
         "",
         "[basalt]",
+        f"model = {_toml_val(b.model)}",
         f"quant = {_toml_val(b.quant)}",
         f"pack_url = {_toml_val(b.pack_url)}",
         f"ref = {_toml_val(b.ref)}",
@@ -789,6 +877,23 @@ def set_config_value(cfg: Config, key: str, raw_value: str) -> tuple[Config, str
     else:
         sec, field_name = parts[0], parts[1]
         data[sec][field_name] = "" if (field_name in ("pack_url", "ref", "model_alias", "mcp_quota_project") and val_str in ("-", "none", "auto")) else val_str
+        if sec == "basalt" and field_name == "model":
+            norm_m = model_value(val_str)
+            cur_q = quant_value(data["basalt"].get("quant", DEFAULT_QUANT))
+            if norm_m == "mistral5-flash":
+                if cur_q not in MISTRAL5_QUANTS:
+                    data["basalt"]["quant"] = "mxfp4"
+                if int(data["basalt"].get("spec", 6)) == 6:
+                    data["basalt"]["spec"] = 4
+                if str(data["basalt"].get("kv", "fp8")).strip().lower() == "fp16":
+                    data["basalt"]["kv"] = "fp8"
+            elif norm_m == "deepseek41":
+                if cur_q not in DEEPSEEK_QUANTS:
+                    data["basalt"]["quant"] = DEFAULT_QUANT
+                if int(data["basalt"].get("spec", 4)) == 4:
+                    data["basalt"]["spec"] = 6
+                if str(data["basalt"].get("kv", "fp8")).strip().lower() == "int8":
+                    data["basalt"]["kv"] = "fp8"
     updated = Config.from_dict(data)
     return updated, canonical, _flatten(updated.to_dict())[canonical]
 
@@ -801,6 +906,7 @@ class BootOverrides:
     wait_gpu_min: float | None = None
     alloc_backend: str | None = None
     basalt_ref: str | None = None
+    model: str | None = None
     quant: str | None = None
     pack_url: str | None = None
     uncensor_scale: float | None = None
@@ -824,6 +930,7 @@ class BootOverrides:
             wait_gpu_min=wgm,
             alloc_backend=None if raw.get("alloc_backend") is None else str(raw["alloc_backend"]).strip(),
             basalt_ref=None if raw.get("basalt_ref") is None else str(raw["basalt_ref"]).strip(),
+            model=None if raw.get("model") is None else str(raw["model"]).strip(),
             quant=None if raw.get("quant") is None else str(raw["quant"]).strip(),
             pack_url=None if raw.get("pack_url") is None else str(raw["pack_url"]).strip(),
             uncensor_scale=us,
@@ -834,7 +941,7 @@ class BootOverrides:
 
     def to_dict(self) -> dict[str, Any]:
         fields = (
-            "wait_gpu", "wait_gpu_min", "alloc_backend", "basalt_ref", "quant", "pack_url",
+            "wait_gpu", "wait_gpu_min", "alloc_backend", "basalt_ref", "model", "quant", "pack_url",
             "uncensor_scale", "profile", "routing_mode", "max_running",
         )
         return {k: getattr(self, k) for k in fields if getattr(self, k) is not None}
@@ -864,10 +971,22 @@ class BootOverrides:
             want.apply_profile(p)
         if self.basalt_ref is not None:
             want.basalt.ref = self.basalt_ref.strip()
+        if self.model is not None:
+            m = model_value(self.model)
+            if not m:
+                raise ConfigError(f"invalid --model {self.model!r} (expected {', '.join(VALID_MODELS)})")
+            want.basalt.model = m
+            if self.quant is None:
+                if m == "mistral5-flash" and want.basalt.quant not in MISTRAL5_QUANTS:
+                    want.basalt.quant = "mxfp4"
+                elif m == "deepseek41" and want.basalt.quant not in DEEPSEEK_QUANTS:
+                    want.basalt.quant = DEFAULT_QUANT
+            if (m == "mistral5-flash" and want.basalt.kv == "fp16") or (m == "deepseek41" and want.basalt.kv == "int8"):
+                want.basalt.kv = "fp8"
         if self.quant is not None:
             q = quant_value(self.quant)
             if not q:
-                raise ConfigError(f"invalid --quant {self.quant!r} (expected ud-iq1_m, ud-iq2_xxs, 1017-ud-iq1_m, or custom)")
+                raise ConfigError(f"invalid --quant {self.quant!r} (expected {', '.join(VALID_QUANTS)})")
             want.basalt.quant = q
         if self.pack_url is not None:
             want.basalt.pack_url = self.pack_url.strip()
@@ -893,6 +1012,7 @@ def config_meta() -> dict[str, Any]:
     """Static config schema metadata shared with the Control Console UI."""
     return {
         "profiles": {k: dict(v) for k, v in PERFORMANCE_PROFILES.items()},
+        "models": list(VALID_MODELS),
         "quants": list(VALID_QUANTS),
         "alloc_backends": list(VALID_ALLOC_BACKENDS),
         "hot_fields": sorted(HOT_FIELDS),

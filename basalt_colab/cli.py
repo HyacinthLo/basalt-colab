@@ -95,9 +95,10 @@ from basalt_colab.usage import UsageLedger
 USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash on Google Colab G4 via Basalt v0.10.0
 
 usage: basalt-colab COMMAND [options]
-  up [opts]                            start G4 (~1.5-2 min), print endpoints & live status
+  up [opts]                            start G4 (~1.5-2 min for DS4.1), print endpoints & live status
      -d, --detach, --no-watch          return immediately after G4 is ready (skip watch view)
-     --quant Q                         ud-iq1_m (default, 1214 100% RAM) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom
+     --model M                         deepseek41 (default) | mistral5-flash (experimental, zero-patch PR #4503)
+     --quant Q                         ud-iq1_m (default) | ud-iq2_xxs | 1017-ud-iq1_m | mxfp4 (mistral5-flash) | custom
      --pack-url URL                    override .basalt URL (required for custom)
      --profile P                       exact (default, lossless) | solo (1 slot, 400M res) | balanced (opt-in lossy)
      --routing-mode M                  exact (default, lossless) | balanced (opt-in lossy: route-prior 0.1 + tail-skip 5)
@@ -123,8 +124,8 @@ usage: basalt-colab COMMAND [options]
   setup                                install Colab CLI, complete Google OAuth, create keys & migrate legacy state/
   serve [--detached]                   run the local proxy in the foreground (Ctrl+C stops the GPU too)
 
-env: BASALT_COLAB_HOME, BASALT_COLAB_PORT, BASALT_COLAB_BIND, BASALT_COLAB_QUANT, BASALT_COLAB_PACK_URL,
-     BASALT_COLAB_PROFILE, BASALT_COLAB_ROUTING_MODE, BASALT_COLAB_ANSWER_ROOM (auto|0..65536),
+env: BASALT_COLAB_HOME, BASALT_COLAB_PORT, BASALT_COLAB_BIND, BASALT_COLAB_MODEL, BASALT_COLAB_QUANT,
+     BASALT_COLAB_PACK_URL, BASALT_COLAB_PROFILE, BASALT_COLAB_ROUTING_MODE, BASALT_COLAB_ANSWER_ROOM (auto|0..65536),
      BASALT_COLAB_UNCENSOR, BASALT_COLAB_UNCENSOR_SCALE, BASALT_COLAB_IDLE_MIN, BASALT_COLAB_MAX_HOURS,
      BASALT_COLAB_ALLOC_BACKEND (auto|mcp|cli), BASALT_COLAB_MCP_QUOTA_PROJECT,
      BASALT_COLAB_WAIT_GPU, BASALT_COLAB_WAIT_GPU_MIN, BASALT_COLAB_NO_NOTIFY, BASALT_COLAB_REF,
@@ -322,8 +323,13 @@ def format_telemetry(b: dict[str, Any] | None) -> str:
 def endpoint_info(paths: Paths, cfg: Config, manifest: Manifest, port: int, bal: float | None = None) -> None:
     me_cmd = cli_name()
     host = cfg.proxy.host
+    ms = manifest.model(cfg.basalt.model) if cfg.basalt.is_mistral5 else None
     pack = manifest.pack(cfg.basalt.quant)
-    est_speed = pack.estimated_speed_tok_s if pack else manifest.estimated_speed_tok_s
+    est_speed = (
+        ms.estimated_speed_tok_s
+        if ms and ms.estimated_speed_tok_s > 0
+        else (pack.estimated_speed_tok_s if pack else manifest.estimated_speed_tok_s)
+    )
     rows = (
         ("Console", f"http://{host}:{port}/_console"),
         ("Web UI", f"http://{host}:{port}/"),
@@ -551,7 +557,9 @@ def cmd_up(
         want_cfg = ov.apply_to(cfg, manifest=manifest)
     except ConfigError as e:
         sys.exit(f"config error: {e}")
-    print(paint(f"basalt-colab {__version__} · {want_cfg.basalt.effective_model_alias} (Basalt {want_cfg.basalt.ref or manifest.basalt_tag})", "bold") + "\n")
+    ms = manifest.model(want_cfg.basalt.model) if want_cfg.basalt.is_mistral5 else None
+    ref_label = want_cfg.basalt.ref or (ms.basalt_ref if ms and ms.basalt_ref else manifest.basalt_tag)
+    print(paint(f"basalt-colab {__version__} · {want_cfg.basalt.effective_model_alias} (Basalt {ref_label})", "bold") + "\n")
     bal = ensure_setup(paths, want_cfg, manifest)
     held = serve_running(paths)
     if not restart and held and held.get("cold_signature") and held["cold_signature"] != want_cfg.cold_signature():
@@ -562,11 +570,16 @@ def cmd_up(
     if not held:
         held = ensure_detached_proxy(paths)
     endpoint_path = "/_control/restart" if restart else "/_control/up"
+    eta_hint = (
+        " · ~12-15 minutes (228 GiB zero-patch stream)"
+        if want_cfg.basalt.is_mistral5
+        else " · ~1.5-2 minutes (prebuilt binary)"
+    )
     header = (
         paint("Restarting Colab G4 GPU", "bold")
         if restart
         else paint("Starting a Colab G4 GPU", "bold")
-    ) + paint(" · ~1.5-2 minutes (prebuilt binary)", "dim")
+    ) + paint(eta_hint, "dim")
     conn, r = control_call(paths, want_cfg, held["port"], endpoint_path, ov.to_dict(), 120)
     kind, rest = follow(r, header)
     conn.close()
@@ -1182,7 +1195,8 @@ def _ask_effort_type(raw: str) -> str:
 
 def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-d", "--detach", "--no-watch", dest="detach", action="store_true", help="return immediately after G4 is ready")
-    p.add_argument("--quant", help="ud-iq1_m (1214 default) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom")
+    p.add_argument("--model", help="deepseek41 (default) | mistral5-flash (experimental, zero-patch PR #4503)")
+    p.add_argument("--quant", help="ud-iq1_m (1214 default) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | mxfp4 | custom")
     p.add_argument("--pack-url", dest="pack_url", help="override .basalt URL (required for custom)")
     p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")
     p.add_argument("--routing-mode", dest="routing_mode", help="exact (default, lossless) | balanced (opt-in lossy)")
@@ -1322,6 +1336,7 @@ def main(argv: list[str] | None = None) -> None:
                 wait_gpu_min=None if ns.wait_gpu in (None, _WAIT_GPU_DEFAULT) else float(ns.wait_gpu),
                 alloc_backend=ns.alloc_backend,
                 basalt_ref=ns.basalt_ref,
+                model=ns.model,
                 quant=ns.quant,
                 pack_url=ns.pack_url,
                 uncensor_scale=ns.uncensor_scale,

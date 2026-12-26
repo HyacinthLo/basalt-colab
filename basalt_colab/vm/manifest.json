@@ -39,6 +39,25 @@
       "description": "1017 · 1-bit Dynamic V3.1 · legacy 1017 checkpoint, 100% VRAM+RAM resident (0 SSD bottleneck)"
     }
   },
+  "models": {
+    "mistral5-flash": {
+      "experimental": true,
+      "basalt_repo": "https://github.com/jesdga95/basalt.git",
+      "basalt_ref": "pull/4503/head",
+      "basalt_commit": "43556f0b15126a75cd69c96303dd13a91f09f3f6",
+      "basalt_models": "mistral5",
+      "zero_patch": true,
+      "prebuilt_url": "",
+      "prebuilt_sha256": "",
+      "pack_url": "https://huggingface.co/artifact882/Mistral-5-Flash-Basalt/resolve/main/Mistral-5-Flash-Preview-MXFP4.basalt",
+      "model_alias": "Mistral-5-Flash-Preview-MXFP4",
+      "default_quant": "mxfp4",
+      "default_spec": 4,
+      "size_gb": 228,
+      "estimated_speed_tok_s": 85.6,
+      "description": "Experimental · Mistral 5 Flash 422B MXFP4 (upstream PR #4503 @ 43556f0b15, zero-patch vfile staging, Dynamic Vision, 100% VRAM+RAM resident, ~83-90 tok/s conv/prose)"
+    }
+  },
   "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",
   "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
   "colab_cli": "google-colab-cli==0.8.1",

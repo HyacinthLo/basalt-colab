@@ -1136,6 +1136,98 @@ class ConfigAndUnitTests(unittest.TestCase):
         finally:
             sys.path.remove(str(self.p.vm_dir))
 
+    def test_experimental_mistral5_flash_model_support(self) -> None:
+        from unittest import mock
+
+        from basalt_colab import cli, clients, proxy
+
+        m = manifest.load_manifest(self.p.vm_dir)
+        m5 = m.model("mistral5-flash")
+        self.assertIsNotNone(m5)
+        assert m5 is not None
+        self.assertTrue(m5.experimental)
+        self.assertTrue(m5.zero_patch)
+        self.assertEqual(m5.basalt_models, "mistral5")
+        self.assertIn("Mistral-5-Flash-Preview-MXFP4.basalt", m5.pack_url)
+
+        # Default config remains deepseek41 / ud-iq1_m untouched
+        base = config.Config()
+        self.assertEqual(base.basalt.model, "deepseek41")
+        self.assertEqual(base.basalt.quant, "ud-iq1_m")
+        self.assertEqual(base.basalt.effective_model_alias, "DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
+
+        # BootOverrides --model mistral5-flash seamlessly resolves mxfp4, spec=4, vision=dynamic, uncensor=0
+        ov = config.BootOverrides(model="m5f")
+        m5_cfg = ov.apply_to(base, manifest=m)
+        self.assertEqual(m5_cfg.basalt.model, "mistral5-flash")
+        self.assertEqual(m5_cfg.basalt.quant, "mxfp4")
+        self.assertEqual(m5_cfg.basalt.effective_spec, 4)
+        self.assertEqual(m5_cfg.basalt.vision, "dynamic")
+        self.assertEqual(m5_cfg.basalt.effective_model_alias, "Mistral-5-Flash-Preview-MXFP4")
+        self.assertEqual(m5_cfg.describe_uncensor(), "original")
+        self.assertIn("mistral5-flash (experimental)", m5_cfg.describe_engine())
+
+        bv = m5_cfg.boot_vars(manifest=m)
+        self.assertEqual(bv["MODEL_FAMILY"], "mistral5-flash")
+        self.assertEqual(bv["MODEL_QUANT"], "mxfp4")
+        self.assertEqual(bv["MODEL_ALIAS"], "Mistral-5-Flash-Preview-MXFP4")
+        self.assertEqual(bv["SPEC_MAX"], "4")
+        self.assertEqual(bv["VISION_MODE"], "dynamic")
+        self.assertEqual(bv["UNCENSOR"], "0")
+        self.assertEqual(bv["DRAFT_EXPERTS"], "0")
+        self.assertEqual(bv["ENGRAM_CACHE_MIB"], "0")
+        self.assertEqual(bv["MODEL_URL"], m5.pack_url)
+
+        # Cross-model quant mismatches fail validation cleanly
+        with self.assertRaises(config.ConfigError):
+            config.BootOverrides(model="mistral5-flash", quant="ud-iq2_xxs").apply_to(base, manifest=m)
+        with self.assertRaises(config.ConfigError):
+            config.BootOverrides(quant="mxfp4").apply_to(base, manifest=m)
+
+        # Round-trip TOML + set_config_value model switching
+        sw, key, val = config.set_config_value(base, "model", "mistral5-flash")
+        self.assertEqual((key, val, sw.basalt.quant, sw.basalt.spec), ("basalt.model", "mistral5-flash", "mxfp4", 4))
+        reparsed = config.parse_toml(config.dump_toml(sw))
+        self.assertEqual(reparsed.basalt.model, "mistral5-flash")
+        self.assertEqual(reparsed.basalt.quant, "mxfp4")
+        back, _, _ = config.set_config_value(sw, "model", "deepseek41")
+        self.assertEqual((back.basalt.model, back.basalt.quant, back.basalt.spec), ("deepseek41", "ud-iq1_m", 6))
+
+        # Env override BASALT_COLAB_MODEL switches model + default quant
+        with mock.patch.dict(os.environ, {"BASALT_COLAB_MODEL": "mistral5-flash"}, clear=False):
+            env_cfg = config.apply_env_overrides(base)
+        self.assertEqual((env_cfg.basalt.model, env_cfg.basalt.quant), ("mistral5-flash", "mxfp4"))
+
+        # Per-model KV format validation: mistral5-flash allows fp8/int8 (rejects fp16); deepseek41 allows fp8/fp16 (rejects int8)
+        m5_int8, _, _ = config.set_config_value(sw, "kv", "int8")
+        self.assertEqual(m5_int8.basalt.kv, "int8")
+        with self.assertRaises(config.ConfigError):
+            config.set_config_value(sw, "kv", "fp16")
+        back_from_int8, _, _ = config.set_config_value(m5_int8, "model", "deepseek41")
+        self.assertEqual(back_from_int8.basalt.kv, "fp8")
+        with self.assertRaises(config.ConfigError):
+            config.set_config_value(base, "kv", "int8")
+
+        # Proxy effort normalization preserves native medium on Mistral 5 and maps numeric/xhigh cleanly
+        raw_med = json.dumps({"model": "gpt-4o", "reasoning_effort": "medium", "messages": []}).encode()
+        rewritten_med = json.loads(proxy.rewrite_request(raw_med, m5_cfg, "/v1/chat/completions"))
+        self.assertEqual(rewritten_med["model"], "Mistral-5-Flash-Preview-MXFP4")
+        self.assertEqual(rewritten_med["reasoning_effort"], "medium")
+        for num, expected in (("30", "low"), ("50", "medium"), ("80", "high"), ("95", "max"), ("xhigh", "max")):
+            raw_req = json.dumps({"model": "gpt-4o", "reasoning_effort": num, "messages": []}).encode()
+            rewritten = json.loads(proxy.rewrite_request(raw_req, m5_cfg, "/v1/chat/completions"))
+            self.assertEqual(rewritten["reasoning_effort"], expected)
+
+        # Client config names reflect Mistral 5 Flash
+        ep = clients.ClientEndpoint.from_config(m5_cfg, "sk-test", port=18080, paths=self.p)
+        oc = clients.opencode_config_dict(ep)
+        self.assertIn("Mistral-5-Flash", oc["provider"]["basalt"]["name"])
+
+        # CLI parser accepts --model on up and restart
+        ns = cli.build_parser().parse_args(["up", "-d", "--model", "mistral5-flash"])
+        self.assertEqual(ns.model, "mistral5-flash")
+        self.assertIn("mistral5-flash", config.config_meta()["models"])
+
 
 if __name__ == "__main__":
     unittest.main()

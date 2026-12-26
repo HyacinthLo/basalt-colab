@@ -1,0 +1,1246 @@
+// basalt_vfile.c - Zero-dependency LD_PRELOAD virtual file shim for large .basalt packs.
+// Supports local multi-region files (with optional FALLOC_FL_PUNCH_HOLE) and parallel
+// persistent HTTPS Range streaming via runtime dlopen("libcurl.so.4").
+//
+// Build: gcc -O2 -Wall -Wextra -shared -fPIC basalt_vfile.c -o libbasalt_vfile.so -ldl -lpthread
+#define _GNU_SOURCE
+#define _LARGEFILE64_SOURCE
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef FALLOC_FL_KEEP_SIZE
+#define FALLOC_FL_KEEP_SIZE 0x01
+#endif
+#ifndef FALLOC_FL_PUNCH_HOLE
+#define FALLOC_FL_PUNCH_HOLE 0x02
+#endif
+
+// ---- Runtime libcurl ABI (verified against libcurl.so.4 on x86_64) ----
+typedef void CURL;
+struct curl_slist;
+
+enum {
+    V_CURL_GLOBAL_DEFAULT = 3,
+    V_CURLOPT_WRITEDATA = 10001,
+    V_CURLOPT_URL = 10002,
+    V_CURLOPT_RANGE = 10007,
+    V_CURLOPT_HTTPHEADER = 10023,
+    V_CURLOPT_WRITEFUNCTION = 20011,
+    V_CURLOPT_TIMEOUT = 13,
+    V_CURLOPT_LOW_SPEED_LIMIT = 19,
+    V_CURLOPT_LOW_SPEED_TIME = 20,
+    V_CURLOPT_NOBODY = 44,
+    V_CURLOPT_FAILONERROR = 45,
+    V_CURLOPT_FOLLOWLOCATION = 52,
+    V_CURLOPT_MAXREDIRS = 68,
+    V_CURLOPT_FORBID_REUSE = 75,
+    V_CURLOPT_CONNECTTIMEOUT = 78,
+    V_CURLOPT_HTTP_VERSION = 84,
+    V_CURLOPT_BUFFERSIZE = 98,
+    V_CURLOPT_NOSIGNAL = 99,
+    V_CURLOPT_TCP_KEEPALIVE = 213,
+    V_CURL_HTTP_VERSION_1_1 = 2,
+    V_CURLINFO_RESPONSE_CODE = 0x200002,
+    V_CURLINFO_REDIRECT_URL = 0x10001F,
+};
+
+typedef int (*fn_curl_global_init)(long);
+typedef CURL* (*fn_curl_easy_init)(void);
+typedef int (*fn_curl_easy_setopt)(CURL*, int, ...);
+typedef int (*fn_curl_easy_perform)(CURL*);
+typedef int (*fn_curl_easy_getinfo)(CURL*, int, ...);
+typedef void (*fn_curl_easy_cleanup)(CURL*);
+typedef void (*fn_curl_easy_reset)(CURL*);
+typedef struct curl_slist* (*fn_curl_slist_append)(struct curl_slist*, const char*);
+typedef void (*fn_curl_slist_free_all)(struct curl_slist*);
+
+static struct {
+    pthread_once_t once;
+    bool ok;
+    void* dl;
+    fn_curl_global_init global_init;
+    fn_curl_easy_init easy_init;
+    fn_curl_easy_setopt easy_setopt;
+    fn_curl_easy_perform easy_perform;
+    fn_curl_easy_getinfo easy_getinfo;
+    fn_curl_easy_cleanup easy_cleanup;
+    fn_curl_easy_reset easy_reset;
+    fn_curl_slist_append slist_append;
+    fn_curl_slist_free_all slist_free_all;
+} g_curl = {PTHREAD_ONCE_INIT, false, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+
+// ---- Real libc function pointers ----
+static int (*real_open)(const char*, int, ...) = NULL;
+static int (*real_open64)(const char*, int, ...) = NULL;
+static int (*real_openat)(int, const char*, int, ...) = NULL;
+static int (*real_openat64)(int, const char*, int, ...) = NULL;
+static int (*real_close)(int) = NULL;
+static ssize_t (*real_pread)(int, void*, size_t, off_t) = NULL;
+static ssize_t (*real_pread64)(int, void*, size_t, off64_t) = NULL;
+static ssize_t (*real_read)(int, void*, size_t) = NULL;
+static off_t (*real_lseek)(int, off_t, int) = NULL;
+static off64_t (*real_lseek64)(int, off64_t, int) = NULL;
+static int (*real_dup)(int) = NULL;
+static int (*real_dup2)(int, int) = NULL;
+static int (*real_dup3)(int, int, int) = NULL;
+static int (*real_fcntl)(int, int, ...) = NULL;
+static int (*real_stat)(const char*, struct stat*) = NULL;
+static int (*real_stat64)(const char*, struct stat64*) = NULL;
+static int (*real_lstat)(const char*, struct stat*) = NULL;
+static int (*real_lstat64)(const char*, struct stat64*) = NULL;
+static int (*real_fstat)(int, struct stat*) = NULL;
+static int (*real_fstat64)(int, struct stat64*) = NULL;
+static int (*real_xstat)(int, const char*, struct stat*) = NULL;
+static int (*real_xstat64)(int, const char*, struct stat64*) = NULL;
+static int (*real_lxstat)(int, const char*, struct stat*) = NULL;
+static int (*real_lxstat64)(int, const char*, struct stat64*) = NULL;
+static int (*real_fxstat)(int, int, struct stat*) = NULL;
+static int (*real_fxstat64)(int, int, struct stat64*) = NULL;
+static int (*real_fstatat)(int, const char*, struct stat*, int) = NULL;
+static int (*real_fstatat64)(int, const char*, struct stat64*, int) = NULL;
+static int (*real_newfstatat)(int, const char*, struct stat*, int) = NULL;
+static int (*real_statx)(int, const char*, int, unsigned int, struct statx*) = NULL;
+static int (*real_posix_fadvise)(int, off_t, off_t, int) = NULL;
+static int (*real_posix_fadvise64)(int, off64_t, off64_t, int) = NULL;
+static void* (*real_mmap)(void*, size_t, int, int, int, off_t) = NULL;
+static void* (*real_mmap64)(void*, size_t, int, int, int, off64_t) = NULL;
+
+static pthread_once_t g_syms_once = PTHREAD_ONCE_INIT;
+
+static void resolve_libc_syms(void) {
+    real_open = dlsym(RTLD_NEXT, "open");
+    real_open64 = dlsym(RTLD_NEXT, "open64");
+    real_openat = dlsym(RTLD_NEXT, "openat");
+    real_openat64 = dlsym(RTLD_NEXT, "openat64");
+    real_close = dlsym(RTLD_NEXT, "close");
+    real_pread = dlsym(RTLD_NEXT, "pread");
+    real_pread64 = dlsym(RTLD_NEXT, "pread64");
+    real_read = dlsym(RTLD_NEXT, "read");
+    real_lseek = dlsym(RTLD_NEXT, "lseek");
+    real_lseek64 = dlsym(RTLD_NEXT, "lseek64");
+    real_dup = dlsym(RTLD_NEXT, "dup");
+    real_dup2 = dlsym(RTLD_NEXT, "dup2");
+    real_dup3 = dlsym(RTLD_NEXT, "dup3");
+    real_fcntl = dlsym(RTLD_NEXT, "fcntl");
+    real_stat = dlsym(RTLD_NEXT, "stat");
+    real_stat64 = dlsym(RTLD_NEXT, "stat64");
+    real_lstat = dlsym(RTLD_NEXT, "lstat");
+    real_lstat64 = dlsym(RTLD_NEXT, "lstat64");
+    real_fstat = dlsym(RTLD_NEXT, "fstat");
+    real_fstat64 = dlsym(RTLD_NEXT, "fstat64");
+    real_xstat = dlsym(RTLD_NEXT, "__xstat");
+    real_xstat64 = dlsym(RTLD_NEXT, "__xstat64");
+    real_lxstat = dlsym(RTLD_NEXT, "__lxstat");
+    real_lxstat64 = dlsym(RTLD_NEXT, "__lxstat64");
+    real_fxstat = dlsym(RTLD_NEXT, "__fxstat");
+    real_fxstat64 = dlsym(RTLD_NEXT, "__fxstat64");
+    real_fstatat = dlsym(RTLD_NEXT, "fstatat");
+    real_fstatat64 = dlsym(RTLD_NEXT, "fstatat64");
+    real_newfstatat = dlsym(RTLD_NEXT, "newfstatat");
+    real_statx = dlsym(RTLD_NEXT, "statx");
+    real_posix_fadvise = dlsym(RTLD_NEXT, "posix_fadvise");
+    real_posix_fadvise64 = dlsym(RTLD_NEXT, "posix_fadvise64");
+    real_mmap = dlsym(RTLD_NEXT, "mmap");
+    real_mmap64 = dlsym(RTLD_NEXT, "mmap64");
+}
+
+static inline void ensure_syms(void) {
+    pthread_once(&g_syms_once, resolve_libc_syms);
+}
+
+// ---- Virtual file configuration & regions ----
+enum {
+    MAX_REGIONS = 64,
+    MAX_VFDS = 8192,
+    MAX_CURL_POOL = 64,
+    MAX_PATH_LEN = 1024,
+    MAX_URL_LEN = 4096,
+};
+
+typedef enum {
+    REG_MAP = 1,
+    REG_HTTP = 2,
+} RegionKind;
+
+typedef struct {
+    RegionKind kind;
+    uint64_t off;
+    uint64_t len;
+    char target[MAX_URL_LEN];
+    int punch;
+    // MAP runtime state
+    pthread_mutex_t map_mu;
+    int map_fd;
+    // HTTP runtime state
+    pthread_mutex_t url_mu;
+    char resolved_url[MAX_URL_LEN];
+    uint64_t resolved_gen;
+    time_t resolved_at;
+    bool resolved_same_origin;
+} Region;
+
+static pthread_once_t g_cfg_once = PTHREAD_ONCE_INIT;
+static bool g_enabled = false;
+static bool g_log = false;
+static char g_vpath[MAX_PATH_LEN] = {0};
+static uint64_t g_total_size = 0;
+static int g_subconns = 1;
+static char g_auth_header[1024] = {0};
+static Region g_regions[MAX_REGIONS];
+static int g_n_regions = 0;
+
+static pthread_mutex_t g_vfd_mu = PTHREAD_MUTEX_INITIALIZER;
+typedef struct {
+    bool active;
+    uint64_t pos;
+} VfdEntry;
+static VfdEntry g_vfds[MAX_VFDS];
+
+// Warm CURL* handle pool
+static pthread_mutex_t g_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static CURL* g_curl_pool[MAX_CURL_POOL];
+static int g_curl_pool_n = 0;
+
+static void vlog(const char* fmt, ...) {
+    if (!g_log) return;
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "[basalt_vfile] ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+}
+
+static void trim_crlf(char* s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) {
+        s[--n] = '\0';
+    }
+}
+
+static void load_auth_file(const char* path) {
+    int fd = real_open(path, O_RDONLY);
+    if (fd < 0) return;
+    char buf[1024];
+    ssize_t n = real_read(fd, buf, sizeof(buf) - 1);
+    real_close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    // Accept either raw "Authorization: Bearer ..." line or plain token line.
+    char* nl = strchr(buf, '\n');
+    if (nl) *nl = '\0';
+    trim_crlf(buf);
+    if (buf[0] == '\0') return;
+    if (strncasecmp(buf, "Authorization:", 14) == 0) {
+        snprintf(g_auth_header, sizeof(g_auth_header), "%.1023s", buf);
+    } else {
+        snprintf(g_auth_header, sizeof(g_auth_header), "Authorization: Bearer %.990s", buf);
+    }
+}
+
+static void init_config_once(void) {
+    ensure_syms();
+    const char* log_env = getenv("BASALT_VFILE_LOG");
+    if (log_env && log_env[0] == '1') g_log = true;
+
+    const char* cfg_path = getenv("BASALT_VFILE_CONFIG");
+    if (!cfg_path || !cfg_path[0]) return;
+
+    int fd = real_open(cfg_path, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "[basalt_vfile] ERROR: cannot open config %s: %s\n", cfg_path, strerror(errno));
+        return;
+    }
+    char* raw = calloc(1, 262144);
+    if (!raw) {
+        real_close(fd);
+        return;
+    }
+    size_t total = 0;
+    while (total < 262143) {
+        ssize_t r = real_read(fd, raw + total, 262143 - total);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        total += (size_t) r;
+    }
+    real_close(fd);
+    raw[total] = '\0';
+
+    char* saveptr = NULL;
+    for (char* line = strtok_r(raw, "\n", &saveptr); line != NULL; line = strtok_r(NULL, "\n", &saveptr)) {
+        trim_crlf(line);
+        while (*line == ' ' || *line == '\t') ++line;
+        if (*line == '\0' || *line == '#') continue;
+
+        if (strncmp(line, "VPATH ", 6) == 0) {
+            snprintf(g_vpath, sizeof(g_vpath), "%s", line + 6);
+            trim_crlf(g_vpath);
+        } else if (strncmp(line, "SIZE ", 5) == 0) {
+            g_total_size = strtoull(line + 5, NULL, 10);
+        } else if (strncmp(line, "SUBCONNS ", 9) == 0) {
+            int sc = atoi(line + 9);
+            if (sc >= 1 && sc <= 8) g_subconns = sc;
+        } else if (strncmp(line, "AUTH_FILE ", 10) == 0) {
+            load_auth_file(line + 10);
+        } else if (strncmp(line, "MAP ", 4) == 0 && g_n_regions < MAX_REGIONS) {
+            uint64_t off = 0, len = 0;
+            char path[MAX_URL_LEN];
+            int punch = 0;
+            int cnt = sscanf(line + 4, "%" SCNu64 " %" SCNu64 " %4095s %d", &off, &len, path, &punch);
+            if (cnt >= 3 && len > 0) {
+                Region* r = &g_regions[g_n_regions++];
+                memset(r, 0, sizeof(*r));
+                r->kind = REG_MAP;
+                r->off = off;
+                r->len = len;
+                snprintf(r->target, sizeof(r->target), "%s", path);
+                r->punch = punch ? 1 : 0;
+                pthread_mutex_init(&r->map_mu, NULL);
+                r->map_fd = -1;
+            }
+        } else if (strncmp(line, "HTTP ", 5) == 0 && g_n_regions < MAX_REGIONS) {
+            uint64_t off = 0, len = 0;
+            char url[MAX_URL_LEN];
+            int cnt = sscanf(line + 5, "%" SCNu64 " %" SCNu64 " %4095s", &off, &len, url);
+            if (cnt == 3 && len > 0) {
+                Region* r = &g_regions[g_n_regions++];
+                memset(r, 0, sizeof(*r));
+                r->kind = REG_HTTP;
+                r->off = off;
+                r->len = len;
+                snprintf(r->target, sizeof(r->target), "%s", url);
+                pthread_mutex_init(&r->url_mu, NULL);
+            }
+        }
+    }
+    free(raw);
+
+    if (g_vpath[0] != '\0' && g_total_size > 0 && g_n_regions > 0) {
+        g_enabled = true;
+        vlog("enabled vpath=%s size=%" PRIu64 " regions=%d subconns=%d", g_vpath, g_total_size, g_n_regions, g_subconns);
+    }
+}
+
+static inline void ensure_init(void) {
+    ensure_syms();
+    pthread_once(&g_cfg_once, init_config_once);
+}
+
+// ---- Lazy libcurl initialization ----
+static void init_curl_once(void) {
+    g_curl.dl = dlopen("libcurl.so.4", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_curl.dl) g_curl.dl = dlopen("libcurl.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_curl.dl) {
+        fprintf(stderr, "[basalt_vfile] ERROR: dlopen(libcurl.so.4) failed: %s\n", dlerror());
+        return;
+    }
+    g_curl.global_init = dlsym(g_curl.dl, "curl_global_init");
+    g_curl.easy_init = dlsym(g_curl.dl, "curl_easy_init");
+    g_curl.easy_setopt = dlsym(g_curl.dl, "curl_easy_setopt");
+    g_curl.easy_perform = dlsym(g_curl.dl, "curl_easy_perform");
+    g_curl.easy_getinfo = dlsym(g_curl.dl, "curl_easy_getinfo");
+    g_curl.easy_cleanup = dlsym(g_curl.dl, "curl_easy_cleanup");
+    g_curl.easy_reset = dlsym(g_curl.dl, "curl_easy_reset");
+    g_curl.slist_append = dlsym(g_curl.dl, "curl_slist_append");
+    g_curl.slist_free_all = dlsym(g_curl.dl, "curl_slist_free_all");
+    if (!g_curl.global_init || !g_curl.easy_init || !g_curl.easy_setopt ||
+        !g_curl.easy_perform || !g_curl.easy_getinfo || !g_curl.easy_cleanup ||
+        !g_curl.easy_reset || !g_curl.slist_append || !g_curl.slist_free_all) {
+        fprintf(stderr, "[basalt_vfile] ERROR: missing symbols in libcurl.so.4\n");
+        return;
+    }
+    if (g_curl.global_init(V_CURL_GLOBAL_DEFAULT) != 0) {
+        fprintf(stderr, "[basalt_vfile] ERROR: curl_global_init failed\n");
+        return;
+    }
+    g_curl.ok = true;
+    vlog("libcurl.so.4 loaded dynamically");
+}
+
+static CURL* pool_acquire_curl(void) {
+    pthread_mutex_lock(&g_pool_mu);
+    CURL* c = NULL;
+    if (g_curl_pool_n > 0) {
+        c = g_curl_pool[--g_curl_pool_n];
+    }
+    pthread_mutex_unlock(&g_pool_mu);
+    if (!c) {
+        c = g_curl.easy_init();
+    } else {
+        g_curl.easy_reset(c);
+    }
+    return c;
+}
+
+static void pool_release_curl(CURL* c, bool broken) {
+    if (!c) return;
+    if (broken) {
+        g_curl.easy_cleanup(c);
+        return;
+    }
+    pthread_mutex_lock(&g_pool_mu);
+    if (g_curl_pool_n < MAX_CURL_POOL) {
+        g_curl_pool[g_curl_pool_n++] = c;
+        c = NULL;
+    }
+    pthread_mutex_unlock(&g_pool_mu);
+    if (c) g_curl.easy_cleanup(c);
+}
+
+// Extract "scheme://host[:port]" prefix for same-origin Authorization check.
+static void url_origin(const char* url, char* out, size_t cap) {
+    out[0] = '\0';
+    const char* p = strstr(url, "://");
+    if (!p) return;
+    const char* host_start = p + 3;
+    const char* slash = strchr(host_start, '/');
+    size_t len = slash ? (size_t) (slash - url) : strlen(url);
+    if (len >= cap) len = cap - 1;
+    memcpy(out, url, len);
+    out[len] = '\0';
+}
+
+// Resolve HTTP 30x redirects (e.g. HF -> presigned CDN), stripping Authorization cross-origin.
+static bool resolve_http_region(Region* reg, uint64_t expected_gen) {
+    pthread_mutex_lock(&reg->url_mu);
+    time_t now = time(NULL);
+    if (reg->resolved_url[0] != '\0' && reg->resolved_gen != expected_gen) {
+        // Another thread already refreshed the URL.
+        pthread_mutex_unlock(&reg->url_mu);
+        return true;
+    }
+    if (expected_gen == 0 && reg->resolved_url[0] != '\0' && (now - reg->resolved_at) < 1800) {
+        pthread_mutex_unlock(&reg->url_mu);
+        return true;
+    }
+
+    char cur[MAX_URL_LEN];
+    snprintf(cur, sizeof(cur), "%s", reg->target);
+    char orig_origin[256];
+    url_origin(reg->target, orig_origin, sizeof(orig_origin));
+    bool same_origin = true;
+
+    CURL* c = g_curl.easy_init();
+    if (!c) {
+        pthread_mutex_unlock(&reg->url_mu);
+        return false;
+    }
+
+    bool ok = false;
+    for (int hop = 0; hop < 8; ++hop) {
+        g_curl.easy_reset(c);
+        g_curl.easy_setopt(c, V_CURLOPT_URL, cur);
+        g_curl.easy_setopt(c, V_CURLOPT_NOBODY, 1L);
+        g_curl.easy_setopt(c, V_CURLOPT_FOLLOWLOCATION, 0L);
+        g_curl.easy_setopt(c, V_CURLOPT_NOSIGNAL, 1L);
+        g_curl.easy_setopt(c, V_CURLOPT_CONNECTTIMEOUT, 15L);
+        g_curl.easy_setopt(c, V_CURLOPT_TIMEOUT, 30L);
+        g_curl.easy_setopt(c, V_CURLOPT_HTTP_VERSION, (long) V_CURL_HTTP_VERSION_1_1);
+
+        struct curl_slist* hdrs = NULL;
+        if (same_origin && g_auth_header[0] != '\0') {
+            hdrs = g_curl.slist_append(hdrs, g_auth_header);
+            g_curl.easy_setopt(c, V_CURLOPT_HTTPHEADER, hdrs);
+        }
+
+        int rc = g_curl.easy_perform(c);
+        long code = 0;
+        char* redir = NULL;
+        if (rc == 0) {
+            g_curl.easy_getinfo(c, V_CURLINFO_RESPONSE_CODE, &code);
+            g_curl.easy_getinfo(c, V_CURLINFO_REDIRECT_URL, &redir);
+        }
+        if (hdrs) g_curl.slist_free_all(hdrs);
+
+        if (rc != 0) break;
+        if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308) && redir && redir[0]) {
+            char next_url[MAX_URL_LEN];
+            snprintf(next_url, sizeof(next_url), "%s", redir);
+            char next_origin[256];
+            url_origin(next_url, next_origin, sizeof(next_origin));
+            if (orig_origin[0] && next_origin[0] && strcasecmp(orig_origin, next_origin) != 0) {
+                same_origin = false;
+            }
+            snprintf(cur, sizeof(cur), "%s", next_url);
+            continue;
+        }
+        if (code == 200 || code == 206) {
+            ok = true;
+            break;
+        }
+        break;
+    }
+    g_curl.easy_cleanup(c);
+
+    if (ok) {
+        snprintf(reg->resolved_url, sizeof(reg->resolved_url), "%s", cur);
+        reg->resolved_same_origin = same_origin;
+        reg->resolved_at = time(NULL);
+        reg->resolved_gen++;
+        vlog("resolved HTTP region gen=%" PRIu64 " same_origin=%d", reg->resolved_gen, (int) same_origin);
+    } else if (reg->resolved_url[0] == '\0') {
+        // Fallback: use origin URL directly with libcurl redirect handling if HEAD wasn't allowed.
+        snprintf(reg->resolved_url, sizeof(reg->resolved_url), "%s", reg->target);
+        reg->resolved_same_origin = true;
+        reg->resolved_at = time(NULL);
+        reg->resolved_gen++;
+        ok = true;
+    }
+    pthread_mutex_unlock(&reg->url_mu);
+    return ok;
+}
+
+typedef struct {
+    uint8_t* dst;
+    size_t want;
+    size_t got;
+    bool overflow;
+} WriteCtx;
+
+static size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    WriteCtx* ctx = (WriteCtx*) userdata;
+    size_t bytes = size * nmemb;
+    if (bytes == 0) return 0;
+    if (ctx->got + bytes > ctx->want) {
+        ctx->overflow = true;
+        return 0;
+    }
+    memcpy(ctx->dst + ctx->got, ptr, bytes);
+    ctx->got += bytes;
+    return bytes;
+}
+
+static bool http_fetch_single(Region* reg, uint64_t off, uint8_t* dst, size_t len) {
+    if (len == 0) return true;
+    pthread_once(&g_curl.once, init_curl_once);
+    if (!g_curl.ok) {
+        errno = EIO;
+        return false;
+    }
+    if (!resolve_http_region(reg, 0)) {
+        errno = EIO;
+        return false;
+    }
+
+    char range_buf[64];
+    snprintf(range_buf, sizeof(range_buf), "%" PRIu64 "-%" PRIu64, off, off + (uint64_t) len - 1);
+
+    const int max_attempts = 6;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        char url[MAX_URL_LEN];
+        uint64_t gen = 0;
+        bool same_origin = false;
+        pthread_mutex_lock(&reg->url_mu);
+        snprintf(url, sizeof(url), "%s", reg->resolved_url);
+        gen = reg->resolved_gen;
+        same_origin = reg->resolved_same_origin;
+        pthread_mutex_unlock(&reg->url_mu);
+
+        CURL* c = pool_acquire_curl();
+        if (!c) {
+            errno = ENOMEM;
+            return false;
+        }
+        WriteCtx wctx = {dst, len, 0, false};
+        g_curl.easy_setopt(c, V_CURLOPT_URL, url);
+        g_curl.easy_setopt(c, V_CURLOPT_RANGE, range_buf);
+        g_curl.easy_setopt(c, V_CURLOPT_WRITEFUNCTION, curl_write_cb);
+        g_curl.easy_setopt(c, V_CURLOPT_WRITEDATA, &wctx);
+        g_curl.easy_setopt(c, V_CURLOPT_FOLLOWLOCATION, 1L);
+        g_curl.easy_setopt(c, V_CURLOPT_MAXREDIRS, 6L);
+        g_curl.easy_setopt(c, V_CURLOPT_NOSIGNAL, 1L);
+        g_curl.easy_setopt(c, V_CURLOPT_CONNECTTIMEOUT, 15L);
+        g_curl.easy_setopt(c, V_CURLOPT_TIMEOUT, 120L);
+        g_curl.easy_setopt(c, V_CURLOPT_LOW_SPEED_LIMIT, 65536L);
+        g_curl.easy_setopt(c, V_CURLOPT_LOW_SPEED_TIME, 20L);
+        g_curl.easy_setopt(c, V_CURLOPT_TCP_KEEPALIVE, 1L);
+        g_curl.easy_setopt(c, V_CURLOPT_BUFFERSIZE, 524288L);
+        g_curl.easy_setopt(c, V_CURLOPT_HTTP_VERSION, (long) V_CURL_HTTP_VERSION_1_1);
+
+        struct curl_slist* hdrs = NULL;
+        if (same_origin && g_auth_header[0] != '\0') {
+            hdrs = g_curl.slist_append(hdrs, g_auth_header);
+            g_curl.easy_setopt(c, V_CURLOPT_HTTPHEADER, hdrs);
+        }
+
+        int rc = g_curl.easy_perform(c);
+        long code = 0;
+        if (rc == 0) g_curl.easy_getinfo(c, V_CURLINFO_RESPONSE_CODE, &code);
+        if (hdrs) g_curl.slist_free_all(hdrs);
+
+        if (rc == 0 && (code == 206 || (code == 200 && off == 0)) && wctx.got == len && !wctx.overflow) {
+            pool_release_curl(c, false);
+            return true;
+        }
+
+        // Discard broken connection from pool
+        pool_release_curl(c, true);
+        vlog("HTTP retry %d/%d off=%" PRIu64 " len=%zu rc=%d code=%ld got=%zu",
+             attempt + 1, max_attempts, off, len, rc, code, wctx.got);
+
+        if (code == 401 || code == 403 || code == 410 || code == 302 || code == 307) {
+            resolve_http_region(reg, gen);
+        }
+        if (attempt + 1 < max_attempts) {
+            struct timespec ts;
+            long ms = 100L << (attempt < 4 ? attempt : 4);
+            ts.tv_sec = ms / 1000;
+            ts.tv_nsec = (ms % 1000) * 1000000L;
+            nanosleep(&ts, NULL);
+        }
+    }
+    fprintf(stderr, "[basalt_vfile] ERROR: HTTP Range failed after retries off=%" PRIu64 " len=%zu\n", off, len);
+    errno = EIO;
+    return false;
+}
+
+typedef struct {
+    Region* reg;
+    uint64_t off;
+    uint8_t* dst;
+    size_t len;
+    bool ok;
+} SubRangeTask;
+
+static void* subrange_worker(void* arg) {
+    SubRangeTask* t = (SubRangeTask*) arg;
+    t->ok = http_fetch_single(t->reg, t->off, t->dst, t->len);
+    return NULL;
+}
+
+static bool http_fetch_region(Region* reg, uint64_t off, uint8_t* dst, size_t len) {
+    if (g_subconns <= 1 || len < (4ull << 20)) {
+        return http_fetch_single(reg, off, dst, len);
+    }
+    int n = g_subconns;
+    if (n > 8) n = 8;
+    SubRangeTask tasks[8];
+    pthread_t tids[8];
+    size_t base = len / (size_t) n;
+    size_t rem = len % (size_t) n;
+    size_t cur = 0;
+    for (int i = 0; i < n; ++i) {
+        size_t part = base + ((size_t) i < rem ? 1 : 0);
+        tasks[i].reg = reg;
+        tasks[i].off = off + cur;
+        tasks[i].dst = dst + cur;
+        tasks[i].len = part;
+        tasks[i].ok = false;
+        cur += part;
+    }
+    // Spawn helpers 1..n-1 and run chunk 0 on calling thread.
+    int spawned = 0;
+    for (int i = 1; i < n; ++i) {
+        if (pthread_create(&tids[i], NULL, subrange_worker, &tasks[i]) != 0) {
+            // Fall back synchronously for remaining chunks.
+            tasks[i].ok = http_fetch_single(tasks[i].reg, tasks[i].off, tasks[i].dst, tasks[i].len);
+            tids[i] = 0;
+        } else {
+            spawned++;
+        }
+    }
+    tasks[0].ok = http_fetch_single(tasks[0].reg, tasks[0].off, tasks[0].dst, tasks[0].len);
+    for (int i = 1; i < n; ++i) {
+        if (tids[i]) pthread_join(tids[i], NULL);
+    }
+    (void) spawned;
+    for (int i = 0; i < n; ++i) {
+        if (!tasks[i].ok) return false;
+    }
+    return true;
+}
+
+static bool map_read_region(Region* reg, uint64_t off, uint8_t* dst, size_t len) {
+    if (reg->map_fd < 0) {
+        pthread_mutex_lock(&reg->map_mu);
+        if (reg->map_fd < 0) {
+            int flags = reg->punch ? O_RDWR : O_RDONLY;
+            int fd = real_open(reg->target, flags | O_CLOEXEC);
+            if (fd < 0 && reg->punch) fd = real_open(reg->target, O_RDONLY | O_CLOEXEC);
+            reg->map_fd = fd;
+        }
+        pthread_mutex_unlock(&reg->map_mu);
+    }
+    if (reg->map_fd < 0) {
+        errno = EIO;
+        return false;
+    }
+    uint64_t local_off = off - reg->off;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t r = real_pread64 ? real_pread64(reg->map_fd, dst + done, len - done, (off64_t) (local_off + done))
+                                 : real_pread(reg->map_fd, dst + done, len - done, (off_t) (local_off + done));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) {
+            errno = EIO;
+            return false;
+        }
+        done += (size_t) r;
+    }
+    if (reg->punch) {
+        // Punch whole 4 KiB pages strictly inside [local_off, local_off + len).
+        uint64_t p0 = (local_off + 4095ull) & ~4095ull;
+        uint64_t p1 = (local_off + len) & ~4095ull;
+        if (p1 > p0) {
+            (void) fallocate(reg->map_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t) p0, (off_t) (p1 - p0));
+        }
+    }
+    return true;
+}
+
+static ssize_t vfile_pread_impl(uint64_t off, void* dst, size_t n) {
+    if (off >= g_total_size) return 0;
+    if (n == 0) return 0;
+    if (n > g_total_size - off) n = (size_t) (g_total_size - off);
+
+    uint8_t* out = (uint8_t*) dst;
+    size_t done = 0;
+    while (done < n) {
+        uint64_t cur = off + done;
+        Region* hit = NULL;
+        for (int i = 0; i < g_n_regions; ++i) {
+            Region* r = &g_regions[i];
+            if (cur >= r->off && cur < r->off + r->len) {
+                hit = r;
+                break;
+            }
+        }
+        if (!hit) {
+            fprintf(stderr, "[basalt_vfile] ERROR: unmapped virtual offset %" PRIu64 "\n", cur);
+            errno = EIO;
+            return -1;
+        }
+        uint64_t reg_avail = (hit->off + hit->len) - cur;
+        size_t take = n - done;
+        if ((uint64_t) take > reg_avail) take = (size_t) reg_avail;
+
+        bool ok = (hit->kind == REG_MAP) ? map_read_region(hit, cur, out + done, take)
+                                         : http_fetch_region(hit, cur, out + done, take);
+        if (!ok) return -1;
+        done += take;
+    }
+    return (ssize_t) done;
+}
+
+// ---- Path & fd matching helpers ----
+static bool is_vpath_match(const char* path) {
+    if (!g_enabled || !path || !path[0]) return false;
+    if (strcmp(path, g_vpath) == 0) return true;
+    // Also match normalized duplicate slashes if any.
+    return false;
+}
+
+static bool is_vfd(int fd) {
+    if (!g_enabled || fd < 0 || fd >= MAX_VFDS) return false;
+    pthread_mutex_lock(&g_vfd_mu);
+    bool a = g_vfds[fd].active;
+    pthread_mutex_unlock(&g_vfd_mu);
+    return a;
+}
+
+static bool is_proc_self_vfd(const char* path) {
+    if (!g_enabled || !path) return false;
+    if (strncmp(path, "/proc/self/fd/", 14) != 0) return false;
+    char* end = NULL;
+    long v = strtol(path + 14, &end, 10);
+    if (!end || *end != '\0' || v < 0 || v >= MAX_VFDS) return false;
+    return is_vfd((int) v);
+}
+
+static bool is_at_vpath(int dirfd, const char* path) {
+    if (!g_enabled || !path || !path[0]) return false;
+    if (dirfd != AT_FDCWD && path[0] != '/') return false;
+    return is_vpath_match(path) || is_proc_self_vfd(path);
+}
+
+static bool is_at_vpath_only(int dirfd, const char* path) {
+    if (!g_enabled || !path || !path[0]) return false;
+    if (dirfd != AT_FDCWD && path[0] != '/') return false;
+    return is_vpath_match(path);
+}
+
+static bool is_at_empty_vfd(int dirfd, const char* path, int flags) {
+    if (!(flags & AT_EMPTY_PATH)) return false;
+    if (path && path[0] != '\0') return false;
+    return is_vfd(dirfd);
+}
+
+static int open_virtual_fd(int flags) {
+    if (flags & O_DIRECT) {
+        // Signal Basalt Loader/ModelFile to use buffered pread path cleanly.
+        errno = EINVAL;
+        return -1;
+    }
+    int base_flags = O_RDONLY;
+    if (flags & O_CLOEXEC) base_flags |= O_CLOEXEC;
+    int fd = real_open("/dev/null", base_flags);
+    if (fd < 0) return -1;
+    if (fd >= MAX_VFDS) {
+        real_close(fd);
+        errno = EMFILE;
+        return -1;
+    }
+    pthread_mutex_lock(&g_vfd_mu);
+    g_vfds[fd].active = true;
+    g_vfds[fd].pos = 0;
+    pthread_mutex_unlock(&g_vfd_mu);
+    return fd;
+}
+
+static void fill_vstat(struct stat* st) {
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFREG | 0444;
+    st->st_nlink = 1;
+    st->st_size = (off_t) g_total_size;
+    st->st_blksize = 4096;
+    st->st_blocks = (blkcnt_t) ((g_total_size + 511ull) / 512ull);
+}
+
+static void fill_vstat64(struct stat64* st) {
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFREG | 0444;
+    st->st_nlink = 1;
+    st->st_size = (off64_t) g_total_size;
+    st->st_blksize = 4096;
+    st->st_blocks = (blkcnt64_t) ((g_total_size + 511ull) / 512ull);
+}
+
+// ---- Intercepted POSIX & glibc functions ----
+int open(const char* pathname, int flags, ...) {
+    ensure_init();
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t) va_arg(ap, int);
+        va_end(ap);
+    }
+    if (is_vpath_match(pathname) || is_proc_self_vfd(pathname)) {
+        return open_virtual_fd(flags);
+    }
+    return real_open(pathname, flags, mode);
+}
+
+int open64(const char* pathname, int flags, ...) {
+    ensure_init();
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t) va_arg(ap, int);
+        va_end(ap);
+    }
+    if (is_vpath_match(pathname) || is_proc_self_vfd(pathname)) {
+        return open_virtual_fd(flags);
+    }
+    if (real_open64) return real_open64(pathname, flags, mode);
+    return real_open(pathname, flags, mode);
+}
+
+int openat(int dirfd, const char* pathname, int flags, ...) {
+    ensure_init();
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t) va_arg(ap, int);
+        va_end(ap);
+    }
+    if (is_at_vpath(dirfd, pathname)) {
+        return open_virtual_fd(flags);
+    }
+    return real_openat(dirfd, pathname, flags, mode);
+}
+
+int openat64(int dirfd, const char* pathname, int flags, ...) {
+    ensure_init();
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = (mode_t) va_arg(ap, int);
+        va_end(ap);
+    }
+    if (is_at_vpath(dirfd, pathname)) {
+        return open_virtual_fd(flags);
+    }
+    if (real_openat64) return real_openat64(dirfd, pathname, flags, mode);
+    return real_openat(dirfd, pathname, flags, mode);
+}
+
+int close(int fd) {
+    ensure_init();
+    if (g_enabled && fd >= 0 && fd < MAX_VFDS) {
+        pthread_mutex_lock(&g_vfd_mu);
+        g_vfds[fd].active = false;
+        g_vfds[fd].pos = 0;
+        pthread_mutex_unlock(&g_vfd_mu);
+    }
+    return real_close(fd);
+}
+
+ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
+    ensure_init();
+    if (is_vfd(fd)) {
+        if (offset < 0) { errno = EINVAL; return -1; }
+        return vfile_pread_impl((uint64_t) offset, buf, count);
+    }
+    return real_pread(fd, buf, count, offset);
+}
+
+ssize_t pread64(int fd, void* buf, size_t count, off64_t offset) {
+    ensure_init();
+    if (is_vfd(fd)) {
+        if (offset < 0) { errno = EINVAL; return -1; }
+        return vfile_pread_impl((uint64_t) offset, buf, count);
+    }
+    if (real_pread64) return real_pread64(fd, buf, count, offset);
+    return real_pread(fd, buf, count, (off_t) offset);
+}
+
+ssize_t read(int fd, void* buf, size_t count) {
+    ensure_init();
+    if (is_vfd(fd)) {
+        pthread_mutex_lock(&g_vfd_mu);
+        uint64_t pos = g_vfds[fd].pos;
+        pthread_mutex_unlock(&g_vfd_mu);
+        ssize_t r = vfile_pread_impl(pos, buf, count);
+        if (r > 0) {
+            pthread_mutex_lock(&g_vfd_mu);
+            if (g_vfds[fd].active) g_vfds[fd].pos = pos + (uint64_t) r;
+            pthread_mutex_unlock(&g_vfd_mu);
+        }
+        return r;
+    }
+    return real_read(fd, buf, count);
+}
+
+static off64_t vfile_lseek_impl(int fd, off64_t offset, int whence) {
+    pthread_mutex_lock(&g_vfd_mu);
+    int64_t base = 0;
+    if (whence == SEEK_SET) base = 0;
+    else if (whence == SEEK_CUR) base = (int64_t) g_vfds[fd].pos;
+    else if (whence == SEEK_END) base = (int64_t) g_total_size;
+    else {
+        pthread_mutex_unlock(&g_vfd_mu);
+        errno = EINVAL;
+        return -1;
+    }
+    int64_t next = base + (int64_t) offset;
+    if (next < 0) {
+        pthread_mutex_unlock(&g_vfd_mu);
+        errno = EINVAL;
+        return -1;
+    }
+    g_vfds[fd].pos = (uint64_t) next;
+    pthread_mutex_unlock(&g_vfd_mu);
+    return (off64_t) next;
+}
+
+off_t lseek(int fd, off_t offset, int whence) {
+    ensure_init();
+    if (is_vfd(fd)) return (off_t) vfile_lseek_impl(fd, (off64_t) offset, whence);
+    return real_lseek(fd, offset, whence);
+}
+
+off64_t lseek64(int fd, off64_t offset, int whence) {
+    ensure_init();
+    if (is_vfd(fd)) return vfile_lseek_impl(fd, offset, whence);
+    if (real_lseek64) return real_lseek64(fd, offset, whence);
+    return (off64_t) real_lseek(fd, (off_t) offset, whence);
+}
+
+static void mirror_vfd(int oldfd, int newfd) {
+    if (!g_enabled || newfd < 0 || newfd >= MAX_VFDS) return;
+    pthread_mutex_lock(&g_vfd_mu);
+    if (oldfd >= 0 && oldfd < MAX_VFDS && g_vfds[oldfd].active) {
+        g_vfds[newfd] = g_vfds[oldfd];
+    } else {
+        g_vfds[newfd].active = false;
+        g_vfds[newfd].pos = 0;
+    }
+    pthread_mutex_unlock(&g_vfd_mu);
+}
+
+int dup(int oldfd) {
+    ensure_init();
+    int r = real_dup(oldfd);
+    if (r >= 0) mirror_vfd(oldfd, r);
+    return r;
+}
+
+int dup2(int oldfd, int newfd) {
+    ensure_init();
+    int r = real_dup2(oldfd, newfd);
+    if (r >= 0) mirror_vfd(oldfd, r);
+    return r;
+}
+
+int dup3(int oldfd, int newfd, int flags) {
+    ensure_init();
+    int r = real_dup3(oldfd, newfd, flags);
+    if (r >= 0) mirror_vfd(oldfd, r);
+    return r;
+}
+
+int fcntl(int fd, int cmd, ...) {
+    ensure_init();
+    va_list ap;
+    va_start(ap, cmd);
+    void* arg = va_arg(ap, void*);
+    va_end(ap);
+    int r = real_fcntl(fd, cmd, arg);
+    if (r >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)) {
+        mirror_vfd(fd, r);
+    }
+    return r;
+}
+
+int stat(const char* pathname, struct stat* statbuf) {
+    ensure_init();
+    if (is_vpath_match(pathname)) {
+        fill_vstat(statbuf);
+        return 0;
+    }
+    return real_stat(pathname, statbuf);
+}
+
+int stat64(const char* pathname, struct stat64* statbuf) {
+    ensure_init();
+    if (is_vpath_match(pathname)) {
+        fill_vstat64(statbuf);
+        return 0;
+    }
+    if (real_stat64) return real_stat64(pathname, statbuf);
+    return real_stat(pathname, (struct stat*) statbuf);
+}
+
+int lstat(const char* pathname, struct stat* statbuf) {
+    ensure_init();
+    if (is_vpath_match(pathname)) {
+        fill_vstat(statbuf);
+        return 0;
+    }
+    return real_lstat(pathname, statbuf);
+}
+
+int lstat64(const char* pathname, struct stat64* statbuf) {
+    ensure_init();
+    if (is_vpath_match(pathname)) {
+        fill_vstat64(statbuf);
+        return 0;
+    }
+    if (real_lstat64) return real_lstat64(pathname, statbuf);
+    return real_lstat(pathname, (struct stat*) statbuf);
+}
+
+int fstat(int fd, struct stat* statbuf) {
+    ensure_init();
+    if (is_vfd(fd)) {
+        fill_vstat(statbuf);
+        return 0;
+    }
+    return real_fstat(fd, statbuf);
+}
+
+int fstat64(int fd, struct stat64* statbuf) {
+    ensure_init();
+    if (is_vfd(fd)) {
+        fill_vstat64(statbuf);
+        return 0;
+    }
+    if (real_fstat64) return real_fstat64(fd, statbuf);
+    return real_fstat(fd, (struct stat*) statbuf);
+}
+
+int __xstat(int ver, const char* pathname, struct stat* statbuf) {
+    ensure_init();
+    if (is_vpath_match(pathname)) {
+        fill_vstat(statbuf);
+        return 0;
+    }
+    return real_xstat(ver, pathname, statbuf);
+}
+
+int __xstat64(int ver, const char* pathname, struct stat64* statbuf) {
+    ensure_init();
+    if (is_vpath_match(pathname)) {
+        fill_vstat64(statbuf);
+        return 0;
+    }
+    return real_xstat64(ver, pathname, statbuf);
+}
+
+int __lxstat(int ver, const char* pathname, struct stat* statbuf) {
+    ensure_init();
+    if (is_vpath_match(pathname)) {
+        fill_vstat(statbuf);
+        return 0;
+    }
+    return real_lxstat(ver, pathname, statbuf);
+}
+
+int __lxstat64(int ver, const char* pathname, struct stat64* statbuf) {
+    ensure_init();
+    if (is_vpath_match(pathname)) {
+        fill_vstat64(statbuf);
+        return 0;
+    }
+    return real_lxstat64(ver, pathname, statbuf);
+}
+
+int __fxstat(int ver, int fd, struct stat* statbuf) {
+    ensure_init();
+    if (is_vfd(fd)) {
+        fill_vstat(statbuf);
+        return 0;
+    }
+    return real_fxstat(ver, fd, statbuf);
+}
+
+int __fxstat64(int ver, int fd, struct stat64* statbuf) {
+    ensure_init();
+    if (is_vfd(fd)) {
+        fill_vstat64(statbuf);
+        return 0;
+    }
+    return real_fxstat64(ver, fd, statbuf);
+}
+
+int fstatat(int dirfd, const char* pathname, struct stat* statbuf, int flags) {
+    ensure_init();
+    if (is_at_vpath_only(dirfd, pathname) || is_at_empty_vfd(dirfd, pathname, flags)) {
+        fill_vstat(statbuf);
+        return 0;
+    }
+    return real_fstatat(dirfd, pathname, statbuf, flags);
+}
+
+int fstatat64(int dirfd, const char* pathname, struct stat64* statbuf, int flags) {
+    ensure_init();
+    if (is_at_vpath_only(dirfd, pathname) || is_at_empty_vfd(dirfd, pathname, flags)) {
+        fill_vstat64(statbuf);
+        return 0;
+    }
+    if (real_fstatat64) return real_fstatat64(dirfd, pathname, statbuf, flags);
+    return real_fstatat(dirfd, pathname, (struct stat*) statbuf, flags);
+}
+
+int newfstatat(int dirfd, const char* pathname, struct stat* statbuf, int flags) {
+    ensure_init();
+    if (is_at_vpath_only(dirfd, pathname) || is_at_empty_vfd(dirfd, pathname, flags)) {
+        fill_vstat(statbuf);
+        return 0;
+    }
+    if (real_newfstatat) return real_newfstatat(dirfd, pathname, statbuf, flags);
+    return real_fstatat(dirfd, pathname, statbuf, flags);
+}
+
+int statx(int dirfd, const char* pathname, int flags, unsigned int mask, struct statx* statxbuf) {
+    ensure_init();
+    if (is_at_vpath_only(dirfd, pathname) || is_at_empty_vfd(dirfd, pathname, flags)) {
+        memset(statxbuf, 0, sizeof(*statxbuf));
+        statxbuf->stx_mask = STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_SIZE | STATX_BLOCKS;
+        statxbuf->stx_blksize = 4096;
+        statxbuf->stx_nlink = 1;
+        statxbuf->stx_mode = S_IFREG | 0444;
+        statxbuf->stx_size = g_total_size;
+        statxbuf->stx_blocks = (g_total_size + 511ull) / 512ull;
+        return 0;
+    }
+    return real_statx(dirfd, pathname, flags, mask, statxbuf);
+}
+
+int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
+    ensure_init();
+    if (is_vfd(fd)) return 0;
+    return real_posix_fadvise(fd, offset, len, advice);
+}
+
+int posix_fadvise64(int fd, off64_t offset, off64_t len, int advice) {
+    ensure_init();
+    if (is_vfd(fd)) return 0;
+    if (real_posix_fadvise64) return real_posix_fadvise64(fd, offset, len, advice);
+    return real_posix_fadvise(fd, (off_t) offset, (off_t) len, advice);
+}
+
+static void* vfile_mmap_impl(void* addr, size_t length, int prot, int flags, int fd, uint64_t off) {
+    (void) fd;
+    vlog("mmap len=%zu off=%" PRIu64 " prot=%d flags=%d", length, off, prot, flags);
+    // Fast path: requested range lies wholly inside a single MAP region.
+    for (int i = 0; i < g_n_regions; ++i) {
+        Region* r = &g_regions[i];
+        if (r->kind == REG_MAP && off >= r->off && length <= r->len && (off - r->off) <= r->len - length) {
+            if (r->map_fd < 0) {
+                pthread_mutex_lock(&r->map_mu);
+                if (r->map_fd < 0) r->map_fd = real_open(r->target, O_RDONLY | O_CLOEXEC);
+                pthread_mutex_unlock(&r->map_mu);
+            }
+            if (r->map_fd >= 0) {
+                return real_mmap64 ? real_mmap64(addr, length, prot, flags, r->map_fd, (off64_t)(off - r->off))
+                                   : real_mmap(addr, length, prot, flags, r->map_fd, (off_t)(off - r->off));
+            }
+        }
+    }
+    // Whole-file / multi-region mapping (e.g. GgufFile::open maps [0, total_size) and only reads header + gguf):
+    // Reserve VA space with PROT_NONE (0 RAM) and MAP_FIXED-overlay every local MAP region into its exact offset!
+    if (addr == NULL && (off % 4096ull) == 0 && length > 0) {
+        void* base = real_mmap(NULL, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (base == MAP_FAILED) return MAP_FAILED;
+        for (int i = 0; i < g_n_regions; ++i) {
+            Region* r = &g_regions[i];
+            if (r->kind != REG_MAP) continue;
+            uint64_t lo = r->off > off ? r->off : off;
+            uint64_t hi = (r->off + r->len) < (off + length) ? (r->off + r->len) : (off + length);
+            if (hi <= lo) continue;
+            uint64_t rel_va = lo - off;
+            uint64_t rel_file = lo - r->off;
+            if ((rel_va % 4096ull) != 0 || (rel_file % 4096ull) != 0) continue;
+            if (r->map_fd < 0) {
+                pthread_mutex_lock(&r->map_mu);
+                if (r->map_fd < 0) r->map_fd = real_open(r->target, O_RDONLY | O_CLOEXEC);
+                pthread_mutex_unlock(&r->map_mu);
+            }
+            if (r->map_fd < 0) continue;
+            int mflags = (flags & (MAP_SHARED | MAP_PRIVATE)) | MAP_FIXED;
+            void* dst = (uint8_t*) base + rel_va;
+            void* mapped = real_mmap64 ? real_mmap64(dst, (size_t)(hi - lo), prot, mflags, r->map_fd, (off64_t)rel_file)
+                                       : real_mmap(dst, (size_t)(hi - lo), prot, mflags, r->map_fd, (off_t)rel_file);
+            if (mapped == MAP_FAILED) {
+                munmap(base, length);
+                return MAP_FAILED;
+            }
+        }
+        return base;
+    }
+    errno = ENODEV;
+    return MAP_FAILED;
+}
+
+void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    ensure_init();
+    if (is_vfd(fd)) return vfile_mmap_impl(addr, length, prot, flags, fd, (uint64_t)offset);
+    return real_mmap(addr, length, prot, flags, fd, offset);
+}
+
+void* mmap64(void* addr, size_t length, int prot, int flags, int fd, off64_t offset) {
+    ensure_init();
+    if (is_vfd(fd)) return vfile_mmap_impl(addr, length, prot, flags, fd, (uint64_t)offset);
+    return real_mmap64 ? real_mmap64(addr, length, prot, flags, fd, offset) : real_mmap(addr, length, prot, flags, fd, (off_t)offset);
+}

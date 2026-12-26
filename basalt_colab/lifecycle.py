@@ -58,7 +58,7 @@ from basalt_colab.mcp import (
 from basalt_colab.paths import IS_WIN, Paths
 from basalt_colab.usage import UsageLedger
 
-BOOT_TIMEOUT = 1500
+BOOT_TIMEOUT = 2100
 FAIL_COOLDOWN = 60
 KEEPALIVE_S = 5
 UPSTREAM_TIMEOUT = 3600
@@ -143,6 +143,7 @@ STEPS = (
     ("patch", r"abliteration edit fetched", "abliteration edit downloaded (43 KB)"),
     ("engram_tail", r"engram tail done", "Engram SSD tail downloaded (parallel)"),
     ("model", r"backbone fetched \([^)]+\)", "model backbone downloaded"),
+    ("flash_stage", r"flash staged \(", "Mistral 5 Flash staged (zero-patch vfile)"),
     ("build", r"basalt built", "Basalt built / ready"),
     ("abliterate", r"abliteration applied", "abliteration baked into weights"),
     ("wave1", r"wave fetch wave1 done", "Wave 1 VRAM experts streamed"),

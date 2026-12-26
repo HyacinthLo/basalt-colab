@@ -7,17 +7,35 @@ st() { echo "$(date +%T) $*" >> $R/build.txt; }
 mkdir -p $R /content/src $D
 st "basalt build start"
 
-eval "$(python3 - "$V/manifest.json" <<'EOF'
+MODEL_FAMILY="${MODEL_FAMILY:-deepseek41}"
+
+eval "$(python3 - "$V/manifest.json" "$MODEL_FAMILY" <<'EOF'
 import json, shlex, sys
 m = json.load(open(sys.argv[1]))
-for env_k, json_k in (
-    ("BASALT_REPO", "basalt_repo"),
-    ("PIN_TAG", "basalt_tag"),
-    ("PIN_COMMIT", "basalt_commit"),
-    ("MANIFEST_PREBUILT_URL", "prebuilt_url"),
-    ("MANIFEST_PREBUILT_SHA", "prebuilt_sha256"),
-):
-    print(f"{env_k}={shlex.quote(str(m.get(json_k, '')))}")
+fam = sys.argv[2].strip().lower()
+ms = (m.get("models") or {}).get(fam) if fam != "deepseek41" else None
+if ms:
+    vals = {
+        "BASALT_REPO": ms.get("basalt_repo") or m.get("basalt_repo", ""),
+        "PIN_TAG": ms.get("basalt_ref", ""),
+        "PIN_COMMIT": ms.get("basalt_commit", ""),
+        "BASALT_MODELS": ms.get("basalt_models") or "mistral5",
+        "ZERO_PATCH": "1" if ms.get("zero_patch") else "0",
+        "MANIFEST_PREBUILT_URL": ms.get("prebuilt_url", ""),
+        "MANIFEST_PREBUILT_SHA": ms.get("prebuilt_sha256", ""),
+    }
+else:
+    vals = {
+        "BASALT_REPO": m.get("basalt_repo", ""),
+        "PIN_TAG": m.get("basalt_tag", ""),
+        "PIN_COMMIT": m.get("basalt_commit", ""),
+        "BASALT_MODELS": "deepseek41",
+        "ZERO_PATCH": "0",
+        "MANIFEST_PREBUILT_URL": m.get("prebuilt_url", ""),
+        "MANIFEST_PREBUILT_SHA": m.get("prebuilt_sha256", ""),
+    }
+for env_k, val in vals.items():
+    print(f"{env_k}={shlex.quote(str(val))}")
 EOF
 )"
 
@@ -35,41 +53,60 @@ if [ ! -d "$S/.git" ]; then
     :
   else
     git clone -q --filter=blob:none --no-checkout "$BASALT_REPO" "$S" \
-      && git -C "$S" fetch -q --depth 1 origin "$REF" \
+      && { git -C "$S" fetch -q --depth 1 origin "$REF" || git -C "$S" fetch -q origin "$REF"; } \
       && git -C "$S" checkout -q FETCH_HEAD \
       || { st "basalt clone FAILED (ref=$REF)"; exit 1; }
   fi
 fi
 
-if [ -z "${BASALT_REF:-}" ]; then
-  [ "$(git -C "$S" rev-parse HEAD)" = "$PIN_COMMIT" ] || { st "basalt commit mismatch $(git -C $S rev-parse HEAD) FAILED"; exit 1; }
-else
+if [ -z "${BASALT_REF:-}" ] && [ -n "$PIN_COMMIT" ]; then
+  if [ "$(git -C "$S" rev-parse HEAD)" != "$PIN_COMMIT" ]; then
+    # PR head refs can move; try fetching the pinned commit directly before failing
+    if git -C "$S" fetch -q origin "$PIN_COMMIT" 2>/dev/null && git -C "$S" checkout -q "$PIN_COMMIT" 2>/dev/null; then
+      :
+    else
+      st "basalt commit mismatch $(git -C $S rev-parse HEAD) FAILED"; exit 1
+    fi
+  fi
+elif [ -n "${BASALT_REF:-}" ]; then
   st "custom BASALT_REF=$BASALT_REF -> $(git -C "$S" rev-parse --short HEAD)"
 fi
 
-python3 $V/patch_basalt.py "$S" >> $R/build.txt 2>&1 || { st "basalt patch FAILED ($(tail -1 $R/build.txt 2>/dev/null))"; exit 1; }
+if [ "$ZERO_PATCH" != "1" ]; then
+  python3 $V/patch_basalt.py "$S" >> $R/build.txt 2>&1 || { st "basalt patch FAILED ($(tail -1 $R/build.txt 2>/dev/null))"; exit 1; }
+else
+  st "zero-patch upstream build (model=$MODEL_FAMILY models=$BASALT_MODELS)"
+fi
 
 if [ -n "$PREBUILT_URL" ] && [ -z "${BASALT_REF:-}" ]; then
   mkdir -p "$S/bin"
   ARCHIVE="$R/prebuilt.pkg"
-  if curl -sfL --retry 2 --max-time 60 -o "$ARCHIVE" "$PREBUILT_URL" \
+  if curl -sfL --retry 2 --max-time 120 -o "$ARCHIVE" "$PREBUILT_URL" \
     && { [ -z "$PREBUILT_SHA" ] || sha256sum "$ARCHIVE" | grep -q "^$PREBUILT_SHA"; }; then
     if tar -tzf "$ARCHIVE" >/dev/null 2>&1; then
       tar -xzf "$ARCHIVE" -C "$D"
       [ -f "$D/basalt" ] && mv -f "$D/basalt" "$S/bin/basalt"
       [ -f "$D/bin/basalt" ] && mv -f "$D/bin/basalt" "$S/bin/basalt"
+      for extra_bin in basalt-vision basalt-bench; do
+        if [ -f "$D/bin/$extra_bin" ]; then
+          mv -f "$D/bin/$extra_bin" "$S/bin/$extra_bin"
+          chmod +x "$S/bin/$extra_bin"
+        fi
+      done
     else
       mv -f "$ARCHIVE" "$S/bin/basalt"
     fi
     rm -f "$ARCHIVE"
     if [ -f "$S/bin/basalt" ] && chmod +x "$S/bin/basalt" \
       && "$S/bin/basalt" --help >/dev/null 2>&1 \
-      && grep -a -q "BASALT_ENGRAM_TAIL_FILE" "$S/bin/basalt" \
-      && grep -a -q "BASALT_ENGRAM_MMAP" "$S/bin/basalt" \
-      && grep -a -q "BASALT_ENGRAM_CACHE_MIB" "$S/bin/basalt" \
-      && grep -a -q "BASALT_ENGRAM_LAZY_OPEN" "$S/bin/basalt" \
-      && grep -a -q "BASALT_ENGRAM_INFLIGHT" "$S/bin/basalt" \
-      && { [ -z "${BASALT_WAVE_FETCH_CMD:-}" ] || grep -a -q "BASALT_WAVE_FETCH_CMD" "$S/bin/basalt"; }; then
+      && { [ "$ZERO_PATCH" = "1" ] || (
+        grep -a -q "BASALT_ENGRAM_TAIL_FILE" "$S/bin/basalt" \
+        && grep -a -q "BASALT_ENGRAM_MMAP" "$S/bin/basalt" \
+        && grep -a -q "BASALT_ENGRAM_CACHE_MIB" "$S/bin/basalt" \
+        && grep -a -q "BASALT_ENGRAM_LAZY_OPEN" "$S/bin/basalt" \
+        && grep -a -q "BASALT_ENGRAM_INFLIGHT" "$S/bin/basalt" \
+        && { [ -z "${BASALT_WAVE_FETCH_CMD:-}" ] || grep -a -q "BASALT_WAVE_FETCH_CMD" "$S/bin/basalt"; }
+      ); }; then
       st "basalt prebuilt binary ready"
     else
       rm -f "$S/bin/basalt"
@@ -86,9 +123,12 @@ if [ ! -x "$S/bin/basalt" ]; then
   for cand in /usr/local/cuda-13.2/bin /usr/local/cuda-13.1/bin /usr/local/cuda-13.0/bin /usr/local/cuda/bin; do
     [ -x "$cand/nvcc" ] && { export PATH="$cand:$PATH"; break; }
   done
-  cmake -S "$S" -B "$S/build" -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=deepseek41 -DBUILD_TESTING=OFF \
+  GEN_ARGS=()
+  command -v ninja >/dev/null 2>&1 && GEN_ARGS=(-G Ninja)
+  cmake -S "$S" -B "$S/build" "${GEN_ARGS[@]}" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120 \
+    -DBASALT_MODELS="$BASALT_MODELS" -DBUILD_TESTING=OFF \
     > $R/build_cmake.log 2>&1 || { st "basalt cmake FAILED: $(tail -3 $R/build_cmake.log | tr '\n' ' ')"; exit 1; }
-  JOBS=$(nproc); [ "$JOBS" -gt 16 ] && JOBS=16
+  JOBS=$(nproc); [ "$JOBS" -gt 24 ] && JOBS=24
   nice -n 5 cmake --build "$S/build" -j "$JOBS" --target basalt \
     > $R/build_make.log 2>&1 || { st "basalt make FAILED: $(grep -m3 -i error $R/build_make.log | tr '\n' ' ')"; exit 1; }
 fi
@@ -167,7 +207,7 @@ if [ -s "$MISSING_REQ" ]; then
   fi
 fi
 
-if [ ! -x "$D/abliterate" ] && [ -f "$V/abliterate.c" ]; then
+if [ "$ZERO_PATCH" != "1" ] && [ ! -x "$D/abliterate" ] && [ -f "$V/abliterate.c" ]; then
   gcc -O3 -fopenmp -DABLITERATE_STANDALONE "$V/abliterate.c" -lm -o "$D/abliterate" \
     >> $R/build.txt 2>&1 || { st "standalone abliterate build FAILED"; exit 1; }
 fi
