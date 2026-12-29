@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script id="theme-init">
+    try {
+      var _t = localStorage.getItem("basalt_console_theme") || localStorage.getItem("basalt_preline_theme");
+      if (_t === "light" || _t === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = _t;
+      }
+      var _l = localStorage.getItem("basalt_colab_locale");
+      if (_l === "zh-CN" || _l === "en") {
+        document.documentElement.lang = _l;
+      }
+    } catch (_) {}
+  </script>
+  <title>basalt-colab · Control Console</title>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
