@@ -20,7 +20,6 @@ from basalt_colab.colab import (
     Logger,
     read_api_key,
     read_bytes,
-    redact,
     release_lock,
     session_alive,
     take_lock,
@@ -38,6 +37,7 @@ from basalt_colab.config import (
     save_config,
 )
 from basalt_colab.console import render_console_html
+from basalt_colab.diagnostics import redact_error
 from basalt_colab.lifecycle import UPSTREAM_TIMEOUT, Manager, VmState
 from basalt_colab.manifest import Manifest, load_manifest
 from basalt_colab.paths import IS_WIN, Paths
@@ -651,12 +651,11 @@ class Handler(BaseHTTPRequestHandler):
     def _ctrl_logs(self, *, include_vm: bool) -> None:
         mgr, paths = self.server.mgr, self.server.paths
         raw = read_bytes(paths.log_file)
-        key = read_api_key(paths)
-        local_txt = redact(raw.decode("utf-8", "replace")[-6000:], key) if raw is not None else ""
+        local_txt = redact_error(raw.decode("utf-8", "replace")[-6000:], paths) if raw is not None else ""
         vm_txt = ""
         if include_vm and session_alive(mgr.cfg.colab.session):
             _, out = vm_logs(mgr.cfg.colab.session)
-            vm_txt = redact(out, key)
+            vm_txt = redact_error(out, paths)
         self.send_json(200, {"local": local_txt, "vm": vm_txt})
 
     def _ctrl_config(self, body: bytes | None) -> None:
@@ -1001,7 +1000,7 @@ class Handler(BaseHTTPRequestHandler):
                     mgr.leave(served=0)
                     emit_steps()
                     self._sync_lock_and_opencode()
-                say(f"FAILED {err}" if err else f"READY {int(time.time() - t0)}")
+                say(f"FAILED {redact_error(err, paths)}" if err else f"READY {int(time.time() - t0)}")
                 self.wfile.write(b"0\r\n\r\n")
                 return
 

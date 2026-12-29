@@ -44,6 +44,15 @@ from basalt_colab.colab import (
     vmx,
 )
 from basalt_colab.config import BasaltConfig, BootOverrides, Config, ConfigError, diff_hot_cold
+from basalt_colab.diagnostics import (
+    VM_ERROR_LINE_RE,
+    BootTrace,
+    build_alloc_diag,
+    classify_error,
+    compute_pending_cold_fields,
+    redact_error,
+    should_probe_fast_precondition,
+)
 from basalt_colab.manifest import Manifest, load_manifest
 from basalt_colab.mcp import (
     ColabCliBridge,
@@ -364,6 +373,7 @@ class Manager:
         self._config_disk_sig = _config_disk_sig(paths.config_file)
         self.presets_rev = 1
         self.restarting = False
+        self._trace: BootTrace = BootTrace()
 
     def _bump(self) -> None:
         self._rev += 1
@@ -539,8 +549,34 @@ class Manager:
         self.state = VmState.STARTING
         self.steps, self.stop_reason, self.no_tunnel, self.begun = [], None, False, time.time()
         self.explicit_up, self.waiter_lost_at, self.alloc_note = explicit, None, ""
+        wgpu, wmin = self._overrides.resolve_wait_gpu(self.cfg)
+        try:
+            ab = self._overrides.resolve_alloc_backend(self.cfg)
+        except ConfigError:
+            ab = self.cfg.colab.alloc_backend
+        self._trace = BootTrace(
+            attempt=self.attempt,
+            alloc_backend=ab,
+            wait_gpu=wgpu,
+            wait_gpu_min=wmin,
+        )
         self._bump()
         threading.Thread(target=self._run_start, args=(self.attempt, new), daemon=True).start()
+
+    def _run_fast_precondition_probe(self, attempt: int) -> None:
+        try:
+            rc, named, orphans = list_colab_sessions(timeout=15)
+        except (OSError, RuntimeError, ValueError):
+            return
+        if rc != 0:
+            return
+        sessions = sorted(named) + [f"[?] {ep}" for ep in sorted(orphans)]
+        with self.cond:
+            if self._trace.attempt != attempt:
+                return
+            self._trace.active_sessions = sessions
+            self._trace.active_sessions_checked = True
+            self._bump()
 
     def _check_stop(self) -> None:
         if self.stop_reason:
@@ -553,6 +589,7 @@ class Manager:
             ok, err = False, str(e)
         except Exception as e:
             ok, err = False, f"internal error: {e!r}"
+        probe_needed = False
         with self.cond:
             self.alloc_note = ""
             if ok and not self.stop_reason:
@@ -568,11 +605,15 @@ class Manager:
                     self._pending_basalt = None
                 self._bump()
                 return
-            self.errors[attempt], self.fail_msg, self.fail_until = err, err, time.time() + FAIL_COOLDOWN
+            safe_err = redact_error(err, self.paths)
+            self.errors[attempt], self.fail_msg, self.fail_until = safe_err, safe_err, time.time() + FAIL_COOLDOWN
             self.state = VmState.STOPPING
+            probe_needed = self._trace.attempt == attempt and should_probe_fast_precondition(safe_err, self._trace)
             self._bump()
-        self.logger.log("start failed: " + err)
+        self.logger.log("start failed: " + safe_err)
         self._stop("start failed")
+        if probe_needed:
+            threading.Thread(target=self._run_fast_precondition_probe, args=(attempt,), daemon=True).start()
 
     def request_stop(self, reason: str, only_idle: bool = False) -> None:
         with self.cond:
@@ -763,6 +804,8 @@ class Manager:
             raise StartError(f"MCP allocation unavailable: {exc}") from exc
 
         self.logger.log(f"allocating G4 via Colab Remote MCP (quota_project={quota_project})")
+        with self.cond:
+            self._trace.channel = "mcp"
         ok_base, base_rts, _ = client.list_runtimes(quota_project, timeout=30.0)
         baseline_names = {str(r.get("name")) for r in base_rts if r.get("name")} if ok_base else set()
 
@@ -816,6 +859,13 @@ class Manager:
                 f"MCP allocation attempt {attempt} failed in {res.elapsed_s:.1f}s ({kind}"
                 f"{f', rate-limit cooldown #{consecutive_rl}' if rate_limited else ''}): {brief}"
             )
+            with self.cond:
+                self._trace.record_alloc_failure(
+                    channel="mcp",
+                    elapsed_s=res.elapsed_s,
+                    kind=str(kind),
+                    brief=brief,
+                )
             self._check_stop()
 
             if kind in (McpErrorKind.DEADLINE, McpErrorKind.UNCERTAIN):
@@ -927,6 +977,11 @@ class Manager:
             f"alloc {alloc_backend}, hard stop {cfg.colab.max_hours:.1f} h, idle stop {cfg.colab.idle_min:.1f} min"
         )
         wait_gpu, wait_limit_min = self._overrides.resolve_wait_gpu(cfg)
+        with self.cond:
+            self._trace.balance_cu = bal
+            self._trace.alloc_backend = alloc_backend
+            self._trace.wait_gpu = wait_gpu
+            self._trace.wait_gpu_min = wait_limit_min
         alloc_start = time.time()
         if wait_gpu:
             deadline = None if wait_limit_min <= 0 else alloc_start + wait_limit_min * 60.0
@@ -978,6 +1033,13 @@ class Manager:
                     f"allocation attempt {attempt} failed in {attempt_dt:.1f}s"
                     f"{f' (rate-limit cooldown #{consecutive_rl})' if rate_limited else ''}: {brief_alloc_error(out, 360)}"
                 )
+                with self.cond:
+                    self._trace.record_alloc_failure(
+                        channel="cli",
+                        elapsed_s=attempt_dt,
+                        kind="rate_limit" if rate_limited else "capacity",
+                        brief=brief_alloc_error(out, 240),
+                    )
                 self._check_stop()
                 if is_uncertain or is_precond:
                     rc_chk, named_now, orphans_now = list_colab_sessions(timeout=30)
@@ -1000,10 +1062,15 @@ class Manager:
                                 f"[?] {', '.join(new_orphans)} (aborting to avoid leaking compute units; "
                                 f"check `colab sessions`, stop via {ep_hint}, or terminate it in https://colab.research.google.com/)"
                             )
-                        if is_precond and named_now:
-                            self.logger.log(
-                                f"412 precondition failed while other Colab session(s) are active: {', '.join(sorted(named_now))}"
-                            )
+                        if is_precond:
+                            all_active = sorted(named_now) + [f"[?] {ep}" for ep in sorted(orphans_now)]
+                            if all_active:
+                                self.logger.log(
+                                    f"412 precondition failed while other Colab session(s) are active: {', '.join(all_active)}"
+                                )
+                            with self.cond:
+                                self._trace.active_sessions = all_active
+                                self._trace.active_sessions_checked = True
                 if attempt == 3 and not rate_limited and not is_uncertain:
                     self.logger.log(
                         "hint: repeated 503s usually mean regional G4 capacity is full; if this is a brand-new or "
@@ -1091,6 +1158,10 @@ class Manager:
                 if fails >= 5 and not session_alive(session):
                     raise StartError("the VM disappeared during boot")
                 seen = self._take(lines, seen, base)
+                for ln in lines:
+                    if VM_ERROR_LINE_RE.search(ln):
+                        with self.cond:
+                            self._trace.record_vm_error(ln)
                 bad = [ln for ln in lines if re.search(r"FAILED|died|GUARD|\[PATCH FAIL\]", ln)]
                 if bad:
                     raise StartError("boot failed on VM: " + bad[0])
@@ -1330,7 +1401,13 @@ class Manager:
             ]
             ms = self.manifest.model(self.cfg.basalt.model) if self.cfg.basalt.is_mistral5 else None
             default_ref = ms.basalt_ref if (ms and ms.basalt_ref) else self.manifest.basalt_tag
-            return {
+            running_cfg_snap = self.cfg.clone()
+            cfg_rev = self.config_rev
+            trace_snap = self._trace.snapshot()
+            is_pre_alloc = self.state is VmState.STARTING and not self.steps
+            raw_fail = self.fail_msg
+            is_off = self.state is VmState.OFF
+            out: dict[str, Any] = {
                 "state": state,
                 "stage": self.activity() if self.state is VmState.STARTING else "",
                 "steps": steps_view,
@@ -1368,13 +1445,28 @@ class Manager:
                 "strict_model": self.cfg.proxy.strict_model,
                 "started": s.get("started"),
                 "stages": s.get("stages"),
-                "last_error": self.fail_msg or None,
+                "last_error": redact_error(raw_fail, self.paths) if raw_fail else None,
                 "pid": os.getpid(),
                 "basalt": basalt,
-                "config_rev": self.config_rev,
+                "config_rev": cfg_rev,
                 "presets_rev": self.presets_rev,
                 "restarting": self.restarting,
             }
+        pending_cold = compute_pending_cold_fields(self.paths, running_cfg_snap, state, config_rev=cfg_rev)
+        out["config_restart_required"] = bool(pending_cold)
+        out["pending_cold_fields"] = pending_cold
+        out["alloc_diag"] = build_alloc_diag(trace_snap) if is_pre_alloc else None
+        out["last_error_info"] = (
+            classify_error(
+                raw_fail,
+                trace_snap,
+                alloc_backend=str(out["alloc_backend"]),
+                paths=self.paths,
+            )
+            if (is_off and raw_fail)
+            else None
+        )
+        return out
 
     def usage_summary(self, days: int = 30) -> dict[str, Any]:
         with self.cond:

@@ -100,8 +100,21 @@
     </div>
   </header>
 
+  <div id="coldBanner" class="card hidden" style="margin-top:14px;border-color:#7c5b17;background:#241c0d;">
+    <div class="between">
+      <span class="warn" id="coldText"></span>
+      <button class="sm warn-btn" onclick="restartGpu()">Restart G4</button>
+    </div>
+  </div>
+
   <div id="errBanner" class="card hidden" style="margin-top:14px;border-color:#6e282e;background:#241216;">
-    <span class="err" id="errText"></span>
+    <div class="between">
+      <div>
+        <strong class="err" id="errTitle"></strong>
+        <div class="sub" id="errText" style="margin-top:3px;color:#f0c4c1;"></div>
+      </div>
+      <div class="row" id="errActions"></div>
+    </div>
   </div>
 
   <div class="grid">
@@ -375,10 +388,30 @@ function renderStatus(st) {
   document.getElementById("btnDown").disabled = (base === "off" || base === "stopping");
   document.getElementById("btnWebUi").classList.toggle("hidden", base !== "ready");
 
+  const coldB = document.getElementById("coldBanner");
+  if (st.config_restart_required && Array.isArray(st.pending_cold_fields) && st.pending_cold_fields.length) {
+    coldB.classList.remove("hidden");
+    document.getElementById("coldText").textContent =
+      "Saved config has pending cold engine changes (" + st.pending_cold_fields.join(", ") + ") — restart G4 to apply.";
+  } else {
+    coldB.classList.add("hidden");
+  }
+
   const errB = document.getElementById("errBanner");
   if (st.last_error && base === "off") {
     errB.classList.remove("hidden");
-    document.getElementById("errText").textContent = "Last error: " + st.last_error;
+    const info = st.last_error_info || null;
+    const formatted = formatDiagError(st.last_error, info);
+    document.getElementById("errTitle").textContent = formatted.title;
+    document.getElementById("errText").textContent = formatted.detail;
+    const actEl = document.getElementById("errActions");
+    if (formatted.recovery === "retry_with_wait") {
+      actEl.innerHTML = `<button class="sm primary" onclick="retryWithWaitGpu()">Retry with --wait-gpu</button>`;
+    } else if (formatted.recovery === "switch_alloc_auto") {
+      actEl.innerHTML = `<button class="sm primary" onclick="switchAllocAuto()">Switch alloc_backend to auto</button>`;
+    } else {
+      actEl.innerHTML = "";
+    }
   } else {
     errB.classList.add("hidden");
   }
@@ -408,13 +441,71 @@ function renderStatus(st) {
   const bootCard = document.getElementById("bootCard");
   if (base === "starting" || (st.steps && st.steps.length && base !== "off")) {
     bootCard.classList.remove("hidden");
-    document.getElementById("bootStage").textContent = base === "starting" ? ("· " + (st.stage || "")) : "· Ready";
+    let stageTxt = base === "starting" ? ("· " + (st.stage || "")) : "· Ready";
+    if (base === "starting" && st.alloc_diag && st.alloc_diag.attempts_failed > 0 && st.alloc_diag.last_kind) {
+      stageTxt += " [" + st.alloc_diag.last_kind.replace(/_/g, " ") + "]";
+    }
+    document.getElementById("bootStage").textContent = stageTxt;
     document.getElementById("bootSteps").innerHTML = (st.steps || []).map(x =>
       `<li><span class="dim">${mmss(x.elapsed_s)}</span><span class="ok">✓</span><span>${esc(x.label)}</span></li>`
     ).join("");
   } else {
     bootCard.classList.add("hidden");
   }
+}
+
+function formatDiagError(raw, info) {
+  if (!info || !info.kind || info.kind === "unknown") {
+    return { title: "Last start failed", detail: raw, recovery: "" };
+  }
+  const ch = info.channel === "mcp" ? "Colab MCP" : (info.channel === "cli" ? "Colab CLI" : "Colab");
+  const att = info.attempts ? ` (${info.attempts} attempts${info.avg_attempt_s != null ? ", avg " + info.avg_attempt_s + "s" : ""})` : "";
+  const titles = {
+    regional_stockout: `Regional G4 capacity full via ${ch}${att} (0 CU)`,
+    concurrency_conflict: `Active Colab session(s) blocking G4 concurrency (0 CU)`,
+    precondition_fast_reject: `Colab rejected allocation immediately via ${ch} (0 CU)`,
+    rate_limit: `Colab allocation rate-limited (429 / RESOURCE_EXHAUSTED · 0 CU)`,
+    deadline: `Colab MCP request timed out (DEADLINE_EXCEEDED · verified no orphan)`,
+    auth: `Colab authentication expired or unauthorized`,
+    low_balance: `Colab CU balance below min_balance`,
+    mcp_unavailable: `Colab Remote MCP unavailable (0 CU)`,
+    cli_takeover_failed: `Colab CLI takeover failed after MCP allocation (cleaned up)`,
+    orphan_runtime: `Unmanaged orphan Colab runtime detected — start aborted`,
+    vm_boot_failed: `VM boot failed${info.vm_subkind ? " (" + info.vm_subkind.replace(/_/g, " ") + ")" : ""}`,
+    boot_timeout: `G4 boot timed out before Basalt became ready`,
+    tunnel_lost: `SSH tunnel failed or Colab VM disappeared`,
+    cancelled: `Last start was cancelled`,
+  };
+  let detail = info.raw || raw;
+  if (info.kind === "concurrency_conflict" && Array.isArray(info.active_sessions) && info.active_sessions.length) {
+    detail = "Active sessions: " + info.active_sessions.join(", ") + ". Stop unused sessions in Colab and retry.";
+  }
+  return {
+    title: titles[info.kind] || "Last start failed",
+    detail,
+    recovery: info.recovery_action || "",
+  };
+}
+
+async function retryWithWaitGpu() {
+  document.getElementById("waitGpuChk").checked = true;
+  await startGpu();
+}
+
+async function switchAllocAuto() {
+  try {
+    const r = await api("/_control/config");
+    const d = await r.json();
+    if (!r.ok || !d.config) return;
+    d.config.colab.alloc_backend = "auto";
+    const body = { config: d.config };
+    if (typeof d.config_rev === "number") body.expected_rev = d.config_rev;
+    const r2 = await api("/_control/config", { method: "POST", body: JSON.stringify(body) });
+    if (r2.ok) {
+      await loadConfig();
+      await loadClients();
+    }
+  } catch (_) {}
 }
 
 async function _streamControl(path, body) {
