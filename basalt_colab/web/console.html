@@ -257,6 +257,8 @@ let activeClientId = "dsh";
 let activeClient = null;
 let envShell = "sh";
 let keyRevealed = false;
+let configRev = 0;
+let savedToml = "";
 
 function initAuth() {
   const hash = location.hash || "";
@@ -323,6 +325,8 @@ async function startEventStream() {
       }
     } catch (e) {
       if (ctrl.signal.aborted || e.message === "unauthorized") return;
+    }
+    if (!ctrl.signal.aborted) {
       await new Promise(res => setTimeout(res, 2000));
     }
   }
@@ -355,13 +359,19 @@ function renderStatus(st) {
     loadClients();
     loadUsage();
   }
+  if (typeof st.config_rev === "number" && configRev > 0 && st.config_rev > configRev) {
+    const ta = document.getElementById("cfgText");
+    if (ta && ta.value === savedToml) {
+      loadConfig().then(() => loadClients()).catch(() => {});
+    }
+  }
   const pill = document.getElementById("statePill");
   pill.className = "pill " + base;
   document.getElementById("stateText").textContent = st.state.toUpperCase();
   document.getElementById("modelMeta").textContent = st.model + " · " + (st.engine_summary || "") + " · effort " + st.effort;
-  document.getElementById("btnUp").disabled = (base === "ready" || base === "starting" || base === "stopping");
+  document.getElementById("btnUp").disabled = (base === "ready" || base === "starting" || base === "stopping" || !!st.restarting);
   document.getElementById("btnRestart").classList.toggle("hidden", base === "off");
-  document.getElementById("btnRestart").disabled = (base !== "ready");
+  document.getElementById("btnRestart").disabled = (base !== "ready" || !!st.restarting);
   document.getElementById("btnDown").disabled = (base === "off" || base === "stopping");
   document.getElementById("btnWebUi").classList.toggle("hidden", base !== "ready");
 
@@ -425,7 +435,10 @@ async function _streamControl(path, body) {
       const idx = s.indexOf(" ");
       const k = idx >= 0 ? s.slice(0, idx) : s;
       const v = idx >= 0 ? s.slice(idx + 1) : "";
-      if (k === "READY" || k === "FAILED" || k === "STOPPED" || k === "STILL") { kind = k; rest = v; }
+      if (
+        k === "READY" || k === "FAILED" || k === "STOPPED" || k === "STILL" ||
+        k === "ALREADY_ACTIVE" || k === "ALREADY_RESTARTING"
+      ) { kind = k; rest = v; }
     }
   }
   return { ok: (kind === "READY" || kind === "STOPPED"), kind, rest };
@@ -435,7 +448,7 @@ async function startGpu() {
   const wait_gpu = document.getElementById("waitGpuChk").checked;
   document.getElementById("btnUp").disabled = true;
   try {
-    return await _streamControl("/_control/up", { wait_gpu });
+    return await _streamControl("/_control/up", { wait_gpu, if_off: true });
   } finally {
     await Promise.all([loadClients(), loadUsage(), loadLogs()]);
   }
@@ -573,7 +586,9 @@ async function loadConfig() {
       if (mSel) mSel.innerHTML = d.meta.models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
     }
   }
-  document.getElementById("cfgText").value = d.toml || "";
+  savedToml = d.toml || "";
+  if (typeof d.config_rev === "number") configRev = d.config_rev;
+  document.getElementById("cfgText").value = savedToml;
   if (d.config && d.config.colab) document.getElementById("waitGpuChk").checked = !!d.config.colab.wait_gpu;
   syncQuickBarFromToml();
   const toast = document.getElementById("cfgToast");
@@ -581,13 +596,29 @@ async function loadConfig() {
   toast.className = "toast dim";
 }
 
-async function saveConfig(doRestart) {
+async function saveConfig(doRestart, force = false) {
   const toast = document.getElementById("cfgToast");
   try {
-    const r = await api("/_control/config", { method: "POST", body: JSON.stringify({ toml: document.getElementById("cfgText").value }) });
+    const body = { toml: document.getElementById("cfgText").value };
+    if (configRev > 0) body.expected_rev = configRev;
+    if (force) body.force = true;
+    const r = await api("/_control/config", { method: "POST", body: JSON.stringify(body) });
     const d = await r.json();
+    if (r.status === 409) {
+      const msg = (d.error && d.error.message) || "Config was updated on the server.";
+      if (confirm(msg + "\n\nClick OK to overwrite with your changes, or Cancel to load the latest server config.")) {
+        return await saveConfig(doRestart, true);
+      }
+      if (typeof d.config_rev === "number") configRev = d.config_rev;
+      if (d.toml) { savedToml = d.toml; document.getElementById("cfgText").value = d.toml; syncQuickBarFromToml(); }
+      await loadClients();
+      toast.textContent = "Reloaded latest server config.";
+      toast.className = "toast dim";
+      return;
+    }
     if (!r.ok) { toast.textContent = "Error: " + (d.error?.message || r.status); toast.className = "toast err"; return; }
-    if (d.toml) { document.getElementById("cfgText").value = d.toml; syncQuickBarFromToml(); }
+    if (typeof d.config_rev === "number") configRev = d.config_rev;
+    if (d.toml) { savedToml = d.toml; document.getElementById("cfgText").value = d.toml; syncQuickBarFromToml(); }
     await loadClients();
     if (doRestart) {
       toast.textContent = "Saved. Restarting G4...";

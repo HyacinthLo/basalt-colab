@@ -1,6 +1,7 @@
 """Colab G4 VM lifecycle manager, tunnel repair, watchdog, and cached Basalt telemetry."""
 from __future__ import annotations
 
+import hashlib
 import http.client
 import os
 import random
@@ -12,6 +13,7 @@ import time
 import uuid
 from collections.abc import Callable
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from basalt_colab.colab import (
@@ -305,6 +307,15 @@ def stop_cloud(
     return still, cu, ran
 
 
+def _config_disk_sig(path: Path) -> tuple[int, int, str]:
+    try:
+        st = path.stat()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return (st.st_mtime_ns, st.st_size, digest)
+    except OSError:
+        return (0, 0, "")
+
+
 class Manager:
     """Colab G4 lifecycle manager inside serve: wake on demand, hold waiters, repair tunnel, auto-stop."""
 
@@ -339,6 +350,7 @@ class Manager:
         self.closing = False
         self.last_retry = 0.0
         self.tlock = threading.Lock()
+        self.config_lock = threading.Lock()
         self.no_tunnel = False
         self.last_stop: dict[str, Any] | None = None
         self._last_stopped_pair: tuple[float | None, float | None] = (None, None)
@@ -346,10 +358,45 @@ class Manager:
         self._stats_at = 0.0
         self._stats_cache: dict[str, Any] | None = None
         self._overrides: BootOverrides = BootOverrides()
+        self.config_rev = 1
+        self._config_disk_sig = _config_disk_sig(paths.config_file)
+        self.restarting = False
 
     def _bump(self) -> None:
         self._rev += 1
         self.cond.notify_all()
+
+    def sync_config_rev(self, *, force_bump: bool = False) -> int:
+        cur_sig = _config_disk_sig(self.paths.config_file)
+        with self.cond:
+            if force_bump or cur_sig != self._config_disk_sig:
+                self._config_disk_sig = cur_sig
+                self.config_rev += 1
+                self._bump()
+            return self.config_rev
+
+    def bump_revisions(self, *, config: bool = False) -> None:
+        new_sig = _config_disk_sig(self.paths.config_file) if config else None
+        with self.cond:
+            if config:
+                if new_sig is not None:
+                    self._config_disk_sig = new_sig
+                self.config_rev += 1
+            self._bump()
+
+    def try_begin_restart(self) -> bool:
+        with self.cond:
+            if self.restarting:
+                return False
+            self.restarting = True
+            self._bump()
+            return True
+
+    def end_restart(self) -> None:
+        with self.cond:
+            if self.restarting:
+                self.restarting = False
+                self._bump()
 
     def wait_event(self, last_rev: int, timeout: float) -> int:
         with self.cond:
@@ -393,14 +440,32 @@ class Manager:
         explicit: bool = False,
         is_gone: Callable[[], bool] | None = None,
         overrides: BootOverrides | None = None,
+        if_off: bool = False,
+        from_restart: bool = False,
     ) -> str | None:
         t0 = time.time()
         tick, mine = t0 + every, None
         with self.cond:
-            self.waiters += 1
-            self.waiter_lost_at = None
-            if explicit:
+            if if_off:
+                if self.state is not VmState.OFF or self.restarting:
+                    st = "restarting" if self.restarting else str(self.state)
+                    return f"ALREADY_ACTIVE {st}"
+                if self.closing:
+                    return "proxy is shutting down"
+                self.waiters += 1
+                self.waiter_lost_at = None
                 self.explicit_up = True
+                self.fail_until = 0.0
+                self._overrides = overrides or BootOverrides()
+                self._begin(True, explicit=True)
+                mine = self.attempt
+            else:
+                if explicit and self.restarting and not from_restart:
+                    return "ALREADY_RESTARTING"
+                self.waiters += 1
+                self.waiter_lost_at = None
+                if explicit:
+                    self.explicit_up = True
         try:
             while True:
                 if is_gone and is_gone():
@@ -417,10 +482,14 @@ class Manager:
                     if self.state is VmState.OFF:
                         if self.closing:
                             return "proxy is shutting down"
-                        if explicit:
-                            self.fail_until = 0.0
-                        self._overrides = overrides or BootOverrides()
-                        self._begin(True, explicit=explicit)
+                        if self.restarting and not from_restart:
+                            if explicit:
+                                return "ALREADY_RESTARTING"
+                        else:
+                            if explicit:
+                                self.fail_until = 0.0
+                            self._overrides = overrides or BootOverrides()
+                            self._begin(True, explicit=explicit)
                     if self.state is VmState.STARTING:
                         mine = self.attempt
                         if explicit:
@@ -1274,6 +1343,8 @@ class Manager:
                 "last_error": self.fail_msg or None,
                 "pid": os.getpid(),
                 "basalt": basalt,
+                "config_rev": self.config_rev,
+                "restarting": self.restarting,
             }
 
     def usage_summary(self, days: int = 30) -> dict[str, Any]:
