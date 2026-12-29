@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from basalt_colab.paths import IS_WIN, PACKAGE_DIR, Paths, atomic_write_text, get_paths
+from basalt_colab.proxy_nodes import ProxyNodeError, merge_no_proxy, resolve_active_proxy_url
 
 NO_WINDOW, DETACHED, NEW_GROUP, BREAKAWAY = 0x08000000, 0x00000008, 0x00000200, 0x01000000
 CHILD_FLAGS = NO_WINDOW if IS_WIN else 0
@@ -33,7 +34,7 @@ def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def colab_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+def colab_env(extra: dict[str, str] | None = None, *, include_proxy: bool = True) -> dict[str, str]:
     """Environment for Colab CLI / SSH ProxyCommand subprocesses.
 
     On Linux, injects a zero-dependency FallbackFileKeyring shim when the user
@@ -52,6 +53,16 @@ def colab_env(extra: dict[str, str] | None = None) -> dict[str, str]:
         env["PYTHON_KEYRING_BACKEND"] = "basalt_colab_keyring.FallbackFileKeyring"
         if not env.get("BASALT_COLAB_KEYRING_FILE"):
             env["BASALT_COLAB_KEYRING_FILE"] = str(get_paths().state_dir / "colab_keyring.json")
+    if include_proxy and not (extra and ("HTTPS_PROXY" in extra or "https_proxy" in extra)):
+        proxy_url = resolve_active_proxy_url(get_paths())
+        if proxy_url:
+            no_proxy = merge_no_proxy(env.get("NO_PROXY") or env.get("no_proxy") or "")
+            env["HTTP_PROXY"] = proxy_url
+            env["HTTPS_PROXY"] = proxy_url
+            env["http_proxy"] = proxy_url
+            env["https_proxy"] = proxy_url
+            env["NO_PROXY"] = no_proxy
+            env["no_proxy"] = no_proxy
     return env
 
 
@@ -147,7 +158,11 @@ def colab_run(
     input_text: str | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[int, str]:
-    return run_cmd(colab_cmd() + args, timeout, input_text, env=colab_env(extra_env))
+    try:
+        env = colab_env(extra_env)
+    except ProxyNodeError as exc:
+        return 1, f"proxy node error: {exc}"
+    return run_cmd(colab_cmd() + args, timeout, input_text, env=env)
 
 
 def vmx(session: str, cmd: str, timeout: int = 100) -> tuple[int, str]:

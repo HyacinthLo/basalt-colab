@@ -82,6 +82,12 @@ from basalt_colab.manifest import Manifest, load_manifest
 from basalt_colab.mcp import mcp_doctor_status
 from basalt_colab.paths import IS_WIN, Paths, get_paths, migrate_legacy_state
 from basalt_colab.proxy import serve, write_opencode_config
+from basalt_colab.proxy_nodes import (
+    ProxyNodeError,
+    active_proxy_context,
+    describe_configured_proxy,
+    find_proxy_core,
+)
 from basalt_colab.term import (
     TTY,
     Live,
@@ -594,7 +600,14 @@ def cmd_up(
         sys.exit(f"config error: {e}")
     ref_label = want_cfg.basalt.ref or manifest.basalt_tag
     print(paint(f"basalt-colab {__version__} · {want_cfg.basalt.effective_model_alias} (Basalt {ref_label})", "bold") + "\n")
-    bal = ensure_setup(paths, want_cfg, manifest)
+    try:
+        with active_proxy_context(paths):
+            bal = ensure_setup(paths, want_cfg, manifest)
+    except ProxyNodeError as exc:
+        sys.exit(
+            f"proxy node error: {exc}\n"
+            f"Install Xray-core in the Console or switch the exit proxy node to Direct before running {cli_name()} up."
+        )
     held = serve_running(paths)
     if not restart and held and held.get("cold_signature") and held["cold_signature"] != want_cfg.cold_signature():
         have = held.get("engine_summary") or "different engine settings"
@@ -1167,7 +1180,14 @@ def cmd_doctor(paths: Paths, cfg: Config, manifest: Manifest) -> None:
                 "Colab CLI",
                 f"{colab_cmd()[0]} (v{c_ver}, unverified; supported: {supported_str}; switch: uv tool install --force {manifest.colab_cli})",
             )
-    if c_ok:
+    core_info = find_proxy_core(paths)
+    core_note = (
+        f" ({core_info.kind}: {core_info.version or core_info.path})"
+        if core_info.available
+        else " (no xray/sing-box found; HTTP proxies work natively, or install Xray-core from the Console for VLESS)"
+    )
+
+    def _check_colab_and_mcp() -> None:
         bal, _ = colab_usage()
         check("Colab OAuth", bal is not None, f"balance {bal:.1f} CU" if bal is not None else f"not logged in (run {cli_name()} setup)")
         if bal is not None:
@@ -1181,6 +1201,23 @@ def cmd_doctor(paths: Paths, cfg: Config, manifest: Manifest) -> None:
                     warn("Colab MCP", f"unavailable ({mcp_detail}); will fall back to colab CLI")
                 else:
                     check("Colab MCP", False, f"unavailable ({mcp_detail})")
+
+    if c_ok:
+        try:
+            with active_proxy_context(paths) as (_, proxy_label):
+                check("Proxy node", True, f"{proxy_label}{core_note}")
+                _check_colab_and_mcp()
+        except ProxyNodeError as exc:
+            check("Proxy node", False, str(exc))
+            warn("Colab OAuth", "skipped (active exit proxy node is not ready; refusing direct fallback)")
+    else:
+        cfg_proxy = describe_configured_proxy(paths)
+        detail = (
+            f"{cfg_proxy} (not checked; Colab CLI missing){core_note}"
+            if cfg_proxy != "direct"
+            else f"direct{core_note}"
+        )
+        check("Proxy node", True, detail)
     missing_vm = missing_vm_files(paths.vm_dir)
     check("VM payload", not missing_vm, f"{paths.vm_dir} (Basalt {manifest.basalt_tag})" if not missing_vm else f"missing: {', '.join(missing_vm)}")
     check("Config", True, f"{paths.config_file} ({'saved' if paths.config_file.exists() else 'defaults'}) · {cfg.describe_engine()}")

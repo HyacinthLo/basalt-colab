@@ -34,7 +34,8 @@ from basalt_colab.colab import (
     split_cmd,
 )
 from basalt_colab.config import Config
-from basalt_colab.paths import IS_WIN, Paths, atomic_write_bytes
+from basalt_colab.paths import IS_WIN, Paths, atomic_write_bytes, get_paths
+from basalt_colab.proxy_nodes import ProxyNodeError, is_loopback_url, resolve_active_proxy_url
 
 DEFAULT_MCP_URL = "https://colaboratory.googleapis.com/mcp"
 DEFAULT_CRM_URL = "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE"
@@ -297,6 +298,8 @@ def classify_mcp_error(res: McpCallResult) -> McpErrorKind:
     if res.http_status == 200 and not res.is_error:
         return McpErrorKind.OK
     up = res.text.upper()
+    if "PROXY NODE ERROR" in up or "PROXY NODE NOT READY" in up:
+        return McpErrorKind.PERMANENT
     if res.http_status == 429 or "RESOURCE_EXHAUSTED" in up or "RATE LIMIT" in up or "TOO MANY REQUESTS" in up:
         return McpErrorKind.RATE_LIMIT
     if "DEADLINE_EXCEEDED" in up or "TIMED OUT" in up or "TIMEOUT" in up:
@@ -646,10 +649,14 @@ class ColabMcpClient:
         *,
         endpoint_url: str | None = None,
         crm_endpoint_url: str | None = None,
+        proxy_url: str | None = None,
+        paths: Paths | None = None,
     ) -> None:
         self._token_provider = token_provider
         self.endpoint_url = endpoint_url or mcp_url()
         self.crm_endpoint_url = crm_endpoint_url or crm_url()
+        self._proxy_url = proxy_url
+        self._paths = paths
         self._token = ""
         self._token_expiry_ts: float | None = None
         self._req_seq = 0
@@ -686,7 +693,27 @@ class ColabMcpClient:
                 headers.update(extra_headers)
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                eff_proxy = (
+                    None
+                    if is_loopback_url(url)
+                    else (
+                        self._proxy_url
+                        if self._proxy_url is not None
+                        else resolve_active_proxy_url(self._paths or get_paths())
+                    )
+                )
+            except ProxyNodeError as exc:
+                dt = time.monotonic() - t0
+                return 0, {"raw_status": 0, "raw_text": f"proxy node error: {exc}"}, dt
+            try:
+                if eff_proxy:
+                    opener = urllib.request.build_opener(
+                        urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy})
+                    )
+                    ctx_resp = opener.open(req, timeout=timeout)
+                else:
+                    ctx_resp = urllib.request.urlopen(req, timeout=timeout)
+                with ctx_resp as resp:
                     status = int(resp.status)
                     raw_text = resp.read().decode("utf-8", "replace")
             except urllib.error.HTTPError as exc:
@@ -868,7 +895,7 @@ def prepare_mcp_client(
             raise McpUnavailableError("google-colab-cli Python environment not found")
         bridge = ColabCliBridge(py)
     if client is None:
-        client = ColabMcpClient(bridge.get_access_token)
+        client = ColabMcpClient(bridge.get_access_token, paths=paths)
 
     state = load_mcp_state(paths)
     cached_qp = str(state.get("quota_project") or "")
@@ -914,7 +941,7 @@ def refresh_mcp_session_token(
                 return False
             bridge = ColabCliBridge(py)
         if client is None:
-            client = ColabMcpClient(bridge.get_access_token)
+            client = ColabMcpClient(bridge.get_access_token, paths=paths)
         res = client.get_runtime(qp, rt_name, timeout=30.0)
         if res.http_status != 200 or res.is_error:
             return False
@@ -957,7 +984,7 @@ def ensure_mcp_runtime_deleted(
                 return False
             bridge = ColabCliBridge(py)
         if client is None:
-            client = ColabMcpClient(bridge.get_access_token)
+            client = ColabMcpClient(bridge.get_access_token, paths=paths)
 
         ok, rts, _ = client.list_runtimes(qp, timeout=30.0)
         if ok and all(r.get("name") != rt_name for r in rts):

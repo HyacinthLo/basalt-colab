@@ -41,6 +41,7 @@ from basalt_colab.console import render_console_html
 from basalt_colab.lifecycle import UPSTREAM_TIMEOUT, Manager, VmState
 from basalt_colab.manifest import Manifest
 from basalt_colab.paths import IS_WIN, Paths, atomic_write_text
+from basalt_colab.proxy_nodes import ProxyNodeError, ProxyNodeManager
 from basalt_colab.usage import UsageLedger
 
 MAX_BODY = 64 << 20
@@ -175,6 +176,7 @@ class ProxyServer(ThreadingHTTPServer):
     allow_reuse_address = not IS_WIN
     mgr: Manager
     paths: Paths
+    proxy_nodes: ProxyNodeManager | None = None
 
     def server_bind(self) -> None:
         if sys.platform == "win32":
@@ -594,6 +596,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._ctrl_logs(include_vm=(qs.get("vm") or ["0"])[0] == "1")
         if path == "/_control/config":
             return self._ctrl_config(body)
+        if path == "/_control/nodes":
+            return self._ctrl_nodes(body)
         if path == "/_control/reload" and body is not None:
             return self._ctrl_reload(body)
         if path in ("/_control/up", "/_control/down", "/_control/restart") and body is not None:
@@ -745,6 +749,53 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, ConfigError) as e:
             self.fail(400, str(e), obj=error_obj(400, str(e), "invalid_request_error"))
 
+    def _ctrl_nodes(self, body: bytes | None) -> None:
+        mgr = self.server.mgr
+        pn = self.server.proxy_nodes
+        if pn is None:
+            return self.fail(
+                404,
+                "proxy node manager not configured",
+                obj=error_obj(404, "proxy node manager not configured", "not_found_error"),
+            )
+        if body is None:
+            return self.send_json(200, pn.snapshot())
+        try:
+            payload = json.loads(body or b"{}")
+            if not isinstance(payload, dict):
+                raise ProxyNodeError("request body must be a JSON object")
+            action = str(payload.get("action") or "").strip().lower()
+            if action == "add":
+                uri = str(payload.get("uri") or "")
+                name = str(payload.get("name") or "")
+                activate = bool(payload.get("activate", True))
+                res = pn.add_node(uri=uri, name=name, activate=activate)
+            elif action == "select":
+                node_id = str(payload.get("id") or "")
+                res = pn.select_node(node_id)
+            elif action == "rename":
+                node_id = str(payload.get("id") or "")
+                name = str(payload.get("name") or "")
+                res = pn.rename_node(node_id, name)
+            elif action == "delete":
+                node_id = str(payload.get("id") or "")
+                res = pn.delete_node(node_id)
+            elif action == "test":
+                node_id = str(payload.get("id") or "")
+                res = pn.test_node(node_id)
+            elif action == "install_core":
+                res = pn.install_core()
+            else:
+                raise ProxyNodeError(
+                    f"unknown node action {action!r} "
+                    "(expected add, select, rename, delete, test, or install_core)"
+                )
+            mgr.bump_nodes_rev()
+            res["ok"] = True
+            self.send_json(200, res)
+        except (ValueError, ProxyNodeError, OSError) as e:
+            safe_msg = redact(str(e), read_api_key(self.server.paths))
+            self.fail(400, safe_msg, obj=error_obj(400, safe_msg, "invalid_request_error"))
     def _ctrl_reload(self, body: bytes) -> None:
         mgr, paths = self.server.mgr, self.server.paths
         try:
@@ -891,8 +942,12 @@ def serve(paths: Paths, cfg: Config, manifest: Manifest, detached: bool = False)
         release_lock(paths)
         sys.exit(f"cannot serve on {cfg.proxy.bind}:{cfg.proxy.port}: {e} (set BASALT_COLAB_PORT)")
     ledger = UsageLedger(paths.usage_file)
+    proxy_nodes = ProxyNodeManager(paths, logger)
     srv.paths = paths
-    srv.mgr = Manager(paths, cfg, manifest, ledger, logger)
+    srv.proxy_nodes = proxy_nodes
+    srv.mgr = Manager(paths, cfg, manifest, ledger, logger, proxy_nodes=proxy_nodes)
+    proxy_nodes.set_on_change(lambda: srv.mgr.bump_revisions(nodes=True))
+    proxy_nodes.startup()
     for sig in ("SIGTERM", "SIGBREAK", "SIGHUP"):
         if hasattr(signal, sig):
             signal.signal(getattr(signal, sig), _interrupt)
@@ -914,5 +969,6 @@ def serve(paths: Paths, cfg: Config, manifest: Manifest, detached: bool = False)
             srv.mgr.shutdown()
         except KeyboardInterrupt:
             logger.log("serve: second interrupt, leaving the VM to the watchdog")
+        proxy_nodes.shutdown()
         release_lock(paths)
         logger.log("serve: exit")

@@ -97,6 +97,18 @@ class Paths:
     def mcp_state_file(self) -> Path:
         return self.state_dir / "mcp_state.json"
 
+    @property
+    def proxy_nodes_file(self) -> Path:
+        return self.state_dir / "proxy_nodes.json"
+
+    @property
+    def proxy_core_config_file(self) -> Path:
+        return self.state_dir / "proxy_core_config.json"
+
+    @property
+    def proxy_runtime_file(self) -> Path:
+        return self.state_dir / "proxy_runtime.json"
+
     def ensure_dirs(self) -> None:
         self.config_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)

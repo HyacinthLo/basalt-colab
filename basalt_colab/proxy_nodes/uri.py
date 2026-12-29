@@ -19,6 +19,23 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _NODE_ID_SAFE_RE = re.compile(r"[^a-z0-9._-]+")
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_REDACT_URL_CREDS_RE = re.compile(r"([a-z][a-z0-9+.-]*://)([^/\s@]+)@", re.I)
+_REDACT_QUERY_SECRET_RE = re.compile(r"([?&](?:pbk|sid|spx|password|token|secret)=)([^&\s#]+)", re.I)
+_REDACT_BEARER_RE = re.compile(r"(Bearer\s+)[^\s\"']+", re.I)
+
+
+def redact_proxy_secrets(text: str) -> str:
+    """Strips embedded URL credentials, Bearer tokens, and sensitive VLESS query params."""
+    if not text:
+        return ""
+
+    def _sub_creds(match: re.Match[str]) -> str:
+        scheme, userinfo = match.group(1), match.group(2)
+        return f"{scheme}***:***@" if ":" in userinfo else f"{scheme}***@"
+
+    out = _REDACT_URL_CREDS_RE.sub(_sub_creds, text)
+    out = _REDACT_QUERY_SECRET_RE.sub(r"\1***", out)
+    return _REDACT_BEARER_RE.sub(r"\1<redacted>", out)
 
 
 class ProxyNodeError(ValueError):

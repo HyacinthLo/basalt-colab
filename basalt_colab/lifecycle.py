@@ -66,6 +66,7 @@ from basalt_colab.mcp import (
     refresh_mcp_session_token,
 )
 from basalt_colab.paths import IS_WIN, Paths
+from basalt_colab.proxy_nodes import ProxyNodeError, ProxyNodeManager
 from basalt_colab.usage import UsageLedger
 
 BOOT_TIMEOUT = 2100
@@ -76,7 +77,7 @@ UPSTREAM_TIMEOUT = 3600
 # Permanent allocation errors that should abort --wait-gpu immediately.
 # Use non-hex lookarounds around HTTP status codes so random Colab notebook hashes (e.g. nbh=..._403cf...) never false-match.
 PERMANENT_ALLOC_ERR_RE = re.compile(
-    r"not logged in|oauth|unauthenticated|unauthorized|(?<![0-9a-fA-F_])(?:401|403|411)(?![0-9a-fA-F_])|forbidden|length required|insufficient.*compute|no compute units|rejected accelerator|unknown flag|invalid argument",
+    r"proxy node (?:error|not ready)|not logged in|oauth|unauthenticated|unauthorized|(?<![0-9a-fA-F_])(?:401|403|411)(?![0-9a-fA-F_])|forbidden|length required|insufficient.*compute|no compute units|rejected accelerator|unknown flag|invalid argument",
     re.I,
 )
 
@@ -268,7 +269,18 @@ def stop_cloud(
     session = (s or {}).get("name") or cfg.colab.session
     s = s or {"name": session}
     kill_rec(s.get("tunnel"))
-    was_alive = session_alive(session)
+    rc_sess, out_sess = colab_run(["sessions"], 90)
+    proxy_blocked = rc_sess != 0 and "proxy node error:" in out_sess.lower()
+    was_alive = False if proxy_blocked else (f"[{session}]" in out_sess)
+    if proxy_blocked:
+        logger.log(
+            f"down ({reason}): cannot reach Colab because the active exit proxy failed "
+            f"({out_sess.strip()}); preserving session state and deferring usage accounting"
+        )
+        s["stopping"] = True
+        save_session(paths, s)
+        return True, None, None
+
     if was_alive:
         vmx(session, "rm -rf /content/secrets; echo CLEANED", 30)
         for _ in range(3):
@@ -341,12 +353,22 @@ def _env_fingerprint() -> str:
 class Manager:
     """Colab G4 lifecycle manager inside serve: wake on demand, hold waiters, repair tunnel, auto-stop."""
 
-    def __init__(self, paths: Paths, cfg: Config, manifest: Manifest, ledger: UsageLedger, logger: Logger) -> None:
+    def __init__(
+        self,
+        paths: Paths,
+        cfg: Config,
+        manifest: Manifest,
+        ledger: UsageLedger,
+        logger: Logger,
+        *,
+        proxy_nodes: ProxyNodeManager | None = None,
+    ) -> None:
         self.paths = paths
         self.cfg = cfg
         self.manifest = manifest
         self.ledger = ledger
         self.logger = logger
+        self.proxy_nodes = proxy_nodes
         self.cond = threading.Condition()
         self._rev = 0
         self.state: VmState = VmState.OFF
@@ -386,6 +408,7 @@ class Manager:
         self._config_hash = _file_sha256(paths.config_file)
         self._disk_cfg_cache: tuple[tuple[int, int, str], Config | None] | None = None
         self._key_cache: tuple[tuple[int, int], str] = ((0, 0), "")
+        self.nodes_rev = 1
         self.restarting = False
         self._trace: BootTrace = BootTrace()
 
@@ -453,6 +476,11 @@ class Manager:
             _, cold = diff_hot_cold(running_cfg, pending_cfg)
             return cold
         return []
+
+    def bump_nodes_rev(self) -> None:
+        with self.cond:
+            self.nodes_rev += 1
+            self._bump()
 
     def try_begin_restart(self) -> bool:
         with self.cond:
@@ -743,7 +771,23 @@ class Manager:
     def _start(self, new: bool) -> bool:
         session = self.cfg.colab.session
         s = load_session(self.paths)
+        if self.proxy_nodes is not None:
+            try:
+                self.proxy_nodes.active_proxy_url()
+            except ProxyNodeError as exc:
+                raise StartError(f"proxy node error: {exc}") from exc
         rc_s, named_sessions, baseline_orphans = list_colab_sessions()
+        if rc_s != 0:
+            if self.proxy_nodes is not None:
+                try:
+                    self.proxy_nodes.active_proxy_url()
+                except ProxyNodeError as exc:
+                    raise StartError(f"proxy node error: {exc}") from exc
+            if s:
+                raise StartError(
+                    f"cannot verify existing Colab session {session} (colab sessions exited {rc_s}); "
+                    "preserving local session state"
+                )
         if rc_s == 0 and session in named_sessions:
             self.logger.log(f"session {session} is running, adopting it")
             s = s or {
@@ -1016,6 +1060,11 @@ class Manager:
         for p in (self.paths.key_file, self.paths.ssh_key):
             if not p.exists():
                 raise StartError(f"missing {p}; run: basalt-colab setup")
+        if self.proxy_nodes is not None:
+            try:
+                self.proxy_nodes.active_proxy_url()
+            except ProxyNodeError as exc:
+                raise StartError(f"proxy node error: {exc}") from exc
         bal, _ = colab_usage()
         if bal is None:
             raise StartError("the Colab CLI cannot read your balance (login expired?); run: basalt-colab setup")
@@ -1287,7 +1336,7 @@ class Manager:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
-                    env=colab_env(),
+                    env=colab_env(include_proxy=False),
                     creationflags=CHILD_FLAGS,
                     start_new_session=not IS_WIN,
                 )
@@ -1527,6 +1576,8 @@ class Manager:
                 "restarting": self.restarting,
                 "pid": os.getpid(),
                 "basalt": basalt,
+                "proxy_node": self.proxy_nodes.summary() if self.proxy_nodes is not None else None,
+                "nodes_rev": self.nodes_rev,
             }
         pending_cold = self._pending_cold_fields(running_cfg, state, pending_basalt)
         res["config_restart_required"] = bool(pending_cold)
