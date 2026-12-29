@@ -1782,6 +1782,57 @@ class ConfigAndUnitTests(unittest.TestCase):
         finally:
             sys.path.remove(str(self.p.vm_dir))
 
+    def test_stale_pack_url_cleared_atomic_cleanup_and_status_metadata(self) -> None:
+        from unittest import mock
+
+        from basalt_colab import lifecycle
+
+        m = manifest.load_manifest(self.p.vm_dir)
+        custom_cfg = config.Config()
+        custom_cfg.basalt.quant = "custom"
+        custom_cfg.basalt.pack_url = "https://example.test/custom.basalt"
+
+        # 1. Stale pack_url clears when switching away from custom via set_config_value, env, and BootOverrides
+        sw_set, _, _ = config.set_config_value(custom_cfg, "quant", "ud-iq2_xxs")
+        self.assertEqual(sw_set.basalt.pack_url, "")
+        sw_mod, _, _ = config.set_config_value(custom_cfg, "model", "mistral5-flash")
+        self.assertEqual(sw_mod.basalt.quant, "custom")
+        sw_iq1 = config.Config()
+        sw_iq1.basalt.pack_url = "https://example.test/stale.basalt"
+        sw_m5, _, _ = config.set_config_value(sw_iq1, "model", "mistral5-flash")
+        self.assertEqual((sw_m5.basalt.quant, sw_m5.basalt.pack_url), ("mxfp4", ""))
+
+        with mock.patch.dict(os.environ, {"BASALT_COLAB_QUANT": "ud-iq1_m"}, clear=False):
+            sw_env = config.apply_env_overrides(custom_cfg)
+        self.assertEqual((sw_env.basalt.quant, sw_env.basalt.pack_url), ("ud-iq1_m", ""))
+
+        sw_ov = config.BootOverrides(quant="ud-iq1_m").apply_to(custom_cfg, manifest=m)
+        self.assertEqual((sw_ov.basalt.quant, sw_ov.basalt.pack_url), ("ud-iq1_m", ""))
+        sw_ov_explicit = config.BootOverrides(
+            quant="ud-iq1_m", pack_url="https://example.test/override.basalt"
+        ).apply_to(custom_cfg, manifest=m)
+        self.assertEqual(sw_ov_explicit.basalt.pack_url, "https://example.test/override.basalt")
+
+        # 2. Failed os.replace in save_config cleans up its thread-scoped temp file
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                config.save_config(config.Config(), self.p)
+        self.assertEqual(list(self.p.config_dir.glob("*.tmp")), [])
+
+        # 3. Manager.status() exposes model_family, Mistral 5 default ref, live rate, and MCP metadata
+        m5 = m.model("mistral5-flash")
+        assert m5 is not None
+        m5_cfg = config.BootOverrides(model="mistral5-flash").apply_to(config.Config(), manifest=m)
+        mgr = lifecycle.Manager(
+            self.p, m5_cfg, m, usage.UsageLedger(self.p.usage_file), colab.Logger(self.p, echo=False)
+        )
+        st = mgr.status()
+        self.assertEqual(st["model_family"], "mistral5-flash")
+        self.assertEqual(st["basalt_ref"], m5.basalt_ref)
+        self.assertEqual(st["g4_cu_per_hour"], m.g4_cu_per_hour)
+        self.assertEqual(st["mcp_runtime_name"], "")
+        self.assertEqual(st["mcp_quota_project"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

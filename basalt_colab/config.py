@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import re
+import threading
 import tomllib
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -712,8 +713,12 @@ def apply_env_overrides(cfg: Config) -> Config:
         if not env.get("BASALT_COLAB_QUANT"):
             if m == "mistral5-flash" and c.basalt.quant not in MISTRAL5_QUANTS:
                 c.basalt.quant = "mxfp4"
+                if not env.get("BASALT_COLAB_PACK_URL"):
+                    c.basalt.pack_url = ""
             elif m == "deepseek41" and c.basalt.quant not in DEEPSEEK_QUANTS:
                 c.basalt.quant = DEFAULT_QUANT
+                if not env.get("BASALT_COLAB_PACK_URL"):
+                    c.basalt.pack_url = ""
         if not env.get("BASALT_COLAB_KV"):
             if (m == "mistral5-flash" and c.basalt.kv == "fp16") or (m == "deepseek41" and c.basalt.kv == "int8"):
                 c.basalt.kv = "fp8"
@@ -724,6 +729,8 @@ def apply_env_overrides(cfg: Config) -> Config:
         if q is None:
             raise ConfigError(f"invalid BASALT_COLAB_QUANT: {env['BASALT_COLAB_QUANT']!r}")
         c.basalt.quant = q
+        if q != "custom" and not env.get("BASALT_COLAB_PACK_URL"):
+            c.basalt.pack_url = ""
     if env.get("BASALT_COLAB_PACK_URL"):
         c.basalt.pack_url = env["BASALT_COLAB_PACK_URL"].strip()
     if env.get("BASALT_COLAB_REF"):
@@ -869,9 +876,16 @@ def load_config(paths: Paths, apply_env: bool = True) -> Config:
 def save_config(cfg: Config, paths: Paths) -> None:
     validate_config(cfg)
     paths.ensure_dirs()
-    tmp = paths.config_file.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(dump_toml(cfg), encoding="utf-8")
-    os.replace(tmp, paths.config_file)
+    tmp = paths.config_file.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(dump_toml(cfg), encoding="utf-8")
+        os.replace(tmp, paths.config_file)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _flatten(d: dict[str, Any], prefix: str = "") -> dict[str, Any]:
@@ -924,12 +938,17 @@ def set_config_value(cfg: Config, key: str, raw_value: str) -> tuple[Config, str
     else:
         sec, field_name = parts[0], parts[1]
         data[sec][field_name] = "" if (field_name in ("pack_url", "ref", "model_alias", "mcp_quota_project") and val_str in ("-", "none", "auto")) else val_str
-        if sec == "basalt" and field_name == "model":
+        if canonical == "basalt.quant":
+            q = quant_value(data["basalt"]["quant"])
+            if q and q != "custom":
+                data["basalt"]["pack_url"] = ""
+        elif sec == "basalt" and field_name == "model":
             norm_m = model_value(val_str)
             cur_q = quant_value(data["basalt"].get("quant", DEFAULT_QUANT))
             if norm_m == "mistral5-flash":
                 if cur_q not in MISTRAL5_QUANTS:
                     data["basalt"]["quant"] = "mxfp4"
+                    data["basalt"]["pack_url"] = ""
                 if int(data["basalt"].get("spec", 6)) == 6:
                     data["basalt"]["spec"] = 4
                 if str(data["basalt"].get("kv", "fp8")).strip().lower() == "fp16":
@@ -937,6 +956,7 @@ def set_config_value(cfg: Config, key: str, raw_value: str) -> tuple[Config, str
             elif norm_m == "deepseek41":
                 if cur_q not in DEEPSEEK_QUANTS:
                     data["basalt"]["quant"] = DEFAULT_QUANT
+                    data["basalt"]["pack_url"] = ""
                 if int(data["basalt"].get("spec", 4)) == 4:
                     data["basalt"]["spec"] = 6
                 if str(data["basalt"].get("kv", "fp8")).strip().lower() == "int8":
@@ -1030,8 +1050,12 @@ class BootOverrides:
             if self.quant is None:
                 if m == "mistral5-flash" and want.basalt.quant not in MISTRAL5_QUANTS:
                     want.basalt.quant = "mxfp4"
+                    if self.pack_url is None:
+                        want.basalt.pack_url = ""
                 elif m == "deepseek41" and want.basalt.quant not in DEEPSEEK_QUANTS:
                     want.basalt.quant = DEFAULT_QUANT
+                    if self.pack_url is None:
+                        want.basalt.pack_url = ""
             if (m == "mistral5-flash" and want.basalt.kv == "fp16") or (m == "deepseek41" and want.basalt.kv == "int8"):
                 want.basalt.kv = "fp8"
             if self.kv_resident is None and m == "deepseek41" and want.basalt.kv_resident == "host":
@@ -1041,6 +1065,8 @@ class BootOverrides:
             if not q:
                 raise ConfigError(f"invalid --quant {self.quant!r} (expected {', '.join(VALID_QUANTS)})")
             want.basalt.quant = q
+            if q != "custom" and self.pack_url is None:
+                want.basalt.pack_url = ""
         if self.pack_url is not None:
             want.basalt.pack_url = self.pack_url.strip()
         if self.kv_resident is not None:

@@ -1231,6 +1231,8 @@ class Manager:
                 for k, at, lbl in self.steps
                 if lbl
             ]
+            ms = self.manifest.model(self.cfg.basalt.model) if self.cfg.basalt.is_mistral5 else None
+            default_ref = ms.basalt_ref if (ms and ms.basalt_ref) else self.manifest.basalt_tag
             return {
                 "state": state,
                 "stage": self.activity() if self.state is VmState.STARTING else "",
@@ -1249,8 +1251,9 @@ class Manager:
                 "vram_reserve_mib": self.cfg.basalt.vram_reserve_mib,
                 "uncensor_scale": self.cfg.basalt.uncensor_scale,
                 "uncensor": self.cfg.describe_uncensor(),
-                "basalt_ref": self.cfg.basalt.ref or self.manifest.basalt_tag,
+                "basalt_ref": self.cfg.basalt.ref or default_ref,
                 "engine_summary": self.cfg.describe_engine(),
+                "g4_cu_per_hour": self.manifest.g4_cu_per_hour,
                 "active": self.active,
                 "served": self.served,
                 "ran": ran,
@@ -1263,6 +1266,8 @@ class Manager:
                 "wait_gpu": self.cfg.colab.wait_gpu,
                 "wait_gpu_min": self.cfg.colab.wait_gpu_min,
                 "alloc_backend": s.get("alloc_backend") or self.cfg.colab.alloc_backend,
+                "mcp_runtime_name": s.get("mcp_runtime_name") or "",
+                "mcp_quota_project": s.get("mcp_quota_project") or self.cfg.colab.mcp_quota_project,
                 "strict_model": self.cfg.proxy.strict_model,
                 "started": s.get("started"),
                 "stages": s.get("stages"),

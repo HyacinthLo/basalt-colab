@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -95,7 +96,7 @@ def load_mcp_state(paths: Paths) -> dict[str, Any]:
 def save_mcp_state(paths: Paths, data: dict[str, Any]) -> None:
     paths.ensure_dirs()
     clean = {k: v for k, v in data.items() if k in ("quota_project", "updated_ts")}
-    tmp = paths.mcp_state_file.with_suffix(f".{os.getpid()}.tmp")
+    tmp = paths.mcp_state_file.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
     payload = (json.dumps(clean, indent=2) + "\n").encode("utf-8")
     try:
         fd = os.open(
