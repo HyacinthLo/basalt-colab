@@ -98,6 +98,7 @@ jobs:
               "basalt_colab/vm/pfetch.py",
               "basalt_colab/vm/gate.py",
               "basalt_colab/web/console.html",
+              "basalt_colab/presets/1214-stq.toml",
               "basalt_colab/keyring_shim/basalt_colab_keyring.py",
           ]
           with tempfile.TemporaryDirectory(prefix="bcolab-wheel-") as td:

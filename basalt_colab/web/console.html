@@ -535,7 +535,9 @@ function onQuickModelChange(model) {
   const validQ = _quantsForModel(model);
   setTomlField("model", JSON.stringify(model));
   if (!validQ.includes(curQ)) {
-    setTomlField("quant", JSON.stringify(model === "mistral5-flash" ? "mxfp4" : "stq-1.75"));
+    const nextQ = validQ[0] || (model === "mistral5-flash" ? "mxfp4" : "stq-1.75");
+    setTomlField("quant", JSON.stringify(nextQ));
+    if (nextQ !== "custom") setTomlField("pack_url", '""');
   }
   if (model === "mistral5-flash") {
     if (curSpec === "6") setTomlField("spec", "4");

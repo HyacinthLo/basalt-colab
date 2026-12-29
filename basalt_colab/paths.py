@@ -21,6 +21,10 @@ class Paths:
         return self.config_dir / "config.toml"
 
     @property
+    def presets_dir(self) -> Path:
+        return self.config_dir / "presets"
+
+    @property
     def key_file(self) -> Path:
         return self.state_dir / "api_key"
 

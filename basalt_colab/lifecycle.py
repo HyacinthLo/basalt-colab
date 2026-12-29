@@ -43,8 +43,8 @@ from basalt_colab.colab import (
     vm_timeline,
     vmx,
 )
-from basalt_colab.config import BootOverrides, Config, ConfigError, diff_hot_cold
-from basalt_colab.manifest import Manifest
+from basalt_colab.config import BasaltConfig, BootOverrides, Config, ConfigError, diff_hot_cold
+from basalt_colab.manifest import Manifest, load_manifest
 from basalt_colab.mcp import (
     ColabCliBridge,
     ColabMcpClient,
@@ -58,6 +58,7 @@ from basalt_colab.mcp import (
     refresh_mcp_session_token,
 )
 from basalt_colab.paths import IS_WIN, Paths
+from basalt_colab.presets import preset_boot_timeout_s
 from basalt_colab.usage import UsageLedger
 
 BOOT_TIMEOUT = 2100
@@ -358,8 +359,10 @@ class Manager:
         self._stats_at = 0.0
         self._stats_cache: dict[str, Any] | None = None
         self._overrides: BootOverrides = BootOverrides()
+        self._pending_basalt: BasaltConfig | None = None
         self.config_rev = 1
         self._config_disk_sig = _config_disk_sig(paths.config_file)
+        self.presets_rev = 1
         self.restarting = False
 
     def _bump(self) -> None:
@@ -375,13 +378,15 @@ class Manager:
                 self._bump()
             return self.config_rev
 
-    def bump_revisions(self, *, config: bool = False) -> None:
+    def bump_revisions(self, *, config: bool = False, presets: bool = False) -> None:
         new_sig = _config_disk_sig(self.paths.config_file) if config else None
         with self.cond:
             if config:
                 if new_sig is not None:
                     self._config_disk_sig = new_sig
                 self.config_rev += 1
+            if presets:
+                self.presets_rev += 1
             self._bump()
 
     def try_begin_restart(self) -> bool:
@@ -426,10 +431,14 @@ class Manager:
         with self.cond:
             hot, cold = diff_hot_cold(prev_cfg or self.cfg, new_cfg)
             self.cfg.apply_hot_from(new_cfg)
-            # If VM is off, cold basalt settings take effect immediately for the next boot too!
+            # If VM is off, cold basalt settings take effect immediately for the next boot;
+            # otherwise defer them until the VM stops so in-memory state stays consistent.
             if self.state is VmState.OFF:
                 self.cfg.basalt = new_cfg.basalt
+                self._pending_basalt = None
                 cold = []
+            elif cold:
+                self._pending_basalt = new_cfg.clone().basalt
             self._bump()
         return hot, cold
 
@@ -554,6 +563,9 @@ class Manager:
                 err = f"start cancelled ({self.stop_reason})"
             if err is None:
                 self.state = VmState.OFF
+                if self._pending_basalt is not None:
+                    self.cfg.basalt = self._pending_basalt
+                    self._pending_basalt = None
                 self._bump()
                 return
             self.errors[attempt], self.fail_msg, self.fail_until = err, err, time.time() + FAIL_COOLDOWN
@@ -601,6 +613,9 @@ class Manager:
             self.logger.log(f"stop failed: {e!r}")
         with self.cond:
             self.state, self.tunnel_ok, self.sess, self.alloc_note = VmState.OFF, False, None, ""
+            if self._pending_basalt is not None:
+                self.cfg.basalt = self._pending_basalt
+                self._pending_basalt = None
             self._stats_cache = None
             self._bump()
 
@@ -858,12 +873,18 @@ class Manager:
             self._sleep_cancelable(wait_s)
 
     def _launch(self, *, baseline_orphans: set[str] | None = None) -> dict[str, Any]:
+        fresh_manifest = load_manifest(self.paths.vm_dir, paths=self.paths)
+        with self.cond:
+            self.manifest = fresh_manifest
+            if self._pending_basalt is not None:
+                self.cfg.basalt = self._pending_basalt
+                self._pending_basalt = None
         cfg = self.cfg
         session = cfg.colab.session
         try:
-            applied = self._overrides.apply_to(cfg, manifest=self.manifest)
+            applied = self._overrides.apply_to(cfg, manifest=fresh_manifest, paths=self.paths)
             cfg.basalt = applied.basalt
-            env_vars = cfg.boot_vars(manifest=self.manifest)
+            env_vars = cfg.boot_vars(manifest=fresh_manifest)
             alloc_backend = self._overrides.resolve_alloc_backend(cfg)
         except ConfigError as e:
             raise StartError(str(e)) from e
@@ -1020,7 +1041,7 @@ class Manager:
             self._bump()
         bundle = self.paths.state_dir / "bundle.tgz"
         try:
-            build_bundle(self.paths, bundle)
+            build_bundle(self.paths, bundle, manifest=self.manifest)
             rc, out = colab_run(["upload", "-s", session, str(bundle), "/content/bundle.tgz"], 120)
         finally:
             try:
@@ -1048,7 +1069,14 @@ class Manager:
         box: list[tuple[int, str]] | None = None
         base = float(s.get("t0", t0)) + float(s.get("stages", {}).get("boot_started", 0))
         kill_rec(s.get("tunnel"))
-        while time.time() - t0 < BOOT_TIMEOUT:
+        ms = self.manifest.model(self.cfg.basalt.model)
+        model_timeout = ms.boot_timeout_s if (ms is not None and ms.boot_timeout_s > 0) else 0
+        preset_timeout = max(
+            preset_boot_timeout_s(self.cfg.basalt.effective_quant, self.paths, model=self.cfg.basalt.model),
+            model_timeout,
+        )
+        timeout_s = max(BOOT_TIMEOUT, preset_timeout) if BOOT_TIMEOUT >= 60 else BOOT_TIMEOUT
+        while time.time() - t0 < timeout_s:
             if box is None and time.time() >= next_tl:
                 next_tl, box = time.time() + poll_s, []
                 threading.Thread(target=lambda b=box: b.append(vm_timeline(session)), daemon=True).start()
@@ -1080,7 +1108,7 @@ class Manager:
                 return
             self._check_stop()
             time.sleep(health_s)
-        raise StartError(f"boot did not finish in {BOOT_TIMEOUT // 60} min")
+        raise StartError(f"boot did not finish in {timeout_s // 60} min")
 
     def _take(self, lines: list[str], seen: int, base: float) -> int:
         added = False
@@ -1344,6 +1372,7 @@ class Manager:
                 "pid": os.getpid(),
                 "basalt": basalt,
                 "config_rev": self.config_rev,
+                "presets_rev": self.presets_rev,
                 "restarting": self.restarting,
             }
 

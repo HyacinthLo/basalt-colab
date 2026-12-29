@@ -1,0 +1,26 @@
+# Built-in DeepSeek-V4.1-Flash-1214 full-RAM STQ quantization preset (0 SSD spill on Colab G4).
+# Loaded automatically by basalt_colab/presets.py without modifying vm/manifest.json.
+
+[packs."xylolabs-stq-1.75"]
+family = "deepseek41"
+aliases = ["xylolabs_stq_1.75", "xylolabs-1.75", "xylolabs-stq-1.75bpw"]
+url = "https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-1.75bpw.basalt"
+model_alias = "DeepSeek-V4.1-Flash-1214-Xylolabs-STQ-1.75bpw"
+size_gb = 272
+kld = 0.2068
+top1 = 83.25
+estimated_speed_tok_s = 155.0
+boot_eta = "~1.5-2 min"
+boot_timeout_s = 1200
+abliteration_url = "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz"
+abliteration_sha256 = "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4"
+description = "1214 · Xylolabs STQ 1.75bpw (Q8_0 trunk + Q5_K Engram) · 100% VRAM+RAM resident (253 GiB, 0 SSD spill)"
+
+[packs."xylolabs-stq-1.75".ui]
+featured = true
+order = 40
+title = "Balanced STQ"
+code = "Xylolabs STQ-1.75"
+eta = "~90s"
+metric = "Full RAM resident · 272 GB"
+desc = "Q8_0 trunk + Q5_K Engram, 100% VRAM+RAM resident with zero SSD spill."

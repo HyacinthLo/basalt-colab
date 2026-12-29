@@ -39,8 +39,17 @@ from basalt_colab.config import (
 )
 from basalt_colab.console import render_console_html
 from basalt_colab.lifecycle import UPSTREAM_TIMEOUT, Manager, VmState
-from basalt_colab.manifest import Manifest
+from basalt_colab.manifest import Manifest, load_manifest
 from basalt_colab.paths import IS_WIN, Paths
+from basalt_colab.presets import (
+    PresetError,
+    delete_user_pack_preset,
+    family_quants,
+    import_user_preset_toml,
+    load_presets,
+    resolve_user_presets_dir,
+    save_user_pack_preset,
+)
 from basalt_colab.usage import UsageLedger
 
 MAX_BODY = 64 << 20
@@ -594,6 +603,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._ctrl_logs(include_vm=(qs.get("vm") or ["0"])[0] == "1")
         if path == "/_control/config":
             return self._ctrl_config(body)
+        if path == "/_control/presets":
+            return self._ctrl_presets(body)
         if path == "/_control/reload" and body is not None:
             return self._ctrl_reload(body)
         if path in ("/_control/up", "/_control/down", "/_control/restart") and body is not None:
@@ -652,8 +663,11 @@ class Handler(BaseHTTPRequestHandler):
         mgr, paths = self.server.mgr, self.server.paths
         if body is None:
             with mgr.config_lock:
+                fresh_manifest = load_manifest(paths.vm_dir, paths=paths)
+                with mgr.cond:
+                    mgr.manifest = fresh_manifest
                 cur_rev = mgr.sync_config_rev()
-                meta = config_meta()
+                meta = config_meta(manifest=fresh_manifest, paths=paths)
                 try:
                     disk_cfg = load_config(paths, apply_env=False)
                 except (OSError, ConfigError) as e:
@@ -714,9 +728,9 @@ class Handler(BaseHTTPRequestHandler):
                         }
                 if conflict_resp is None:
                     if "toml" in payload:
-                        new_cfg = parse_toml(str(payload["toml"]))
+                        new_cfg = parse_toml(str(payload["toml"]), paths=paths)
                     elif "config" in payload:
-                        new_cfg = Config.from_dict(payload["config"])
+                        new_cfg = Config.from_dict(payload["config"], paths=paths)
                     else:
                         raise ConfigError("expected 'toml' or 'config' in request body")
                     save_config(new_cfg, paths)
@@ -741,6 +755,139 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, ConfigError) as e:
             self.fail(400, str(e), obj=error_obj(400, str(e), "invalid_request_error"))
 
+    def _ctrl_presets(self, body: bytes | None) -> None:
+        mgr, paths = self.server.mgr, self.server.paths
+
+        def refresh_manifest(*, notify: bool = True) -> Manifest:
+            fresh = load_manifest(paths.vm_dir, paths=paths)
+            with mgr.cond:
+                mgr.manifest = fresh
+                if notify:
+                    mgr._bump()
+            return fresh
+
+        if body is None:
+            with mgr.config_lock:
+                fresh = refresh_manifest(notify=False)
+                meta = config_meta(manifest=fresh, paths=paths)
+                errors = list(load_presets(paths).errors)
+            return self.send_json(200, {
+                "presets_dir": str(resolve_user_presets_dir(paths)),
+                "packs": meta.get("packs", []),
+                "errors": errors,
+                "meta": meta,
+            })
+        try:
+            payload = json.loads(body or b"{}")
+            if not isinstance(payload, dict):
+                raise PresetError("request body must be a JSON object")
+            action = str(payload.get("action") or "upsert").strip().lower()
+            affected: list[str] = []
+            reset_cfg: Config | None = None
+            with mgr.config_lock:
+                if action == "upsert":
+                    pack_raw = payload.get("pack")
+                    if not isinstance(pack_raw, dict):
+                        raise PresetError("expected 'pack' object for upsert")
+                    saved = save_user_pack_preset(paths, pack_raw)
+                    affected = [saved.quant]
+                    mgr.logger.log(f"preset saved: {saved.quant} ({saved.source_file})", echo=False)
+                elif action == "import_toml":
+                    toml_text = str(payload.get("toml") or "")
+                    name = str(payload.get("name") or "")
+                    affected = import_user_preset_toml(paths, toml_text, name=name)
+                    mgr.logger.log(f"preset TOML imported: {affected}", echo=False)
+                elif action == "delete":
+                    quant = str(payload.get("quant") or "").strip().lower()
+                    if not quant:
+                        raise PresetError("expected 'quant' id for delete")
+                    cur_bundle = load_presets(paths)
+                    target_preset = cur_bundle.packs.get(quant)
+                    if target_preset is None:
+                        raise PresetError(f"preset {quant!r} not found")
+                    if target_preset.source != "user":
+                        raise PresetError(
+                            f"cannot delete {target_preset.source} preset {quant!r}; only user presets can be deleted"
+                        )
+                    def _fallback_quant_for(model_name: str) -> str:
+                        remaining = [q for q in family_quants(model_name, paths) if q != quant and q != "custom"]
+                        if remaining:
+                            return remaining[0]
+                        raise PresetError(
+                            f"cannot delete active preset {quant!r} for model {model_name!r}: "
+                            "no fallback quant remains; switch model first"
+                        )
+
+                    try:
+                        prev_cfg = load_config(paths, apply_env=False)
+                    except (OSError, ConfigError):
+                        prev_cfg = None
+                    saved_disk_reset = False
+                    if prev_cfg is not None and prev_cfg.basalt.quant == quant:
+                        reset_cfg = prev_cfg.clone()
+                        reset_cfg.basalt.quant = _fallback_quant_for(reset_cfg.basalt.model)
+                        reset_cfg.basalt.pack_url = ""
+                        save_config(reset_cfg, paths)
+                        saved_disk_reset = True
+                    elif mgr.cfg.basalt.quant == quant:
+                        # Validate fallback before deleting the preset when running under BASALT_COLAB_QUANT
+                        _fallback_quant_for(mgr.cfg.basalt.model)
+                    try:
+                        delete_user_pack_preset(paths, quant)
+                    except BaseException:
+                        if saved_disk_reset and prev_cfg is not None:
+                            try:
+                                save_config(prev_cfg, paths)
+                            except OSError:
+                                pass
+                        raise
+                    affected = [quant]
+                    mgr.logger.log(f"preset deleted: {quant}", echo=False)
+                    if reset_cfg is not None:
+                        mgr.reload_config(reset_cfg, prev_cfg=prev_cfg)
+                        self._sync_lock_and_opencode()
+                        mgr.logger.log(
+                            f"preset delete reset active config quant {quant!r} -> {reset_cfg.basalt.quant!r}",
+                            echo=False,
+                        )
+                    elif mgr.cfg.basalt.quant == quant:
+                        # Proxy was launched with BASALT_COLAB_QUANT pointing at the deleted preset
+                        fallback_cfg = mgr.cfg.clone()
+                        fallback_cfg.basalt.quant = _fallback_quant_for(fallback_cfg.basalt.model)
+                        fallback_cfg.basalt.pack_url = ""
+                        mgr.reload_config(fallback_cfg, prev_cfg=mgr.cfg)
+                        self._sync_lock_and_opencode()
+                        reset_cfg = fallback_cfg
+                        mgr.logger.log(
+                            f"preset delete reset in-memory env-override quant {quant!r} -> {fallback_cfg.basalt.quant!r}",
+                            echo=False,
+                        )
+                else:
+                    raise PresetError(f"unknown preset action {action!r} (expected upsert, import_toml, or delete)")
+                fresh = refresh_manifest()
+                reset_happened = action == "delete" and reset_cfg is not None
+                mgr.bump_revisions(config=reset_happened, presets=True)
+                with mgr.cond:
+                    new_cfg_rev = mgr.config_rev
+            meta = config_meta(manifest=fresh, paths=paths)
+            resp_obj: dict[str, Any] = {
+                "ok": True,
+                "action": action,
+                "affected": affected,
+                "presets_dir": str(resolve_user_presets_dir(paths)),
+                "packs": meta.get("packs", []),
+                "errors": list(load_presets(paths).errors),
+                "meta": meta,
+            }
+            if reset_happened and reset_cfg is not None:
+                resp_obj["config_reset"] = True
+                resp_obj["config"] = reset_cfg.to_dict()
+                resp_obj["toml"] = dump_toml(reset_cfg)
+                resp_obj["config_rev"] = new_cfg_rev
+            self.send_json(200, resp_obj)
+        except (ValueError, PresetError, OSError) as e:
+            self.fail(400, str(e), obj=error_obj(400, str(e), "invalid_request_error"))
+
     def _ctrl_reload(self, body: bytes) -> None:
         mgr, paths = self.server.mgr, self.server.paths
         try:
@@ -748,7 +895,7 @@ class Handler(BaseHTTPRequestHandler):
             with mgr.config_lock:
                 new_cfg = load_config(paths, apply_env=False)
                 if isinstance(payload, dict) and payload:
-                    new_cfg = new_cfg.overlay_hot_dict(payload)
+                    new_cfg = new_cfg.overlay_hot_dict(payload, paths=paths)
                 hot, cold = mgr.reload_config(new_cfg)
                 self._sync_lock_and_opencode()
                 mgr.bump_revisions(config=True)

@@ -18,7 +18,7 @@ ms = ms or {}
 vals = {
     "BASALT_REPO": ms.get("basalt_repo") or m.get("basalt_repo", ""),
     "PIN_TAG": ms.get("basalt_ref") or m.get("basalt_ref") or m.get("basalt_tag", ""),
-    "PIN_COMMIT": ms.get("basalt_commit") or m.get("basalt_commit", ""),
+    "PIN_COMMIT": ms["basalt_commit"] if "basalt_commit" in ms else m.get("basalt_commit", ""),
     "BASALT_MODELS": ms.get("basalt_models") or m.get("basalt_models") or "deepseek41,mistral5",
     "ZERO_PATCH": "1" if ms.get("zero_patch") else "0",
     "MANIFEST_PREBUILT_URL": ms["prebuilt_url"] if "prebuilt_url" in ms else m.get("prebuilt_url", ""),

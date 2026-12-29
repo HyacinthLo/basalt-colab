@@ -42,9 +42,10 @@ ms = (m.get("models") or {}).get(fam) if fam != "deepseek41" else None
 packs = m.get("packs") or {}
 pack_info = packs.get(q) or {}
 if ms:
-    pack_url = ms.get("pack_url", "")
-    ablit_url = os.environ.get("ABLIT_URL") or ms.get("abliteration_url", "")
-    ablit_sha = os.environ.get("ABLIT_SHA") or ms.get("abliteration_sha256", "")
+    pack_matches = pack_info if str(pack_info.get("family") or "deepseek41").strip().lower() == fam else {}
+    pack_url = pack_matches.get("url") or ms.get("pack_url", "")
+    ablit_url = os.environ.get("ABLIT_URL") or pack_matches.get("abliteration_url") or ms.get("abliteration_url", "")
+    ablit_sha = os.environ.get("ABLIT_SHA") or pack_matches.get("abliteration_sha256") or ms.get("abliteration_sha256", "")
     prebuilt_url = ms["prebuilt_url"] if "prebuilt_url" in ms else m.get("prebuilt_url", "")
     prebuilt_sha = ms["prebuilt_sha256"] if "prebuilt_sha256" in ms else m.get("prebuilt_sha256", "")
 else:
@@ -201,7 +202,7 @@ EOF
   PID_ABLIT=""
   if [ "$NEED_ABLIT" = 1 ]; then
     { curl -sfL --retry 5 ${HF_HDR:+-H @$HF_HDR} -o /content/patch/abliteration-edit.npz "$ABLIT_URL" \
-      && { [ -z "$ABLIT_SHA" ] || sha256sum /content/patch/abliteration-edit.npz | grep -q "^$ABLIT_SHA"; } \
+      && [ -n "$ABLIT_SHA" ] && sha256sum /content/patch/abliteration-edit.npz | grep -q "^$ABLIT_SHA" \
       && st "abliteration edit fetched" || st "abliteration edit FAILED"; } &
     PID_ABLIT=$!
   fi
@@ -397,8 +398,9 @@ fi
 PID_BUILD=$!
 PID_ABLIT=""
 if [ "$UNCENSOR" = 1 ]; then
-  { curl -sfL --retry 5 ${HF_HDR:+-H @$HF_HDR} -o /content/patch/abliteration-edit.npz "$ABLIT_URL" \
-    && sha256sum /content/patch/abliteration-edit.npz | grep -q "^$ABLIT_SHA" \
+  { [ -n "${ABLIT_SHA:-}" ] \
+    && curl -sfL --retry 5 ${HF_HDR:+-H @$HF_HDR} -o /content/patch/abliteration-edit.npz "$ABLIT_URL" \
+    && sha256sum /content/patch/abliteration-edit.npz | grep -qiE "^${ABLIT_SHA}[[:space:]]" \
     && st "abliteration edit fetched" || st "abliteration edit FAILED"; } &
   PID_ABLIT=$!
 fi

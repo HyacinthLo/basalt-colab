@@ -575,11 +575,15 @@ def missing_vm_files(vm_dir: Path) -> list[str]:
     return sorted(r for r in refs if r not in have and "$" not in r)
 
 
-def build_bundle(paths: Paths, out_path: Path) -> None:
+def build_bundle(paths: Paths, out_path: Path, *, manifest: Any | None = None) -> None:
     """Writes VM tarball with LF line endings and strict 0600 secret permissions."""
-    items: list[tuple[Path | None, str, int, bytes | None]] = [
-        (paths.vm_dir / f, "vm/" + f, 0o644, None) for f in vm_files(paths.vm_dir)
-    ]
+    items: list[tuple[Path | None, str, int, bytes | None]] = []
+    for rel in vm_files(paths.vm_dir):
+        if rel == "manifest.json" and manifest is not None:
+            merged = (json.dumps(manifest.to_vm_manifest_dict(paths.vm_dir), indent=2) + "\n").encode("utf-8")
+            items.append((None, "vm/manifest.json", 0o644, merged))
+        else:
+            items.append((paths.vm_dir / rel, "vm/" + rel, 0o644, None))
     items.append((paths.key_file, "secrets/key", 0o600, None))
     if os.environ.get("HF_TOKEN"):
         hdr = f"Authorization: Bearer {os.environ['HF_TOKEN'].strip()}\n".encode()

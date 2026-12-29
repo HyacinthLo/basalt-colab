@@ -56,10 +56,8 @@ from basalt_colab.colab import (
     vm_logs,
 )
 from basalt_colab.config import (
-    DEEPSEEK_QUANTS,
     DEFAULT_QUANT,
     HOT_FIELDS,
-    MISTRAL5_QUANTS,
     BootOverrides,
     Config,
     ConfigError,
@@ -81,6 +79,7 @@ from basalt_colab.lifecycle import UPSTREAM_TIMEOUT, mmss, run_watchdog, stop_cl
 from basalt_colab.manifest import Manifest, load_manifest
 from basalt_colab.mcp import mcp_doctor_status
 from basalt_colab.paths import IS_WIN, Paths, get_paths, migrate_legacy_state
+from basalt_colab.presets import all_models, family_quants, preset_boot_eta
 from basalt_colab.proxy import serve, write_opencode_config
 from basalt_colab.term import (
     TTY,
@@ -102,8 +101,8 @@ USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash & Mistral 5 Flash
 usage: basalt-colab COMMAND [options]
   up [opts]                            start G4 (~1.5-3 min DS4.1 / ~10-15 min M5F), print endpoints & live status
      -d, --detach, --no-watch          return immediately after G4 is ready (skip watch view)
-     --model M                         deepseek41 (default) | mistral5-flash
-     --quant Q                         stq-1.75 (default) | ud-iq1_m | ud-iq2_xxs | 1017-ud-iq1_m | mxfp4 (mistral5-flash) | custom
+     --model M                         deepseek41 (default) | mistral5-flash | preset model
+     --quant Q                         stq-1.75 (default) | ud-iq1_m | ud-iq2_xxs | 1017-ud-iq1_m | mxfp4 | preset id | custom
      --pack-url URL                    override .basalt URL (required for custom)
      --kv-resident M                   auto (default: host RAM on mistral5-flash) | host | 0 (VRAM)
      --profile P                       exact (default, lossless) | solo (1 slot, 400M res) | balanced (opt-in lossy)
@@ -487,24 +486,30 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
         return None
     print(f"{paint('Configuration', 'bold')}  {paint('Enter keeps the value in brackets', 'dim')}\n")
     new = cfg.clone()
-    new.basalt.model = pick("Model family", "deepseek41 (default) | mistral5-flash", cfg.basalt.model, model_value)
+    new.basalt.model = pick(
+        "Model family",
+        " | ".join(all_models(paths)),
+        cfg.basalt.model,
+        lambda t: model_value(t, paths=paths),
+    )
+    fam_q = family_quants(new.basalt.model, paths)
     if new.basalt.is_mistral5:
-        default_q = cfg.basalt.quant if cfg.basalt.quant in MISTRAL5_QUANTS else "mxfp4"
+        default_q = cfg.basalt.quant if cfg.basalt.quant in fam_q else "mxfp4"
         new.basalt.quant = pick(
             "Quant pack",
-            "mxfp4 (Mistral 5 Flash 422B) | custom",
+            " | ".join(fam_q),
             default_q,
-            lambda t: q if (q := quant_value(t)) in MISTRAL5_QUANTS else None,
+            lambda t: q if (q := quant_value(t, paths=paths)) in fam_q else None,
         )
         if new.basalt.spec == 6 and not cfg.basalt.is_mistral5:
             new.basalt.spec = 4
     else:
-        default_q = cfg.basalt.quant if cfg.basalt.quant in DEEPSEEK_QUANTS else DEFAULT_QUANT
+        default_q = cfg.basalt.quant if cfg.basalt.quant in fam_q else (fam_q[0] if fam_q else DEFAULT_QUANT)
         new.basalt.quant = pick(
             "Quant pack",
-            "stq-1.75 (1214 STQ default) | ud-iq1_m (1214) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom",
+            " | ".join(fam_q),
             default_q,
-            lambda t: q if (q := quant_value(t)) in DEEPSEEK_QUANTS else None,
+            lambda t: q if (q := quant_value(t, paths=paths)) in fam_q else None,
         )
         if new.basalt.spec == 4 and cfg.basalt.is_mistral5:
             new.basalt.spec = 6
@@ -589,7 +594,7 @@ def cmd_up(
 ) -> None:
     ov = overrides or BootOverrides()
     try:
-        want_cfg = ov.apply_to(cfg, manifest=manifest)
+        want_cfg = ov.apply_to(cfg, manifest=manifest, paths=paths)
     except ConfigError as e:
         sys.exit(f"config error: {e}")
     ref_label = want_cfg.basalt.ref or manifest.basalt_tag
@@ -604,15 +609,19 @@ def cmd_up(
     if not held:
         held = ensure_detached_proxy(paths)
     endpoint_path = "/_control/restart" if restart else "/_control/up"
-    eta_hint = (
-        " · ~10-15 minutes (228 GiB vfile stream + abliteration)"
-        if want_cfg.basalt.is_mistral5
-        else (
-            " · ~2.5-3 minutes (prebuilt + streaming Q5_K Engram)"
-            if want_cfg.basalt.effective_quant == "stq-1.75"
-            else " · ~1.5-2 minutes (prebuilt binary)"
+    build_note = "from source" if want_cfg.basalt.ref else "prebuilt binary"
+    if want_cfg.basalt.is_mistral5:
+        eta = preset_boot_eta(want_cfg.basalt.effective_quant, paths) or "~10-15 minutes"
+        eta_hint = (
+            f" · {eta} (228 GiB vfile stream + abliteration)"
+            if not want_cfg.basalt.ref and want_cfg.basalt.effective_quant == "mxfp4"
+            else f" · {eta} ({build_note})"
         )
-    )
+    elif not want_cfg.basalt.ref and want_cfg.basalt.effective_quant == "stq-1.75":
+        eta_hint = " · ~2.5-3 minutes (prebuilt + streaming Q5_K Engram)"
+    else:
+        eta = preset_boot_eta(want_cfg.basalt.quant, paths) or "custom pack"
+        eta_hint = f" · {eta} ({build_note})"
     header = (
         paint("Restarting Colab G4 GPU", "bold")
         if restart
@@ -768,7 +777,7 @@ def cmd_config(paths: Paths, cfg: Config, args: list[str]) -> None:
             sys.exit(f"usage: {cli_name()} config set <key> <value>")
         disk_cfg = load_config(paths, apply_env=False)
         try:
-            updated, canonical, val = set_config_value(disk_cfg, args[1], " ".join(args[2:]))
+            updated, canonical, val = set_config_value(disk_cfg, args[1], " ".join(args[2:]), paths=paths)
             save_config(updated, paths)
         except ConfigError as e:
             sys.exit(f"config error: {e}")
@@ -781,7 +790,7 @@ def cmd_config(paths: Paths, cfg: Config, args: list[str]) -> None:
             sys.exit(f"usage: {cli_name()} config profile <exact|solo|balanced>")
         disk_cfg = load_config(paths, apply_env=False)
         try:
-            disk_cfg.apply_profile(args[1])
+            disk_cfg.apply_profile(args[1], paths=paths)
             save_config(disk_cfg, paths)
         except ConfigError as e:
             sys.exit(f"config error: {e}")
@@ -982,7 +991,7 @@ def cmd_ask(paths: Paths, cfg: Config, words: list[str], opts: dict[str, Any] | 
         line = raw.decode("utf-8", "replace").strip()
         wait = re.match(r": starting gpu vm \((\d+) s\)(?: - (.*))?", line)
         if wait:
-            live.show(mmss(float(wait.group(1))), wait.group(2) or "starting the GPU (~1.5-2 min)")
+            live.show(mmss(float(wait.group(1))), wait.group(2) or f"starting the GPU ({preset_boot_eta(cfg.basalt.quant, paths) or 'booting'})")
         if not line.startswith("data: {"):
             continue
         event = json.loads(line[6:])
@@ -1233,8 +1242,8 @@ def _ask_effort_type(raw: str) -> str:
 
 def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-d", "--detach", "--no-watch", dest="detach", action="store_true", help="return immediately after G4 is ready")
-    p.add_argument("--model", help="deepseek41 (default) | mistral5-flash")
-    p.add_argument("--quant", help="stq-1.75 (1214 STQ default) | ud-iq1_m (1214) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | mxfp4 | custom")
+    p.add_argument("--model", help="deepseek41 (default) | mistral5-flash | preset model")
+    p.add_argument("--quant", help="stq-1.75 (1214 STQ default) | ud-iq1_m (1214) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | mxfp4 | preset id | custom")
     p.add_argument("--pack-url", dest="pack_url", help="override .basalt URL (required for custom)")
     p.add_argument("--kv-resident", dest="kv_resident", help="auto (host RAM on mistral5-flash) | host | 0 (VRAM)")
     p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")
@@ -1359,7 +1368,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     try:
-        manifest = load_manifest(paths.vm_dir)
+        manifest = load_manifest(paths.vm_dir, paths=paths)
         cfg = load_config(paths)
     except (OSError, ConfigError, KeyError, ValueError) as e:
         sys.exit(f"config/manifest error: {e}")
