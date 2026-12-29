@@ -50,6 +50,7 @@ from basalt_colab.diagnostics import (
     BootTrace,
     build_alloc_diag,
     classify_error,
+    preflight_proxy_check_summary,
     should_probe_fast_precondition,
 )
 from basalt_colab.manifest import Manifest
@@ -410,6 +411,7 @@ class Manager:
         self._key_cache: tuple[tuple[int, int], str] = ((0, 0), "")
         self.nodes_rev = 1
         self.restarting = False
+        self.preflight_error: str | None = None
         self._trace: BootTrace = BootTrace()
 
     def _bump(self) -> None:
@@ -476,6 +478,11 @@ class Manager:
             _, cold = diff_hot_cold(running_cfg, pending_cfg)
             return cold
         return []
+
+    def set_preflight_error(self, err: str | None) -> None:
+        with self.cond:
+            self.preflight_error = err
+            self._bump()
 
     def bump_nodes_rev(self) -> None:
         with self.cond:
@@ -635,16 +642,22 @@ class Manager:
             self.fail_msg = ""
         self.steps, self.stop_reason, self.no_tunnel, self.begun = [], None, False, time.time()
         self.explicit_up, self.waiter_lost_at, self.alloc_note = explicit, None, ""
+        self.preflight_error = None
         wgpu, wmin = self._overrides.resolve_wait_gpu(self.cfg)
         try:
             ab = self._overrides.resolve_alloc_backend(self.cfg)
         except ConfigError:
             ab = self.cfg.colab.alloc_backend
+        pn_sum = self.proxy_nodes.summary() if self.proxy_nodes is not None else {}
+        exit_node_id = str(pn_sum.get("id") or "").strip()
+        exit_node = str(pn_sum.get("name") or "direct").strip() if exit_node_id else "direct"
         self._trace = BootTrace(
             attempt=self.attempt,
             alloc_backend=ab,
             wait_gpu=wgpu,
             wait_gpu_min=wmin,
+            exit_node_id=exit_node_id,
+            exit_node=exit_node,
         )
         self._bump()
         threading.Thread(target=self._run_start, args=(self.attempt, new), daemon=True).start()
@@ -1517,6 +1530,7 @@ class Manager:
         cfg_rev = self.sync_config_rev()
         basalt = self.basalt_stats()
         api_key = self._api_key()
+        proxy_summary = self.proxy_nodes.summary() if self.proxy_nodes is not None else None
         with self.cond:
             s = self.sess or {}
             state: str = "ready (tunnel reconnecting)" if self.state is VmState.READY and not self.tunnel_ok else str(self.state)
@@ -1532,6 +1546,12 @@ class Manager:
             pending_basalt = self._pending_basalt
             trace_snap = self._trace.snapshot()
             fail_msg = self.fail_msg
+            pf_err = self.preflight_error
+            if pf_err and preflight_proxy_check_summary(proxy_summary) is None:
+                self.preflight_error = None
+                pf_err = None
+            is_off = self.state is VmState.OFF
+            eff_err = pf_err if (is_off and pf_err) else fail_msg
             is_pre_alloc = self.state is VmState.STARTING and not any(k == "allocated" for k, _, _ in self.steps)
             res: dict[str, Any] = {
                 "state": state,
@@ -1571,30 +1591,40 @@ class Manager:
                 "strict_model": running_cfg.proxy.strict_model,
                 "started": s.get("started"),
                 "stages": s.get("stages"),
-                "last_error": fail_msg or None,
+                "last_error": eff_err or None,
                 "config_rev": cfg_rev,
                 "restarting": self.restarting,
                 "pid": os.getpid(),
                 "basalt": basalt,
-                "proxy_node": self.proxy_nodes.summary() if self.proxy_nodes is not None else None,
+                "proxy_node": proxy_summary,
                 "nodes_rev": self.nodes_rev,
             }
         pending_cold = self._pending_cold_fields(running_cfg, state, pending_basalt)
         res["config_restart_required"] = bool(pending_cold)
         res["pending_cold_fields"] = pending_cold
-        res["alloc_diag"] = build_alloc_diag(trace_snap) if is_pre_alloc else None
-        res["last_error_info"] = (
-            classify_error(
+        res["alloc_diag"] = build_alloc_diag(trace_snap, proxy_summary=proxy_summary) if is_pre_alloc else None
+        if is_off and pf_err:
+            res["last_error_info"] = classify_error(
+                pf_err,
+                None,
+                alloc_backend=running_cfg.colab.alloc_backend,
+                wait_gpu=running_cfg.colab.wait_gpu,
+                wait_gpu_min=running_cfg.colab.wait_gpu_min,
+                proxy_summary=proxy_summary,
+                api_key=api_key,
+            )
+        elif fail_msg:
+            res["last_error_info"] = classify_error(
                 fail_msg,
                 trace_snap,
                 alloc_backend=running_cfg.colab.alloc_backend,
                 wait_gpu=trace_snap.wait_gpu if trace_snap.attempt > 0 else running_cfg.colab.wait_gpu,
                 wait_gpu_min=trace_snap.wait_gpu_min if trace_snap.attempt > 0 else running_cfg.colab.wait_gpu_min,
+                proxy_summary=proxy_summary,
                 api_key=api_key,
             )
-            if fail_msg
-            else None
-        )
+        else:
+            res["last_error_info"] = None
         return res
 
     def usage_summary(self, days: int = 30) -> dict[str, Any]:

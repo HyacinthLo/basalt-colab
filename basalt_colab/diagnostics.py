@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from basalt_colab.colab import redact
+from basalt_colab.proxy_nodes import ProxyNodeManager
 
 # Colab backend holds regional G4 stockout requests ~30-38s before returning 412/503;
 # concurrency/account rejections typically fail in <10s.
@@ -32,16 +33,26 @@ _RATE_LIMIT_RE = re.compile(
     r"HTTP 429|(?<![0-9a-fA-F_])429(?![0-9a-zA-Z_])|RESOURCE_EXHAUSTED|rate.?limit|too many requests",
     re.I,
 )
+_EXPLICIT_AUTH_RE = re.compile(
+    r"not logged in|\boauth\b|unauthenticated|unauthorized|forbidden|"
+    r"HTTP 40[13]|(?<![0-9a-fA-F_])40[13](?![0-9a-zA-Z_])",
+    re.I,
+)
 _AUTH_RE = re.compile(
     r"cannot read your balance|login expired|not logged in|\boauth\b|unauthenticated|unauthorized|forbidden|"
     r"HTTP 40[13]|(?<![0-9a-fA-F_])40[13](?![0-9a-zA-Z_])",
+    re.I,
+)
+_PROXY_NET_RE = re.compile(
+    r"proxy node (?:error|not ready)|proxyerror|tunnel connection failed|unable to connect to proxy|"
+    r"connection refused|socks|readtimeout|name or service not known|failed to establish a new connection",
     re.I,
 )
 _ALLOC_WRAPPER_RE = re.compile(r"^no G4 GPU from Colab(?:\s+MCP)?[^:]*:\s*", re.I)
 _NON_PRECOND_PROBE_GUARD_RE = re.compile(
     r"start cancelled|boot failed on VM:|boot did not finish|tunnel kept failing|VM disappeared|"
     r"CLI takeover check failed|MCP allocation unavailable|MCP allocation rejected|"
-    r"stop in progress|below min_balance|orphan runtime|unexpected runtime",
+    r"stop in progress|below min_balance|orphan runtime|unexpected runtime|^proxy node (?:error|not ready)\b",
     re.I,
 )
 
@@ -63,6 +74,8 @@ class BootTrace:
     active_sessions: list[str] = field(default_factory=list)
     active_sessions_checked: bool = False
     vm_error_lines: list[str] = field(default_factory=list)
+    exit_node_id: str = ""
+    exit_node: str = "direct"
 
     def snapshot(self) -> BootTrace:
         return BootTrace(
@@ -79,6 +92,8 @@ class BootTrace:
             active_sessions=list(self.active_sessions),
             active_sessions_checked=self.active_sessions_checked,
             vm_error_lines=list(self.vm_error_lines),
+            exit_node_id=self.exit_node_id,
+            exit_node=self.exit_node,
         )
 
     def record_alloc_failure(
@@ -117,6 +132,35 @@ class BootTrace:
         if not self.attempt_durations_s:
             return None
         return self.attempt_durations_s[-1]
+
+
+def preflight_proxy_check_summary(summary: dict[str, Any] | None) -> str | None:
+    """Checks an exit proxy summary snapshot before launching G4."""
+    if not summary:
+        return None
+    node_id = str(summary.get("id") or "").strip()
+    name = str(summary.get("name") or node_id or "proxy").strip()
+    err = str(summary.get("error") or "").strip()
+    if err:
+        return f"proxy node error ({name}): {err}"
+    if not node_id:
+        return None
+    if summary.get("core_installing"):
+        return f"proxy node not ready ({name}): proxy core is still installing; please retry in a few seconds"
+    kind = str(summary.get("kind") or "").lower()
+    if kind == "vless" and not summary.get("running"):
+        return (
+            f"proxy node not ready ({name}): local VLESS proxy process is not running; "
+            "re-select the node or switch to direct"
+        )
+    return None
+
+
+def preflight_proxy_check(proxy_nodes: ProxyNodeManager | None) -> str | None:
+    """Checks whether the currently selected exit proxy node is ready before launching G4."""
+    if proxy_nodes is None:
+        return None
+    return preflight_proxy_check_summary(proxy_nodes.summary())
 
 
 def should_probe_fast_precondition(raw_error: str, trace: BootTrace) -> bool:
@@ -165,6 +209,7 @@ def classify_error(
     alloc_backend: str | None = None,
     wait_gpu: bool | None = None,
     wait_gpu_min: float | None = None,
+    proxy_summary: dict[str, Any] | None = None,
     api_key: str = "",
 ) -> dict[str, Any]:
     """Builds a structured, redacted, actionable diagnostic payload for a failed boot."""
@@ -177,6 +222,21 @@ def classify_error(
     eff_backend = t.alloc_backend if alloc_backend is None else alloc_backend
     eff_wait_gpu = t.wait_gpu if wait_gpu is None else wait_gpu
     eff_wait_min = t.wait_gpu_min if wait_gpu_min is None else wait_gpu_min
+
+    p_sum = proxy_summary if isinstance(proxy_summary, dict) else {}
+    cur_node_id = str(p_sum.get("id") or "").strip()
+    cur_node_name = str(p_sum.get("name") or "direct").strip() if cur_node_id else "direct"
+    cur_node_error = redact(str(p_sum.get("error") or "").strip(), api_key)[:160]
+
+    if trace is not None and (trace.attempt > 0 or trace.exit_node_id):
+        exit_node_id = trace.exit_node_id.strip()
+        exit_node = str(trace.exit_node or exit_node_id).strip() if exit_node_id else "direct"
+    else:
+        exit_node_id = cur_node_id
+        exit_node = cur_node_name
+
+    exit_node_error = cur_node_error if (exit_node_id and exit_node_id == cur_node_id) else ""
+    switched_to_direct = bool(exit_node_id and not cur_node_id)
 
     channel = t.channel
     if not channel:
@@ -197,6 +257,9 @@ def classify_error(
 
     if re.search(r"start cancelled", text, re.I):
         kind = "cancelled"
+    elif re.match(r"^proxy node (?:error|not ready)\b", text, re.I):
+        kind = "proxy_node_error"
+        recovery_action = "" if switched_to_direct else "switch_direct"
     elif re.search(r"boot failed on VM:", text, re.I):
         kind = "vm_boot_failed"
         vm_subkind = _classify_vm_subkind(text, t.vm_error_lines)
@@ -220,6 +283,14 @@ def classify_error(
         kind = "rate_limit"
     elif re.search(r"DEADLINE_EXCEEDED", brief, re.I):
         kind = "deadline"
+    elif exit_node_id and _PROXY_NET_RE.search(brief):
+        kind = "proxy_node_error"
+        recovery_action = "" if switched_to_direct else "switch_direct"
+    elif _EXPLICIT_AUTH_RE.search(brief):
+        kind = "auth"
+    elif exit_node_id and re.search(r"cannot read your balance", text, re.I):
+        kind = "proxy_node_error"
+        recovery_action = "" if switched_to_direct else "switch_direct"
     elif _AUTH_RE.search(brief):
         kind = "auth"
     elif _PRECOND_RE.search(brief) or _HTTP_503_RE.search(brief):
@@ -259,6 +330,10 @@ def classify_error(
         "balance_cu": t.balance_cu,
         "wait_gpu": bool(eff_wait_gpu),
         "wait_gpu_min": float(eff_wait_min),
+        "exit_node": exit_node,
+        "exit_node_id": exit_node_id,
+        "exit_node_error": exit_node_error,
+        "switched_to_direct": switched_to_direct,
         "active_sessions": active_sessions,
         "active_sessions_checked": checked_sessions,
         "vm_subkind": vm_subkind,
@@ -267,7 +342,11 @@ def classify_error(
     }
 
 
-def build_alloc_diag(trace: BootTrace) -> dict[str, Any]:
+def build_alloc_diag(
+    trace: BootTrace,
+    *,
+    proxy_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Builds live pre-allocation diagnostic metadata during G4 retry loops."""
     attempts = trace.alloc_attempts
     avg_s = trace.avg_attempt_s
@@ -275,6 +354,14 @@ def build_alloc_diag(trace: BootTrace) -> dict[str, Any]:
     raw_kind = trace.last_attempt_kind
     last_brief = trace.last_attempt_brief
     active_sessions = list(trace.active_sessions)
+
+    if trace.exit_node_id:
+        exit_node_id = trace.exit_node_id.strip()
+        exit_node = str(trace.exit_node or exit_node_id).strip()
+    else:
+        p_sum = proxy_summary if isinstance(proxy_summary, dict) else {}
+        exit_node_id = str(p_sum.get("id") or "").strip()
+        exit_node = str(p_sum.get("name") or "direct").strip() if exit_node_id else "direct"
 
     diag_kind = ""
     if attempts > 0:
@@ -300,5 +387,7 @@ def build_alloc_diag(trace: BootTrace) -> dict[str, Any]:
         "last_attempt_s": last_s,
         "last_kind": diag_kind,
         "balance_cu": trace.balance_cu,
+        "exit_node": exit_node,
+        "exit_node_id": exit_node_id,
         "active_sessions": active_sessions,
     }

@@ -1,10 +1,14 @@
 """Unit tests for pure in-memory failure attribution and pre-allocation diagnostics."""
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -12,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from basalt_colab import colab, config, diagnostics, lifecycle, manifest, paths, usage  # noqa: E402
+from basalt_colab import colab, config, diagnostics, lifecycle, manifest, paths, proxy, usage  # noqa: E402
 from basalt_colab.diagnostics import (  # noqa: E402
     FAST_REJECT_THRESHOLD_S,
     SERVER_HOLD_THRESHOLD_S,
@@ -209,6 +213,157 @@ class DiagnosticsTests(unittest.TestCase):
 
         # Ensure diagnostics module exposes no global mutable cache
         self.assertFalse(hasattr(diagnostics, "_CFG_CACHE"))
+
+    def test_proxy_preflight_and_historical_proxy_failure_attribution(self) -> None:
+        # 1. Preflight detects installing / errored / stopped VLESS core
+        self.assertIsNone(diagnostics.preflight_proxy_check_summary(None))
+        self.assertIsNone(diagnostics.preflight_proxy_check_summary({"id": "", "kind": "direct"}))
+        self.assertIn(
+            "installing",
+            diagnostics.preflight_proxy_check_summary(
+                {"id": "n1", "name": "US-VLESS", "kind": "vless", "core_installing": True, "running": False}
+            )
+            or "",
+        )
+        self.assertIn(
+            "not running",
+            diagnostics.preflight_proxy_check_summary(
+                {"id": "n1", "name": "US-VLESS", "kind": "vless", "core_installing": False, "running": False}
+            )
+            or "",
+        )
+        self.assertIn(
+            "bad port",
+            diagnostics.preflight_proxy_check_summary(
+                {"id": "n1", "name": "US-VLESS", "kind": "vless", "error": "bad port", "running": False}
+            )
+            or "",
+        )
+        self.assertIn(
+            "corrupt proxy_nodes.json",
+            diagnostics.preflight_proxy_check_summary(
+                {"id": "", "name": "Direct (default)", "kind": "direct", "error": "corrupt proxy_nodes.json", "running": False}
+            )
+            or "",
+        )
+
+        # 2. Failed boot via exit proxy is attributed to proxy_node_error (not OAuth expiry)
+        t_proxy = diagnostics.BootTrace(
+            attempt=1,
+            channel="cli",
+            exit_node_id="node-us",
+            exit_node="US East",
+        )
+        active_proxy = {"id": "node-us", "name": "US East", "kind": "vless", "running": True, "error": ""}
+        info_active = diagnostics.classify_error(
+            "the Colab CLI cannot read your balance (login expired?); run: basalt-colab setup",
+            t_proxy,
+            proxy_summary=active_proxy,
+        )
+        self.assertEqual(info_active["kind"], "proxy_node_error")
+        self.assertEqual(info_active["recovery_action"], "switch_direct")
+        self.assertEqual(info_active["exit_node_id"], "node-us")
+        self.assertFalse(info_active["switched_to_direct"])
+
+        # 3. Switching back to direct preserves historical proxy attribution and clears switch_direct CTA
+        direct_proxy = {"id": "", "name": "Direct (default)", "kind": "direct", "running": True, "error": ""}
+        info_switched = diagnostics.classify_error(
+            "the Colab CLI cannot read your balance (login expired?); run: basalt-colab setup",
+            t_proxy,
+            proxy_summary=direct_proxy,
+        )
+        self.assertEqual(info_switched["kind"], "proxy_node_error")
+        self.assertEqual(info_switched["recovery_action"], "")
+        self.assertTrue(info_switched["switched_to_direct"])
+        self.assertEqual(info_switched["exit_node"], "US East")
+
+        # 3b. Explicit HTTP 401/403 Unauthorized while an exit node is active must still classify as auth (not proxy)
+        info_401 = diagnostics.classify_error(
+            "cannot read your balance: HTTP 401 Unauthorized",
+            t_proxy,
+            proxy_summary=active_proxy,
+        )
+        self.assertEqual(info_401["kind"], "auth")
+        self.assertEqual(info_401["recovery_action"], "")
+
+        # 4. Restart preflight failure preserves a running G4 VM instead of stopping it
+        with tempfile.TemporaryDirectory() as td:
+            p = paths.get_paths(home_override=td, vm_override=ROOT / "basalt_colab" / "vm")
+            p.ensure_dirs()
+            p.key_file.write_text("sk-ds41-diagtest\n", encoding="utf-8")
+            man = manifest.load_manifest(p.vm_dir)
+            cfg = config.Config()
+            config.save_config(cfg, p)
+
+            class _BrokenProxyNodes:
+                def summary(self) -> dict[str, object]:
+                    return {
+                        "id": "node-bad",
+                        "name": "Broken VLESS",
+                        "kind": "vless",
+                        "running": False,
+                        "core_installing": False,
+                        "error": "",
+                    }
+
+            srv = proxy.ProxyServer(("127.0.0.1", 0), proxy.Handler)
+            srv.paths = p
+            srv.proxy_nodes = _BrokenProxyNodes()  # type: ignore[assignment]
+            srv.mgr = lifecycle.Manager(
+                p,
+                cfg,
+                man,
+                usage.UsageLedger(p.usage_file),
+                colab.Logger(p, echo=False),
+                proxy_nodes=srv.proxy_nodes,
+            )
+            port = srv.server_port
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            try:
+                hdrs = {"Authorization": "Bearer sk-ds41-diagtest", "Content-Type": "application/json"}
+                with srv.mgr.cond:
+                    srv.mgr.state = lifecycle.VmState.READY
+                    srv.mgr.tunnel_ok = True
+                req_r = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/_control/restart",
+                    data=b"{}",
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_r, timeout=5) as resp_r:
+                    out_r = resp_r.read().decode("utf-8")
+                self.assertIn("FAILED proxy node not ready", out_r)
+                # Running G4 VM must stay READY!
+                self.assertIs(srv.mgr.state, lifecycle.VmState.READY)
+
+                # When OFF, /_control/up records preflight_error and /_control/status classifies it
+                with srv.mgr.cond:
+                    srv.mgr.state = lifecycle.VmState.OFF
+                    srv.mgr.tunnel_ok = False
+                req_u = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/_control/up",
+                    data=b"{}",
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_u, timeout=5) as resp_u:
+                    out_u = resp_u.read().decode("utf-8")
+                self.assertIn("FAILED proxy node not ready", out_u)
+
+                req_s = urllib.request.Request(f"http://127.0.0.1:{port}/_control/status", headers=hdrs)
+                with urllib.request.urlopen(req_s, timeout=5) as resp_s:
+                    st = json.loads(resp_s.read().decode("utf-8"))
+                self.assertEqual(st["last_error_info"]["kind"], "proxy_node_error")
+                self.assertEqual(st["last_error_info"]["recovery_action"], "switch_direct")
+            finally:
+                srv.mgr.closing = True
+                with srv.mgr.cond:
+                    srv.mgr._bump()
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=2)
+                time.sleep(0.01)
 
 
 if __name__ == "__main__":

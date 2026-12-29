@@ -38,6 +38,7 @@ from basalt_colab.config import (
     save_config,
 )
 from basalt_colab.console import render_console_html
+from basalt_colab.diagnostics import preflight_proxy_check, preflight_proxy_check_summary
 from basalt_colab.lifecycle import UPSTREAM_TIMEOUT, Manager, VmState
 from basalt_colab.manifest import Manifest
 from basalt_colab.paths import IS_WIN, Paths, atomic_write_text
@@ -765,6 +766,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ProxyNodeError("request body must be a JSON object")
             action = str(payload.get("action") or "").strip().lower()
+            prev_active_id = str(pn.summary().get("id") or "")
             if action == "add":
                 uri = str(payload.get("uri") or "")
                 name = str(payload.get("name") or "")
@@ -790,6 +792,11 @@ class Handler(BaseHTTPRequestHandler):
                     f"unknown node action {action!r} "
                     "(expected add, select, rename, delete, test, or install_core)"
                 )
+            if action in ("select", "add", "delete", "install_core"):
+                new_sum = pn.summary()
+                new_active_id = str(new_sum.get("id") or "")
+                if new_active_id != prev_active_id or preflight_proxy_check_summary(new_sum) is None:
+                    mgr.set_preflight_error(None)
             mgr.bump_nodes_rev()
             res["ok"] = True
             self.send_json(200, res)
@@ -840,6 +847,16 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b"0\r\n\r\n")
                     return
                 held_restart = True
+                pf_err_r = preflight_proxy_check(self.server.proxy_nodes)
+                if pf_err_r:
+                    safe_pf_r = mgr.redact_text(pf_err_r)
+                    with mgr.cond:
+                        if mgr.state is VmState.OFF:
+                            mgr.preflight_error = safe_pf_r
+                            mgr._bump()
+                    say(f"FAILED {safe_pf_r}")
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
                 if mgr.state is not VmState.OFF or paths.session_file.exists():
                     mgr.pop_last_stopped()
                     mgr.request_stop("restart")
@@ -868,7 +885,25 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b"0\r\n\r\n")
                     return
                 if_off = bool(opts.get("if_off")) and not held_restart
+                pf_err = preflight_proxy_check(self.server.proxy_nodes)
                 with mgr.cond:
+                    if not held_restart and mgr.restarting:
+                        say("ALREADY_RESTARTING")
+                        self.wfile.write(b"0\r\n\r\n")
+                        return
+                    if if_off and mgr.state is not VmState.OFF:
+                        say(f"ALREADY_ACTIVE {mgr.state}")
+                        self.wfile.write(b"0\r\n\r\n")
+                        return
+                    if mgr.state is VmState.OFF and pf_err:
+                        safe_pf = mgr.redact_text(pf_err)
+                        mgr.preflight_error = safe_pf
+                        mgr._bump()
+                        say(f"FAILED {safe_pf}")
+                        self.wfile.write(b"0\r\n\r\n")
+                        return
+                    if mgr.state is VmState.OFF:
+                        mgr.preflight_error = None
                     joined = mgr.state is VmState.STARTING
                     t0, sent = (mgr.begun if joined else time.time()), [0 if joined else len(mgr.steps)]
 
@@ -946,7 +981,7 @@ def serve(paths: Paths, cfg: Config, manifest: Manifest, detached: bool = False)
     srv.paths = paths
     srv.proxy_nodes = proxy_nodes
     srv.mgr = Manager(paths, cfg, manifest, ledger, logger, proxy_nodes=proxy_nodes)
-    proxy_nodes.set_on_change(lambda: srv.mgr.bump_revisions(nodes=True))
+    proxy_nodes.set_on_change(srv.mgr.bump_nodes_rev)
     proxy_nodes.startup()
     for sig in ("SIGTERM", "SIGBREAK", "SIGHUP"):
         if hasattr(signal, sig):
