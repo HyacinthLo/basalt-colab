@@ -1289,8 +1289,9 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(meta["model_kvs"]["mistral5-flash"], ["fp8", "int8"])
         self.assertEqual(meta["kv_residents"], list(config.VALID_KV_RESIDENTS))
         html = console.render_console_html()
-        self.assertIn(b'id="qModel"', html)
-        self.assertIn(b"onQuickModelChange", html)
+        self.assertIn(b"fModelFamily", html)
+        self.assertIn(b"ovModelFamily", html)
+        self.assertIn(b"mistral5-flash", html)
 
     def test_mistral5_abliteration_bf16_mxfp8_and_split_vfile(self) -> None:
         import math

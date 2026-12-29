@@ -13,6 +13,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  frontend-build:
+    name: Frontend Typecheck & Build Parity (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install, typecheck & build single-file console
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - name: Verify checked-in console.html matches frontend source
+        run: git diff --ignore-cr-at-eol --exit-code basalt_colab/web/console.html
+
   static-checks:
     name: Static Checks, C & Shell (Ubuntu)
     runs-on: ubuntu-latest
