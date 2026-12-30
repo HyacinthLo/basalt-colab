@@ -1,5 +1,12 @@
 """Fake colab CLI for offline tests: sessions live under FAKE_COLAB_DIR, exec runs the shipped code against a stand-in /content."""
-import json, os, re, shutil, signal, subprocess, sys, time
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
 
 D = os.environ['FAKE_COLAB_DIR']
 TESTS = os.path.dirname(os.path.abspath(__file__))
@@ -21,7 +28,7 @@ def sessions():
 
 
 def save(s):
-    tmp = '%s.%d' % (SESS, os.getpid())
+    tmp = f'{SESS}.{os.getpid()}'
     with open(tmp, 'w') as f:
         json.dump(s, f)
     os.replace(tmp, SESS)
@@ -33,9 +40,9 @@ def vm(name):
 
 def rewrite(cmd, name):
     """Maps VM paths into the fake VM dir and swaps boot.sh for a harmless stand-in; refuses anything else heavy."""
-    cmd = cmd.replace('bash vm/boot.sh', '%s %s' % (sys.executable, os.path.join(TESTS, 'fake_boot.py')))
+    cmd = cmd.replace('bash vm/boot.sh', '{} {}'.format(sys.executable, os.path.join(TESTS, 'fake_boot.py')))
     cmd = cmd.replace('/content', os.path.join(vm(name), 'content')).replace('/root/', os.path.join(vm(name), 'root') + '/')
-    if any(re.search(r'(^|[\s;&(])%s\b' % w, cmd) for w in REFUSE):
+    if any(re.search(rf'(^|[\s;&(]){w}\b', cmd) for w in REFUSE):
         raise SystemExit('fake colab refuses to run: ' + cmd)
     return cmd
 
@@ -58,21 +65,24 @@ def main():
     pos = [x for i, x in enumerate(rest) if not x.startswith('-') and (i == 0 or rest[i - 1] not in ('-s', '-i', '--timeout', '--gpu'))]
     s = sessions()
     if cmd == 'version':
-        print('Version: %s' % os.environ.get('FAKE_COLAB_VERSION', '0.8.1'))
+        print('Version: {}'.format(os.environ.get('FAKE_COLAB_VERSION', '0.8.1')))
     elif cmd == 'usage':
         if os.environ.get('FAKE_USAGE_FAIL'):
             print('[colab] Warning: failed to fetch compute-unit info: 401', file=sys.stderr)
             return 1
-        print('Current balance: %s compute units\nUsage rate: %.2f/hr\nActive assignments: %d'
-              % (os.environ.get('FAKE_BALANCE', '300.00'), 12.35 * len(s), len(s)))
+        print(
+            f"Current balance: {os.environ.get('FAKE_BALANCE', '300.00')} compute units\n"
+            f"Usage rate: {12.35 * len(s):.2f}/hr\n"
+            f"Active assignments: {len(s)}"
+        )
     elif cmd == 'sessions':
         if not s:
             print('[colab] No active sessions found on server.')
         for n in s:
-            print('[%s] fake-endpoint-%s | Hardware: NVIDIA G4 | Shape: Standard | Variant: GPU' % (n, n))
+            print(f'[{n}] fake-endpoint-{n} | Hardware: NVIDIA G4 | Shape: Standard | Variant: GPU')
     elif cmd == 'new':
         if name in s:
-            print('[colab] Session %s already exists.' % name)
+            print(f'[colab] Session {name} already exists.')
             return 1
         fail_n = int(os.environ.get('FAKE_ALLOC_FAILS', '0') or '0')
         if fail_n > 0:
@@ -86,18 +96,18 @@ def main():
         os.makedirs(os.path.join(vm(name), 'root'), exist_ok=True)
         s[name] = {'created': time.time(), 'gpu': rest[rest.index('--gpu') + 1] if '--gpu' in rest else None}
         save(s)
-        print("[colab] Creating session '%s'...\n[colab] Session READY." % name)
+        print(f"[colab] Creating session '{name}'...\n[colab] Session READY.")
     elif cmd == 'upload':
         if name not in s:
-            print("[colab] Session '%s' not found." % name)
+            print(f"[colab] Session '{name}' not found.")
             return 1
         dest = rewrite(pos[1], name)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         shutil.copyfile(pos[0], dest)
-        print("[colab] Uploaded '%s' to '%s'" % (pos[0], pos[1]))
+        print(f"[colab] Uploaded '{pos[0]}' to '{pos[1]}'")
     elif cmd == 'exec':
         if name not in s:
-            print("[colab] Session '%s' not found." % name)
+            print(f"[colab] Session '{name}' not found.")
             return 1
         code = sys.stdin.read()
         real = subprocess.run
@@ -105,21 +115,21 @@ def main():
         exec(compile(code, '<colab exec>', 'exec'), {'__name__': '__main__'})
     elif cmd == 'stop':
         if name not in s:
-            print("[colab] Session '%s' not found." % name)
+            print(f"[colab] Session '{name}' not found.")
             return 0
         kill_vm(name)
         del s[name]
         save(s)
-        print("[colab] Stopping session '%s'..." % name)
+        print(f"[colab] Stopping session '{name}'...")
     elif cmd == 'ssh' and '--proxy-mode' in rest:
         if name not in s:
             note('violations.log', {'what': 'proxy-mode for a missing session would auto-create it', 'name': name})
-            print("[colab] Creating runtime '%s'..." % name, file=sys.stderr, flush=True)
+            print(f"[colab] Creating runtime '{name}'...", file=sys.stderr, flush=True)
             return 1
         while name in sessions():
             time.sleep(0.2)
     else:
-        print('fake colab: unsupported %s' % a, file=sys.stderr)
+        print(f'fake colab: unsupported {a}', file=sys.stderr)
         return 2
     return 0
 

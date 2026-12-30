@@ -1,5 +1,10 @@
 """Stand-in for vm/boot.sh: validates bundle, writes timeline, runs mock_basalt.py and real vm/gate.py."""
-import json, os, subprocess, sys, time, urllib.request
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
 
 C = os.getcwd()
 R, V = os.path.join(C, "res"), os.path.join(C, "vm")
@@ -11,7 +16,7 @@ BOOT_S = float(os.environ.get("FAKE_BOOT_S", "2"))
 
 def st(msg):
     with open(os.path.join(R, "timeline.txt"), "a") as f:
-        f.write("%ds %s %s\n" % (time.time() - T0, time.strftime("%H:%M:%S"), msg))
+        f.write(f"{int(time.time() - T0)}s {time.strftime('%H:%M:%S')} {msg}\n")
 
 
 def main():
@@ -41,7 +46,7 @@ def main():
     }
     with open(os.path.join(R, "boot_check.json"), "w") as f:
         json.dump(check, f)
-    st("boot start engine=basalt model=%s ref=%s mode=%s" % (env.get("MODEL_ALIAS", "DeepSeek-V4.1-Flash-1214-STQ-1.75"), env.get("BASALT_REF", "pinned"), MODE))
+    st("boot start engine=basalt model={} ref={} mode={}".format(env.get("MODEL_ALIAS", "DeepSeek-V4.1-Flash-1214-STQ-1.75"), env.get("BASALT_REF", "pinned"), MODE))
     time.sleep(BOOT_S / 2)
     if MODE == "fail":
         st("backbone FAILED")
@@ -66,7 +71,7 @@ def main():
     st("server started")
     for _ in range(100):
         try:
-            with urllib.request.urlopen("http://127.0.0.1:%s/health" % port, timeout=2) as r:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
                 if r.status == 200:
                     st("basalt http ready")
                     break

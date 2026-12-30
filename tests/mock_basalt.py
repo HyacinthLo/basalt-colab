@@ -1,5 +1,8 @@
 """Mock Basalt v0.12.0 HTTP server for offline tests: /, /health, /status, /metrics, /v1/*, /apply-template."""
-import json, os, sys, time
+import json
+import os
+import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT, DELAY = int(sys.argv[1]), float(sys.argv[2])

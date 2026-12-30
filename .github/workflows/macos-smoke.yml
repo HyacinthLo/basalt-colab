@@ -28,7 +28,15 @@ jobs:
         shell: python
         run: |
           import pathlib, subprocess, sys, tempfile, zipfile
+          from basalt_colab.colab import missing_vm_files, vm_files
 
+          vm_dir = pathlib.Path("basalt_colab/vm")
+          assert not missing_vm_files(vm_dir), f"missing VM assets: {missing_vm_files(vm_dir)}"
+          required_assets = [
+              *(f"basalt_colab/vm/{name}" for name in vm_files(vm_dir)),
+              "basalt_colab/web/console.html",
+              "basalt_colab/keyring_shim/basalt_colab_keyring.py",
+          ]
           with tempfile.TemporaryDirectory(prefix="bcolab-wheel-") as td:
               subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", td, "."], check=True)
               wheels = sorted(pathlib.Path(td).glob("*.whl"))
@@ -37,14 +45,14 @@ jobs:
 
               with zipfile.ZipFile(whl) as zf:
                   names = set(zf.namelist())
-                  assert "basalt_colab/vm/manifest.json" in names
-                  assert "basalt_colab/web/console.html" in names
+                  missing = [p for p in required_assets if p not in names]
+                  assert not missing, f"wheel missing packaged assets: {missing}"
                   meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
                   req_lines = [ln for ln in zf.read(meta_name).decode("utf-8").splitlines() if ln.startswith("Requires-Dist:")]
                   assert not req_lines, f"expected zero runtime dependencies, found: {req_lines}"
 
               subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", str(whl)], check=True)
-              print(f"Verified & installed {whl.name} on macOS")
+              print(f"Verified & installed {whl.name} on macOS ({len(names)} entries, 0 runtime deps)")
       - name: Compile check
         run: python -m compileall -q basalt_colab tests
       - name: Run cross-platform test suite

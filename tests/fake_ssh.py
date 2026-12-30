@@ -1,5 +1,12 @@
 """Fake ssh for offline tests: validates the options, runs the ProxyCommand like ssh does and forwards -L to FAKE_VM_PORT."""
-import json, os, signal, socket, subprocess, sys, threading, time
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
 
 D = os.environ['FAKE_COLAB_DIR']
 VM_PORT = int(os.environ['FAKE_VM_PORT'])
@@ -49,7 +56,7 @@ def main():
     bad = [k for k, v in need.items() if opts.get(k) != v] + [k for k in ('ProxyCommand', '-L', '-i', 'host') if k not in opts]
     lhost, lport, rhost, rport = opts.get('-L', ':::').split(':')
     if bad or rhost != '127.0.0.1' or rport != '18080':
-        print('fake ssh: bad options %s' % bad, file=sys.stderr)
+        print(f'fake ssh: bad options {bad}', file=sys.stderr)
         return 255
     proxy = subprocess.Popen(['/bin/sh', '-c', 'exec ' + opts['ProxyCommand'].replace('%%', '%')], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE)
@@ -62,7 +69,7 @@ def main():
     try:
         srv.bind((lhost, int(lport)))
     except OSError as e:
-        print('bind [%s]:%s: %s' % (lhost, lport, e), file=sys.stderr)
+        print(f'bind [{lhost}]:{lport}: {e}', file=sys.stderr)
         proxy.kill()
         return 255
     srv.listen(16)

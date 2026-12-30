@@ -25,8 +25,7 @@ jobs:
       - name: Static analysis (pinned ruff & mypy)
         run: |
           python -m pip install --quiet "ruff==0.17.8" "mypy==2.5.0"
-          ruff check basalt_colab
-          ruff check --no-respect-gitignore --select F,B tests
+          ruff check basalt_colab tests
           mypy basalt_colab
       - name: C strict compile check (VM native helpers)
         run: |
@@ -81,22 +80,12 @@ jobs:
         shell: python
         run: |
           import pathlib, subprocess, sys, tempfile, zipfile
+          from basalt_colab.colab import missing_vm_files, vm_files
 
+          vm_dir = pathlib.Path("basalt_colab/vm")
+          assert not missing_vm_files(vm_dir), f"missing VM assets: {missing_vm_files(vm_dir)}"
           required_assets = [
-              "basalt_colab/vm/manifest.json",
-              "basalt_colab/vm/_basalt_pack.py",
-              "basalt_colab/vm/boot.sh",
-              "basalt_colab/vm/build.sh",
-              "basalt_colab/vm/serve.sh",
-              "basalt_colab/vm/patch_basalt.py",
-              "basalt_colab/vm/basalt_jobs.py",
-              "basalt_colab/vm/stage_flash.py",
-              "basalt_colab/vm/abliterate_basalt.py",
-              "basalt_colab/vm/abliterate.c",
-              "basalt_colab/vm/basalt_vfile.c",
-              "basalt_colab/vm/engram_transcode.c",
-              "basalt_colab/vm/pfetch.py",
-              "basalt_colab/vm/gate.py",
+              *(f"basalt_colab/vm/{name}" for name in vm_files(vm_dir)),
               "basalt_colab/web/console.html",
               "basalt_colab/keyring_shim/basalt_colab_keyring.py",
           ]

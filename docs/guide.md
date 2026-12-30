@@ -72,8 +72,6 @@ basalt-colab ask --hide-think --system "Be brief." "Compare FP8 vs FP16 KV."
 | State & secrets (`0600`) | `~/.local/state/basalt-colab/` | `%LOCALAPPDATA%\basalt-colab\` |
 | Override both | `BASALT_COLAB_HOME=/custom/dir` | `$env:BASALT_COLAB_HOME = "C:\custom\dir"` |
 
-On first `setup` or `up`, legacy `./state/api_key` and `./state/id_ed25519` from older `deepseek-colab` checkouts are migrated automatically.
-
 ### Common Commands
 
 ```bash
@@ -101,11 +99,11 @@ basalt-colab restart                      # apply cold engine changes cleanly
 ### High-Value Tuning Notes
 
 - **Model & Quantization (`basalt.model`, `basalt.quant`):**
-  - `deepseek41` *(default)*: `stq-1.75` *(default)* runs **florian862-art STQ-Trellis 1.75 bpw v2** (`1214`, `0.0735` KLD / `93.1%` Top-1, single-source streaming `Q6_K→Q5_K` `125.9 GiB` 100% RAM Engram, `168s` boot, `4,829 tok/s` cold prefill, `148–183 tok/s` decode, 0 SSD I/O); `ud-iq1_m` (`1214` 1-bit `ram+ram`, fast `88s` boot, `168–208 tok/s`), `ud-iq2_xxs` (1017 2-bit), `1017-ud-iq1_m` (legacy 1017 1-bit), and `custom` (`--pack-url`) remain available and automatically match the right checkpoint abliteration edit.
+  - `deepseek41` *(default)*: `stq-1.75` *(default)* runs **florian862-art STQ-Trellis 1.75 bpw v2** (`1214`, `0.0735` KLD / `93.1%` Top-1, single-source streaming `Q6_K→Q5_K` `125.9 GiB` 100% RAM Engram, `168s` boot, `4,829 tok/s` cold prefill, `148–183 tok/s` decode, 0 SSD I/O); `ud-iq1_m` (`1214` 1-bit `ram+ram`, fast `88s` boot, `168–208 tok/s`) and `custom` (`--pack-url`) are also supported.
   - `mistral5-flash`: runs **Mistral 5 Flash 422B MXFP4** (`mxfp4` default, or `custom` via `--pack-url`) via `basalt-colab up --model mistral5-flash` or the Web Console model switcher.
 - **Context & KV Residency (`basalt.max_context`, `basalt.kv`, `basalt.kv_resident`):** Accepts `4096..1048576` (or `32K`..`1M`). DeepSeek-V4.1 uses elastic `fp8`/`fp16` KV in VRAM (`0.97 GiB @ 1M`). Mistral 5 Flash accepts `fp8`/`int8` KV and defaults `basalt.kv_resident = "auto"` to **Host RAM KV** (`--kv-resident host`), keeping long contexts in pinned host RAM so VRAM stays dedicated to hot experts (set `--kv-resident 0` or `kv_resident = "0"` to keep KV in VRAM).
 - **Reasoning effort (`basalt.effort`):** Accepts `low`, `high` (default), `max`, or `1..100` in `config.toml` (use `basalt-colab ask --no-think` or `--effort none` to disable reasoning per call).
-- **Abliteration (`basalt.uncensor`, `basalt.uncensor_scale`):** Enabled by default (`1.0`) for both models (`0.0` or `uncensor = false` disables refusal removal; `1.15–1.25` is stronger). Automatically matches the active model/checkpoint (`DS4.1 1214`: 80/80 tensors, KL `0.052`; `DS4.1 1017`: 62/62 tensors, KL `0.067`; `Mistral 5 Flash`: 64/64 `MXFP8`+`BF16` tensors, KL `0.015`).
+- **Abliteration (`basalt.uncensor`, `basalt.uncensor_scale`):** Enabled by default (`1.0`) for both models (`0.0` or `uncensor = false` disables refusal removal; `1.15–1.25` is stronger). Automatically matches the active model (`DS4.1 1214`: 80/80 tensors, KL `0.052`; `Mistral 5 Flash`: 64/64 `MXFP8`+`BF16` tensors, KL `0.015`).
 - **Sampling (`[basalt.sampling]`):** Optional engine defaults for `temperature`, `top_p`, `top_k`, `min_p`, and `presence_penalty`.
 
 ---

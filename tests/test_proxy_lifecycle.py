@@ -100,8 +100,8 @@ class Resp:
         self.status, self.t0, self.t_headers, self.chunks, self.headers = status, t0, t_headers, chunks, headers
         self.raw = b"".join(c for _, c in chunks)
         self.lines = self.raw.decode("utf-8", "replace").split("\n")
-        self.comments = [l for l in self.lines if l.startswith(":")]
-        self.data = [l[6:] for l in self.lines if l.startswith("data: ")]
+        self.comments = [ln for ln in self.lines if ln.startswith(":")]
+        self.data = [ln[6:] for ln in self.lines if ln.startswith("data: ")]
 
     def content(self) -> str:
         if not self.data:
@@ -239,7 +239,7 @@ class Case:
         p = os.path.join(self.fake, f)
         if not os.path.exists(p):
             return []
-        return [json.loads(l) for l in read(p).splitlines() if l.strip()]
+        return [json.loads(ln) for ln in read(p).splitlines() if ln.strip()]
 
     def calls(self, cmd: str | None = None) -> list[list[str]]:
         return [c["argv"] for c in self.lines("calls.log") if cmd is None or c["argv"][0] == cmd]
@@ -352,7 +352,7 @@ class ProxyLifecycleTests(unittest.TestCase):
         self.assertIn("config.toml", c.cli("config", "path").stdout)
         r_ask_off = c.cli("ask", "hello")
         self.assertNotEqual(r_ask_off.returncode, 0)
-        r_typo = c.cli("up", "--qunat", "ud-iq2_xxs")
+        r_typo = c.cli("up", "--qunat", "ud-iq1_m")
         self.assertEqual(r_typo.returncode, 2)
         self.assertEqual(c.calls("new"), [])
 
@@ -488,7 +488,7 @@ class ProxyLifecycleTests(unittest.TestCase):
         self.assertEqual(r_down.returncode, 0, r_down.stdout + r_down.stderr)
         c.wait(lambda: not procs_with(c.dir, "--detached"), 10)
         c.assert_all_stopped(self)
-        usage_lines = [json.loads(l) for l in read(os.path.join(c.state, "usage.jsonl")).splitlines() if l.strip()]
+        usage_lines = [json.loads(ln) for ln in read(os.path.join(c.state, "usage.jsonl")).splitlines() if ln.strip()]
         self.assertEqual(len(usage_lines), 2)
         self.assertEqual([u["reason"] for u in usage_lines], ["restart", "down"])
 
