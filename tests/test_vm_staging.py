@@ -945,6 +945,356 @@ class VmStagingTests(unittest.TestCase):
         finally:
             sys.path.remove(str(self.p.vm_dir))
 
+    def test_pfetch_c_keepalive_transcode_and_403_refresh(self) -> None:
+        if not (sys.platform.startswith("linux") and shutil.which("gcc")):
+            return
+        import ctypes
+        import hashlib
+        import http.server
+        import random
+        import threading
+
+        try:
+            ctypes.CDLL("libcurl.so.4")
+        except OSError:
+            return
+
+        pf_bin = self.tmp / "pfetch_c"
+        et_bin = self.tmp / "engram_transcode"
+        for cmd in (
+            ["gcc", "-O2", "-Wall", "-Wextra", "-Werror",
+             str(self.p.vm_dir / "pfetch_c.c"), "-ldl", "-lpthread", "-lm", "-o", str(pf_bin)],
+            ["gcc", "-O2", "-Wall", "-Wextra", "-Werror",
+             str(self.p.vm_dir / "engram_transcode.c"), "-lm", "-o", str(et_bin)],
+        ):
+            r_cc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+
+        # Build synthetic Q6_K rows (32 distinct rows repeated 200x = 6,400 rows ~1.34 MiB > 1 MiB chunk)
+        rng = random.Random(1337)
+        base_rows = bytearray(b"\x00" * 210)
+        for r_idx in range(1, 32):
+            ql = bytes(rng.randrange(256) for _ in range(128))
+            qh = bytes(rng.randrange(256) for _ in range(64))
+            sc_bytes = struct.pack("<16b", *(rng.randint(-40, 40) for _ in range(16)))
+            d_bytes = struct.pack("<e", 0.003 * (1 + (r_idx % 4)))
+            base_rows.extend(ql + qh + sc_bytes + d_bytes)
+        q6_blob = bytes(base_rows) * 200
+        raw_blob = b"\x5A" * 4096 + q6_blob
+
+        cdn_auth_seen: list[str | None] = []
+        origin_auth_seen: list[str | None] = []
+        gen_counter = [0]
+        fail_first_v1 = [True]
+
+        class _CdnHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                cdn_auth_seen.append(self.headers.get("Authorization"))
+                if self.path == "/v1" and self.headers.get("Range") != "bytes=0-0" and fail_first_v1[0]:
+                    fail_first_v1[0] = False
+                    body = b"expired presigned url"
+                    self.send_response(403)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                m_rng = re.match(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+                if not m_rng:
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                a, b = int(m_rng.group(1)), int(m_rng.group(2))
+                chunk = raw_blob[a:b + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {a}-{b}/{len(raw_blob)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        cdn_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CdnHandler)
+        cdn_port = cdn_srv.server_address[1]
+
+        class _OriginHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                origin_auth_seen.append(self.headers.get("Authorization"))
+                gen_counter[0] += 1
+                ver = "v1" if gen_counter[0] == 1 else "v2"
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{cdn_port}/{ver}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        orig_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OriginHandler)
+        orig_port = orig_srv.server_address[1]
+        threading.Thread(target=cdn_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=orig_srv.serve_forever, daemon=True).start()
+        try:
+            hdr_f = self.tmp / "hf_hdr"
+            hdr_f.write_text("Authorization: Bearer hf_pfetch_c_secret\n", encoding="utf-8")
+            env_c = dict(os.environ, PFETCH_C_BIN=str(pf_bin))
+
+            # 1. Raw multi-chunk download through pfetch.py -> pfetch_c with 302 auth strip + 403 refresh
+            raw_out = self.tmp / "raw_out.bin"
+            raw_log = self.tmp / "raw.log"
+            raw_jobs = self.tmp / "raw_jobs.json"
+            raw_jobs.write_text(json.dumps([{
+                "url": f"http://127.0.0.1:{orig_port}/pack.basalt",
+                "hdr": str(hdr_f),
+                "dest": str(raw_out),
+                "dest_size": len(raw_blob),
+                "src_off": 0,
+                "dest_off": 0,
+                "size": len(raw_blob),
+            }]), encoding="utf-8")
+            r_raw = subprocess.run(
+                [sys.executable, str(self.p.vm_dir / "pfetch.py"), str(raw_jobs),
+                 "--workers", "4", "--chunk-mb", "1", "--tag", "test-raw-c", "--log", str(raw_log)],
+                env=env_c, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_raw.returncode, 0, r_raw.stdout + r_raw.stderr)
+            self.assertEqual(hashlib.sha256(raw_out.read_bytes()).hexdigest(), hashlib.sha256(raw_blob).hexdigest())
+            self.assertIn("(libcurl, w=", raw_log.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(gen_counter[0], 2, "expected pfetch_c to refresh URL on 403")
+            self.assertTrue(all(v == "Bearer hf_pfetch_c_secret" for v in origin_auth_seen))
+            self.assertTrue(all(v is None for v in cdn_auth_seen), f"auth leaked to CDN: {cdn_auth_seen}")
+
+            # 2. In-process Q6_K->Q5_K & Q6_K->Q4_K transcode bit-exact parity vs standalone engram_transcode
+            for mode, dst_rb in (("q6k_to_q5k", 176), ("q6k_to_q4k", 144)):
+                ref_out = self.tmp / f"ref_{mode}.bin"
+                ref_out.write_bytes(b"\x00" * (6400 * dst_rb))
+                r_ref = subprocess.run(
+                    [str(et_bin), "--mode", mode, "--rows", "6400", "--out", str(ref_out), "--offset", "0"],
+                    input=q6_blob, capture_output=True, timeout=30,
+                )
+                self.assertEqual(r_ref.returncode, 0, r_ref.stderr.decode("utf-8", "replace"))
+
+                c_out = self.tmp / f"c_{mode}.bin"
+                c_log = self.tmp / f"c_{mode}.log"
+                tc_jobs = self.tmp / f"tc_{mode}_jobs.json"
+                tc_jobs.write_text(json.dumps([{
+                    "url": f"http://127.0.0.1:{orig_port}/pack.basalt",
+                    "hdr": str(hdr_f),
+                    "dest": str(c_out),
+                    "dest_size": 6400 * dst_rb,
+                    "src_off": 4096,
+                    "dest_off": 0,
+                    "size": len(q6_blob),
+                    "transcode": {
+                        "bin": str(et_bin),
+                        "mode": mode,
+                        "src_row_bytes": 210,
+                        "dst_row_bytes": dst_rb,
+                    },
+                }]), encoding="utf-8")
+                r_tc = subprocess.run(
+                    [sys.executable, str(self.p.vm_dir / "pfetch.py"), str(tc_jobs),
+                     "--workers", "4", "--chunk-mb", "1", "--tag", f"tc-{mode}", "--log", str(c_log)],
+                    env=env_c, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(r_tc.returncode, 0, r_tc.stdout + r_tc.stderr)
+                self.assertIn("(libcurl, w=", c_log.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    hashlib.sha256(c_out.read_bytes()).hexdigest(),
+                    hashlib.sha256(ref_out.read_bytes()).hexdigest(),
+                    f"in-process {mode} differed from standalone engram_transcode",
+                )
+        finally:
+            orig_srv.shutdown()
+            orig_srv.server_close()
+            cdn_srv.shutdown()
+            cdn_srv.server_close()
+
+    def test_vfile_sliding_window_prefetcher(self) -> None:
+        if not (sys.platform.startswith("linux") and shutil.which("gcc")):
+            return
+        import ctypes
+        import hashlib
+        import http.server
+        import threading
+
+        try:
+            ctypes.CDLL("libcurl.so.4")
+        except OSError:
+            return
+
+        so_path = self.tmp / "libbasalt_vfile.so"
+        r_cc = subprocess.run(
+            ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+             str(self.p.vm_dir / "basalt_vfile.c"), "-o", str(so_path), "-ldl", "-lpthread"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+
+        # Synthetic 10 MiB pack: 64 KiB head MAP + 9 MiB HTTP region + 960 KiB tail MAP
+        head_len = 65536
+        http_len = 9 * 1024 * 1024
+        tail_len = 960 * 1024
+        total_len = head_len + http_len + tail_len
+        head_data = b"BASALTMF" + bytes((i * 13) & 0xFF for i in range(head_len - 8))
+        # Deterministic per-page pattern so any offset mismatch is immediately caught
+        http_data = bytearray(http_len)
+        for blk in range(0, http_len, 4096):
+            tag = struct.pack("<I", blk)
+            http_data[blk:blk + 4096] = (tag * 1024)
+        tail_data = bytes((i * 29 + 7) & 0xFF for i in range(tail_len))
+        full_blob = head_data + bytes(http_data) + tail_data
+
+        head_file = self.tmp / "head.bin"
+        tail_file = self.tmp / "tail.bin"
+        head_file.write_bytes(head_data)
+        tail_file.write_bytes(tail_data)
+        vpath = self.tmp / "virtual.basalt"
+        vpath.touch()
+
+        cdn_auth_seen: list[str | None] = []
+        gen_counter = [0]
+        inject_403 = [True]
+
+        class _CdnHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_HEAD(self) -> None:
+                cdn_auth_seen.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.send_header("Content-Length", str(total_len))
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                cdn_auth_seen.append(self.headers.get("Authorization"))
+                if self.path == "/v1" and inject_403[0]:
+                    inject_403[0] = False
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                m_rng = re.match(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+                if not m_rng:
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                a, b = int(m_rng.group(1)), int(m_rng.group(2))
+                chunk = full_blob[a:b + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {a}-{b}/{total_len}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        cdn_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CdnHandler)
+        cdn_port = cdn_srv.server_address[1]
+
+        class _OriginHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_HEAD(self) -> None:
+                gen_counter[0] += 1
+                ver = "v1" if gen_counter[0] == 1 else "v2"
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{cdn_port}/{ver}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        orig_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OriginHandler)
+        orig_port = orig_srv.server_address[1]
+        threading.Thread(target=cdn_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=orig_srv.serve_forever, daemon=True).start()
+        try:
+            auth_f = self.tmp / "auth.txt"
+            auth_f.write_text("Authorization: Bearer hf_vfile_secret\n", encoding="utf-8")
+            cfg_f = self.tmp / "vfile.conf"
+            cfg_f.write_text(
+                "\n".join([
+                    f"VPATH {vpath}",
+                    f"SIZE {total_len}",
+                    "SUBCONNS 2",
+                    "PREFETCH 4 1 8",
+                    f"MAP 0 {head_len} {head_file}",
+                    f"HTTP {head_len} {http_len} http://127.0.0.1:{orig_port}/pack.basalt",
+                    f"MAP {head_len + http_len} {tail_len} {tail_file}",
+                    f"AUTH_FILE {auth_f}",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            want_http_sha = hashlib.sha256(http_data).hexdigest()
+            want_tail_sha = hashlib.sha256(tail_data).hexdigest()
+            probe = f"""
+import concurrent.futures, hashlib, os, time
+vpath = {str(vpath)!r}
+head_len = {head_len}
+http_len = {http_len}
+tail_len = {tail_len}
+fd = os.open(vpath, os.O_RDONLY)
+assert os.pread(fd, 8, 0) == b"BASALTMF"
+
+# 1. Multi-threaded ascending reads with block-straddling sizes (384 KiB chunks)
+out = bytearray(http_len)
+step = 384 * 1024
+tasks = [(off, min(step, http_len - off)) for off in range(0, http_len, step)]
+def rd(item):
+    off, ln = item
+    data = os.pread(fd, ln, head_len + off)
+    assert len(data) == ln, (len(data), ln)
+    out[off:off + ln] = data
+with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+    for fut in [ex.submit(rd, t) for t in tasks]:
+        fut.result()
+assert hashlib.sha256(out).hexdigest() == {want_http_sha!r}, "sequential straddling mismatch"
+
+# 2. Out-of-order demand-miss jump (back to block 0, then forward to last block)
+b0 = os.pread(fd, 4096, head_len)
+assert b0 == out[:4096], "backward jump mismatch"
+blast = os.pread(fd, 8192, head_len + http_len - 8192)
+assert blast == out[-8192:], "tail block mismatch"
+
+# 3. Local MAP tail still reads cleanly
+tbuf = os.pread(fd, tail_len, head_len + http_len)
+assert hashlib.sha256(tbuf).hexdigest() == {want_tail_sha!r}, "tail MAP mismatch"
+
+# 4. Wait >1.5s idle so reaper munmaps the prefetch ring, then verify lazy wake-up on a fresh pread
+time.sleep(2.2)
+wake = os.pread(fd, 16384, head_len + 2 * 1024 * 1024)
+assert wake == out[2 * 1024 * 1024:2 * 1024 * 1024 + 16384], "post-release wake mismatch"
+os.close(fd)
+print("PREFETCH_STRESS_OK")
+"""
+            env = dict(
+                os.environ,
+                LD_PRELOAD=str(so_path),
+                BASALT_VFILE_CONFIG=str(cfg_f),
+                BASALT_VFILE_PREFETCH="1",
+                BASALT_VFILE_PREFETCH_MIN_BYTES="1",
+            )
+            r_pf = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=45)
+            self.assertEqual(r_pf.returncode, 0, r_pf.stdout + r_pf.stderr)
+            self.assertIn("PREFETCH_STRESS_OK", r_pf.stdout)
+            self.assertIn("[basalt_vfile] prefetch started:", r_pf.stderr)
+            self.assertIn("[basalt_vfile] prefetch released:", r_pf.stderr)
+            self.assertGreaterEqual(gen_counter[0], 2, "expected vfile prefetcher to refresh URL after 403")
+            self.assertTrue(all(v is None for v in cdn_auth_seen), f"auth leaked to CDN: {cdn_auth_seen}")
+        finally:
+            orig_srv.shutdown()
+            orig_srv.server_close()
+            cdn_srv.shutdown()
+            cdn_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

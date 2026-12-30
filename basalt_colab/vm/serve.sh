@@ -60,7 +60,11 @@ if [ "$MODEL_FAMILY" != "mistral5-flash" ]; then
 fi
 
 ENV_ARGS=()
-[ -n "${FLASH_LD_PRELOAD:-}" ] && ENV_ARGS+=("LD_PRELOAD=$FLASH_LD_PRELOAD")
+if [ -n "${FLASH_LD_PRELOAD:-}" ]; then
+  ENV_ARGS+=("LD_PRELOAD=$FLASH_LD_PRELOAD")
+  ENV_ARGS+=("BASALT_VFILE_PREFETCH=1")
+  ENV_ARGS+=("BASALT_LOADER_STREAM_ORDER=1")
+fi
 [ -n "${FLASH_VFILE_CONFIG:-}" ] && ENV_ARGS+=("BASALT_VFILE_CONFIG=$FLASH_VFILE_CONFIG")
 {
   printf '%q ' "${ENV_ARGS[@]}" "$BIN" serve --config "$R/basalt_config.json" --api-key-file /content/secrets/key

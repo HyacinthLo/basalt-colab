@@ -124,6 +124,25 @@ fi
 export SSD_DIR
 export CONV_CACHE_DIR="${CONV_CACHE_DIR:-$SSD_DIR/conv_cache}"
 
+# Compile persistent Keep-Alive C fetcher (+ in-process Q6_K transcoder) once (~0.25s) before parallel downloads.
+ensure_pfetch_c() {
+  [ -f "$V/pfetch_c.c" ] || return 0
+  local src_sha
+  src_sha=$(cat "$V/pfetch_c.c" "$V/engram_transcode_core.h" 2>/dev/null | sha256sum | awk '{print $1}')
+  if [ ! -x "$D/pfetch_c" ] || [ "$(cat "$D/pfetch_c.sha256" 2>/dev/null)" != "$src_sha" ]; then
+    if gcc -O3 -march=native -fno-math-errno -fno-trapping-math -Wall -Wextra -Werror "$V/pfetch_c.c" -ldl -lpthread -lm -o "$D/pfetch_c.tmp.$$" 2>"$R/pfetch_build.log" \
+      || gcc -O3 -Wall -Wextra -Werror "$V/pfetch_c.c" -ldl -lpthread -lm -o "$D/pfetch_c.tmp.$$" 2>>"$R/pfetch_build.log"; then
+      mv -f "$D/pfetch_c.tmp.$$" "$D/pfetch_c"
+      printf '%s\n' "$src_sha" > "$D/pfetch_c.sha256"
+    else
+      rm -f "$D/pfetch_c.tmp.$$"
+      return 0
+    fi
+  fi
+  export PFETCH_C_BIN="$D/pfetch_c"
+}
+ensure_pfetch_c
+
 # Mainline Mistral 5 Flash 422B path (adaptive NVMe / LD_PRELOAD vfile staging + in-place abliteration + Host RAM KV)
 if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
   STAGE_WORK="$SSD_DIR/stage_flash"
@@ -154,7 +173,7 @@ if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
       --filename "$PACK_FILENAME" \
       --tier auto \
       --subconns 4 \
-      --conns 16 \
+      --conns 64 \
       ${HF_HDR:+--auth-file "$HF_HDR"} \
       "${STAGE_SHA_ARGS[@]}" \
       --vfile-src "$V/basalt_vfile.c" \
@@ -300,7 +319,7 @@ if [ "$UNCENSOR" = 1 ]; then
   PID_ABLIT=$!
 fi
 BB_WORKERS=$WORKERS
-BB_CHUNK=128
+BB_CHUNK=64
 [[ "$MODEL_PATH" != /mnt/ram/* ]] && { BB_WORKERS=$SSD_WORKERS; BB_CHUNK=64; }
 { python3 "$V/pfetch.py" "$R/j_basalt_bb.json" --workers "$BB_WORKERS" --chunk-mb "$BB_CHUNK" --tag basalt-bb --log "$R/fetch.log" \
   && st "backbone fetched ($MODEL_QUANT -> $MODEL_PATH)" || st "backbone FAILED"; } &
@@ -350,7 +369,7 @@ st "pin: VRAM ${VRAM} MiB, model $(du -sh "$MODEL_PATH" | awk '{print $1}'), mod
 # Stream RAM Engram (full in ram+ram, multi-window RAM + sparse SSD in hybrid modes)
 if [[ "$ENGRAM_PATH" == /mnt/ram/* ]]; then
   ( for _ in $(seq 1 600); do [ -f "$R/READY" ] && exit 0; a=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
-      [ "$a" -lt 1200 ] && { for p in $(pgrep -f "[p]fetch.py"); do kill "$p"; done; st "GUARD: ${a} MiB RAM available, engram fetch stopped FAILED"; exit 0; }; sleep 2; done ) &
+      [ "$a" -lt 1200 ] && { for p in $(pgrep -f "[p]fetch(\.py|_c)"); do kill "$p" 2>/dev/null || true; done; st "GUARD: ${a} MiB RAM available, engram fetch stopped FAILED"; exit 0; }; sleep 2; done ) &
   PID_RAM_GUARD=$!
 fi
 
@@ -381,7 +400,7 @@ if [ "${BASALT_ENGRAM_LAZY_OPEN:-0}" = 1 ]; then
   fi
 
   if [ -s "$R/j_basalt_eng.json" ] && grep -q '"url"' "$R/j_basalt_eng.json"; then
-    python3 "$V/pfetch.py" "$R/j_basalt_eng.json" --workers "$WORKERS" --chunk-mb 128 --tag basalt-eng --log "$R/fetch.log" \
+    python3 "$V/pfetch.py" "$R/j_basalt_eng.json" --workers "$WORKERS" --chunk-mb 64 --tag basalt-eng --log "$R/fetch.log" \
       && st "engram RAM windows done" || { [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true; st "engram FAILED"; exit 1; }
   fi
   if [ -n "$PID_TAIL" ]; then
@@ -396,7 +415,7 @@ else
   if [ -n "${ENGRAM_PATH:-}" ] && [ -s "$R/j_basalt_eng.json" ] && grep -q '"url"' "$R/j_basalt_eng.json"; then
     if [ "$STAGE_MODE" != "ram+ssd" ] || [ "${PARALLEL_TAIL:-0}" = 0 ]; then
       ENG_WORKERS=$WORKERS
-      ENG_CHUNK=128
+      ENG_CHUNK=64
       [[ "$ENGRAM_PATH" != /mnt/ram/* ]] && { ENG_WORKERS=$SSD_WORKERS; ENG_CHUNK=64; }
       python3 "$V/pfetch.py" "$R/j_basalt_eng.json" --workers "$ENG_WORKERS" --chunk-mb "$ENG_CHUNK" --tag basalt-eng --log "$R/fetch.log" \
         && st "engram done ($ENGRAM_PATH)" || { [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true; st "engram FAILED"; exit 1; }

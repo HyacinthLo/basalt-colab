@@ -30,9 +30,10 @@ jobs:
       - name: C strict compile check (VM native helpers)
         run: |
           gcc -O2 -Wall -Wextra -Werror -fopenmp -DABLITERATE_STANDALONE basalt_colab/vm/abliterate.c -lm -o /tmp/abliterate_ci
-          gcc -O2 -Wall -Wextra -Werror -shared -fPIC basalt_colab/vm/basalt_vfile.c -ldl -o /tmp/basalt_vfile_ci.so
+          gcc -O2 -Wall -Wextra -Werror -shared -fPIC basalt_colab/vm/basalt_vfile.c -ldl -lpthread -o /tmp/basalt_vfile_ci.so
           gcc -O2 -Wall -Wextra -Werror basalt_colab/vm/engram_transcode.c -lm -o /tmp/engram_transcode_ci
-          rm -f /tmp/abliterate_ci /tmp/basalt_vfile_ci.so /tmp/engram_transcode_ci
+          gcc -O2 -Wall -Wextra -Werror basalt_colab/vm/pfetch_c.c -ldl -lpthread -lm -o /tmp/pfetch_c_ci
+          rm -f /tmp/abliterate_ci /tmp/basalt_vfile_ci.so /tmp/engram_transcode_ci /tmp/pfetch_c_ci
       - name: Shell syntax & ShellCheck (VM scripts)
         run: |
           bash -n basalt_colab/vm/*.sh

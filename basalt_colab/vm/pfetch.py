@@ -9,16 +9,21 @@ import argparse
 import json
 import os
 import queue
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from typing import Any
 
 _VM_DIR = os.path.dirname(os.path.abspath(__file__))
 if _VM_DIR not in sys.path:
     sys.path.insert(0, _VM_DIR)
 
 from _basalt_pack import load_auth_headers, pwrite_all, resolve_redirect_url  # noqa: E402
+
+_PFETCH_C_NO_LIBCURL_RC = 125
 
 
 def resolve(url: str, hdr: str | None) -> tuple[str, bool]:
@@ -31,6 +36,99 @@ def resolve(url: str, hdr: str | None) -> tuple[str, bool]:
     )
 
 
+def find_pfetch_c() -> str | None:
+    """Locate compiled pfetch_c helper binary on POSIX hosts (unless explicitly disabled)."""
+    if os.name != "posix":
+        return None
+    env_bin = os.environ.get("PFETCH_C_BIN")
+    if env_bin is not None:
+        val = env_bin.strip()
+        if val.lower() in ("", "0", "none", "off", "false", "disabled"):
+            return None
+        return val if (os.path.isfile(val) and os.access(val, os.X_OK)) else None
+    for cand in ("/content/basalt/pfetch_c", os.path.join(_VM_DIR, "pfetch_c")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _can_use_pfetch_c(jobs: list[dict[str, Any]]) -> bool:
+    if not jobs:
+        return False
+    for j in jobs:
+        for field in (str(j.get("url", "")), str(j.get("hdr") or ""), str(j.get("dest", ""))):
+            if "\t" in field or "\n" in field or "\r" in field:
+                return False
+        tc = j.get("transcode")
+        if tc is not None:
+            mode = str(tc.get("mode", ""))
+            if mode not in ("q6k_to_q5k", "q6k_to_q4k"):
+                return False
+            if int(tc.get("src_row_bytes", 0)) != 210:
+                return False
+            want_dst_rb = 176 if mode == "q6k_to_q5k" else 144
+            if int(tc.get("dst_row_bytes", 0)) != want_dst_rb:
+                return False
+            if os.path.basename(str(tc.get("bin", ""))) != "engram_transcode":
+                return False
+    return True
+
+
+def _run_pfetch_c(
+    pfetch_bin: str,
+    jobs: list[dict[str, Any]],
+    workers: int,
+    chunk_mb: int,
+    log_path: str | None,
+    tag: str,
+) -> int:
+    fd, tsv_path = tempfile.mkstemp(prefix="pfetch_plan_", suffix=".tsv")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tf:
+            for j in jobs:
+                tc = j.get("transcode")
+                mode = str(tc["mode"]) if tc else "raw"
+                dsize = -1 if j.get("dest_size") is None else int(j["dest_size"])
+                hdr = str(j.get("hdr") or "")
+                tf.write(
+                    f"{j['url']}\t{hdr}\t{j['dest']}\t{dsize}\t"
+                    f"{int(j.get('src_off', 0))}\t{int(j.get('dest_off', 0))}\t"
+                    f"{int(j['size'])}\t{mode}\n"
+                )
+        cmd = [
+            pfetch_bin,
+            tsv_path,
+            "--workers", str(workers),
+            "--chunk-mb", str(chunk_mb),
+            "--tag", tag,
+        ]
+        if log_path:
+            cmd.extend(["--log", log_path])
+        proc = subprocess.Popen(cmd)
+        prev_term = signal.getsignal(signal.SIGTERM)
+        prev_int = signal.getsignal(signal.SIGINT)
+
+        def _forward_sig(signum: int, _frame: Any) -> None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            raise SystemExit(128 + signum)
+
+        try:
+            signal.signal(signal.SIGTERM, _forward_sig)
+            signal.signal(signal.SIGINT, _forward_sig)
+            return int(proc.wait())
+        finally:
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+    finally:
+        try:
+            os.unlink(tsv_path)
+        except OSError:
+            pass
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("jobs")
@@ -39,6 +137,20 @@ def main() -> None:
     ap.add_argument("--log")
     ap.add_argument("--tag", default="pfetch")
     a = ap.parse_args()
+
+    with open(a.jobs, encoding="utf-8") as jf:
+        jobs = json.load(jf)
+    for j in jobs:
+        if not j.get("hdr") and os.environ.get("HF_HDR") and "huggingface.co" in j["url"]:
+            j["hdr"] = os.environ["HF_HDR"]
+
+    pfetch_bin = find_pfetch_c()
+    if pfetch_bin and _can_use_pfetch_c(jobs):
+        rc = _run_pfetch_c(pfetch_bin, jobs, a.workers, a.chunk_mb, a.log, a.tag)
+        if rc == 0:
+            return
+        if rc != _PFETCH_C_NO_LIBCURL_RC:
+            sys.exit(rc)
 
     log = open(a.log, "a", encoding="utf-8") if a.log else sys.stdout
     lk = threading.Lock()
@@ -51,12 +163,6 @@ def main() -> None:
 
     dest_fds: dict[str, int] = {}
     try:
-        with open(a.jobs, encoding="utf-8") as jf:
-            jobs = json.load(jf)
-        for j in jobs:
-            if not j.get("hdr") and os.environ.get("HF_HDR") and "huggingface.co" in j["url"]:
-                j["hdr"] = os.environ["HF_HDR"]
-
         t0 = time.time()
         resolved_cache: dict[str, tuple[str, bool, int]] = {}  # orig_url -> (final_url, same_origin, gen)
 

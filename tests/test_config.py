@@ -863,6 +863,7 @@ class ConfigAndUnitTests(unittest.TestCase):
             "BASALT_ENGRAM_CACHE_MIB",
             "BASALT_ENGRAM_LAZY_OPEN",
             "BASALT_ENGRAM_INFLIGHT",
+            "BASALT_LOADER_STREAM_ORDER",
         )
         for sym in required_syms:
             self.assertIn(sym, build_sh)

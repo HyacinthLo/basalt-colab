@@ -34,18 +34,21 @@ enum {
     V_CURLOPT_WRITEDATA = 10001,
     V_CURLOPT_URL = 10002,
     V_CURLOPT_RANGE = 10007,
+    V_CURLOPT_USERAGENT = 10018,
     V_CURLOPT_HTTPHEADER = 10023,
     V_CURLOPT_WRITEFUNCTION = 20011,
     V_CURLOPT_TIMEOUT = 13,
     V_CURLOPT_LOW_SPEED_LIMIT = 19,
     V_CURLOPT_LOW_SPEED_TIME = 20,
     V_CURLOPT_NOBODY = 44,
+    V_CURLOPT_FAILONERROR = 45,
     V_CURLOPT_FOLLOWLOCATION = 52,
     V_CURLOPT_MAXREDIRS = 68,
     V_CURLOPT_CONNECTTIMEOUT = 78,
     V_CURLOPT_HTTP_VERSION = 84,
     V_CURLOPT_BUFFERSIZE = 98,
     V_CURLOPT_NOSIGNAL = 99,
+    V_CURLOPT_TCP_NODELAY = 121,
     V_CURLOPT_TCP_KEEPALIVE = 213,
     V_CURL_HTTP_VERSION_1_1 = 2,
     V_CURLINFO_RESPONSE_CODE = 0x200002,
@@ -170,6 +173,8 @@ typedef enum {
     REG_HTTP = 2,
 } RegionKind;
 
+typedef struct PrefetchState PrefetchState;
+
 typedef struct {
     RegionKind kind;
     uint64_t off;
@@ -184,6 +189,9 @@ typedef struct {
     uint64_t resolved_gen;
     time_t resolved_at;
     bool resolved_same_origin;
+    // Sliding-window prefetcher (lazily initialized on first HTTP pread)
+    pthread_mutex_t pf_mu;
+    PrefetchState* pf;
 } Region;
 
 static pthread_once_t g_cfg_once = PTHREAD_ONCE_INIT;
@@ -192,6 +200,11 @@ static bool g_log = false;
 static char g_vpath[MAX_PATH_LEN] = {0};
 static uint64_t g_total_size = 0;
 static int g_subconns = 1;
+static bool g_prefetch_env = false;
+static int g_prefetch_workers = 0;
+static int g_prefetch_chunk_mb = 32;
+static int g_prefetch_slots = 96;
+static uint64_t g_prefetch_min_bytes = 256ull << 20;
 static char g_auth_header[1024] = {0};
 static Region g_regions[MAX_REGIONS];
 static int g_n_regions = 0;
@@ -250,6 +263,13 @@ static void init_config_once(void) {
     const char* log_env = getenv("BASALT_VFILE_LOG");
     if (log_env && log_env[0] == '1') g_log = true;
 
+    const char* pf_env = getenv("BASALT_VFILE_PREFETCH");
+    if (pf_env && strcmp(pf_env, "1") == 0) g_prefetch_env = true;
+    const char* pf_min = getenv("BASALT_VFILE_PREFETCH_MIN_BYTES");
+    if (pf_min && pf_min[0]) {
+        g_prefetch_min_bytes = strtoull(pf_min, NULL, 10);
+    }
+
     const char* cfg_path = getenv("BASALT_VFILE_CONFIG");
     if (!cfg_path || !cfg_path[0]) return;
 
@@ -287,6 +307,19 @@ static void init_config_once(void) {
         } else if (strncmp(line, "SUBCONNS ", 9) == 0) {
             int sc = atoi(line + 9);
             if (sc >= 1 && sc <= 8) g_subconns = sc;
+        } else if (strncmp(line, "PREFETCH ", 9) == 0) {
+            int pw = 0, pcm = 0, ps = 0;
+            if (sscanf(line + 9, "%d %d %d", &pw, &pcm, &ps) == 3) {
+                if (pw < 1) pw = 1;
+                if (pw > 96) pw = 96;
+                if (pcm < 1) pcm = 1;
+                if (pcm > 128) pcm = 128;
+                if (ps < 4) ps = 4;
+                if (ps > 256) ps = 256;
+                g_prefetch_workers = pw;
+                g_prefetch_chunk_mb = pcm;
+                g_prefetch_slots = ps;
+            }
         } else if (strncmp(line, "AUTH_FILE ", 10) == 0) {
             load_auth_file(line + 10);
         } else if (strncmp(line, "MAP ", 4) == 0 && g_n_regions < MAX_REGIONS) {
@@ -315,6 +348,7 @@ static void init_config_once(void) {
                 r->len = len;
                 snprintf(r->target, sizeof(r->target), "%s", url);
                 pthread_mutex_init(&r->url_mu, NULL);
+                pthread_mutex_init(&r->pf_mu, NULL);
             }
         }
     }
@@ -322,7 +356,10 @@ static void init_config_once(void) {
 
     if (g_vpath[0] != '\0' && g_total_size > 0 && g_n_regions > 0) {
         g_enabled = true;
-        vlog("enabled vpath=%s size=%" PRIu64 " regions=%d subconns=%d", g_vpath, g_total_size, g_n_regions, g_subconns);
+        vlog("enabled vpath=%s size=%" PRIu64 " regions=%d subconns=%d prefetch=%d(%dw,%dM,%ds)",
+             g_vpath, g_total_size, g_n_regions, g_subconns,
+             (int) (g_prefetch_env && g_prefetch_workers > 0),
+             g_prefetch_workers, g_prefetch_chunk_mb, g_prefetch_slots);
     }
 }
 
@@ -533,7 +570,13 @@ static size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata
     return bytes;
 }
 
-static bool http_fetch_single(Region* reg, uint64_t off, uint8_t* dst, size_t len) {
+static double vfile_now_mono(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double) ts.tv_sec + (double) ts.tv_nsec * 1e-9;
+}
+
+static bool http_fetch_with_handle(CURL** cp, Region* reg, uint64_t off, uint8_t* dst, size_t len) {
     if (len == 0) return true;
     pthread_once(&g_curl.once, init_curl_once);
     if (!g_curl.ok) {
@@ -559,7 +602,12 @@ static bool http_fetch_single(Region* reg, uint64_t off, uint8_t* dst, size_t le
         same_origin = reg->resolved_same_origin;
         pthread_mutex_unlock(&reg->url_mu);
 
-        CURL* c = pool_acquire_curl();
+        if (!*cp) {
+            *cp = g_curl.easy_init();
+        } else {
+            g_curl.easy_reset(*cp);
+        }
+        CURL* c = *cp;
         if (!c) {
             errno = ENOMEM;
             return false;
@@ -568,8 +616,10 @@ static bool http_fetch_single(Region* reg, uint64_t off, uint8_t* dst, size_t le
         bool attach_auth = same_origin && g_auth_header[0] != '\0';
         g_curl.easy_setopt(c, V_CURLOPT_URL, url);
         g_curl.easy_setopt(c, V_CURLOPT_RANGE, range_buf);
+        g_curl.easy_setopt(c, V_CURLOPT_USERAGENT, "basalt-vfile/2.0");
         g_curl.easy_setopt(c, V_CURLOPT_WRITEFUNCTION, curl_write_cb);
         g_curl.easy_setopt(c, V_CURLOPT_WRITEDATA, &wctx);
+        g_curl.easy_setopt(c, V_CURLOPT_FAILONERROR, 1L);
         // Never allow libcurl to follow redirects automatically while custom Authorization header is attached.
         g_curl.easy_setopt(c, V_CURLOPT_FOLLOWLOCATION, attach_auth ? 0L : 1L);
         g_curl.easy_setopt(c, V_CURLOPT_MAXREDIRS, 6L);
@@ -579,6 +629,7 @@ static bool http_fetch_single(Region* reg, uint64_t off, uint8_t* dst, size_t le
         g_curl.easy_setopt(c, V_CURLOPT_LOW_SPEED_LIMIT, 65536L);
         g_curl.easy_setopt(c, V_CURLOPT_LOW_SPEED_TIME, 20L);
         g_curl.easy_setopt(c, V_CURLOPT_TCP_KEEPALIVE, 1L);
+        g_curl.easy_setopt(c, V_CURLOPT_TCP_NODELAY, 1L);
         g_curl.easy_setopt(c, V_CURLOPT_BUFFERSIZE, 524288L);
         g_curl.easy_setopt(c, V_CURLOPT_HTTP_VERSION, (long) V_CURL_HTTP_VERSION_1_1);
 
@@ -590,16 +641,16 @@ static bool http_fetch_single(Region* reg, uint64_t off, uint8_t* dst, size_t le
 
         int rc = g_curl.easy_perform(c);
         long code = 0;
-        if (rc == 0) g_curl.easy_getinfo(c, V_CURLINFO_RESPONSE_CODE, &code);
+        g_curl.easy_getinfo(c, V_CURLINFO_RESPONSE_CODE, &code);
         if (hdrs) g_curl.slist_free_all(hdrs);
 
         if (rc == 0 && (code == 206 || (code == 200 && off == 0)) && wctx.got == len && !wctx.overflow) {
-            pool_release_curl(c, false);
             return true;
         }
 
-        // Discard broken connection from pool
-        pool_release_curl(c, true);
+        // Discard broken connection so the next attempt reconnects cleanly.
+        g_curl.easy_cleanup(c);
+        *cp = NULL;
         vlog("HTTP retry %d/%d off=%" PRIu64 " len=%zu rc=%d code=%ld got=%zu",
              attempt + 1, max_attempts, off, len, rc, code, wctx.got);
 
@@ -619,6 +670,516 @@ static bool http_fetch_single(Region* reg, uint64_t off, uint8_t* dst, size_t le
     return false;
 }
 
+static bool http_fetch_single(Region* reg, uint64_t off, uint8_t* dst, size_t len) {
+    if (len == 0) return true;
+    pthread_once(&g_curl.once, init_curl_once);
+    if (!g_curl.ok) {
+        errno = EIO;
+        return false;
+    }
+    CURL* c = pool_acquire_curl();
+    bool ok = http_fetch_with_handle(&c, reg, off, dst, len);
+    pool_release_curl(c, !ok || c == NULL);
+    return ok;
+}
+
+// ---- Bounded sliding-window prefetcher (64 persistent Keep-Alive workers, auto-munmap when idle) ----
+typedef enum {
+    SLOT_EMPTY = 0,
+    SLOT_LOADING = 1,
+    SLOT_READY = 2,
+    SLOT_FAILED = 3,
+} SlotState;
+
+typedef struct {
+    uint64_t blk;
+    size_t len;
+    size_t consumed;
+    uint64_t last_use;
+    int readers;
+    SlotState state;
+    uint8_t* buf;
+} PrefetchSlot;
+
+struct PrefetchState {
+    Region* reg;
+    pid_t owner_pid;
+    int n_workers;
+    size_t chunk_bytes;
+    int n_slots;
+    uint64_t total_blks;
+
+    pthread_mutex_t mu;
+    pthread_cond_t cv_workers;
+    pthread_cond_t cv_readers;
+
+    PrefetchSlot* slots;
+    bool workers_paused;
+    int loading_cnt;
+    int active_readers;
+
+    bool has_reader;
+    uint64_t max_reader_blk;
+    uint64_t next_spec_blk;
+    uint64_t use_seq;
+    bool last_blk_touched;
+
+    uint64_t* demand_q;
+    int demand_cap;
+    int demand_head;
+    int demand_len;
+
+    double first_read_mono;
+    double last_read_mono;
+    uint64_t total_bytes_fetched;
+    uint64_t total_bytes_served;
+    uint64_t hits;
+    uint64_t misses;
+};
+
+static PrefetchSlot* pf_find_slot_locked(PrefetchState* pf, uint64_t blk) {
+    for (int i = 0; i < pf->n_slots; ++i) {
+        if (pf->slots[i].state != SLOT_EMPTY && pf->slots[i].blk == blk) {
+            return &pf->slots[i];
+        }
+    }
+    return NULL;
+}
+
+static bool pf_demand_push_locked(PrefetchState* pf, uint64_t blk) {
+    for (int i = 0; i < pf->demand_len; ++i) {
+        int idx = (pf->demand_head + i) % pf->demand_cap;
+        if (pf->demand_q[idx] == blk) return true;
+    }
+    if (pf->demand_len == pf->demand_cap) {
+        int ncap = pf->demand_cap * 2;
+        uint64_t* nq = (uint64_t*) malloc((size_t) ncap * sizeof(uint64_t));
+        if (!nq) return false;
+        for (int i = 0; i < pf->demand_len; ++i) {
+            nq[i] = pf->demand_q[(pf->demand_head + i) % pf->demand_cap];
+        }
+        free(pf->demand_q);
+        pf->demand_q = nq;
+        pf->demand_cap = ncap;
+        pf->demand_head = 0;
+    }
+    int tail = (pf->demand_head + pf->demand_len) % pf->demand_cap;
+    pf->demand_q[tail] = blk;
+    pf->demand_len++;
+    return true;
+}
+
+static uint64_t pf_demand_peek_locked(const PrefetchState* pf) {
+    return pf->demand_q[pf->demand_head];
+}
+
+static void pf_demand_pop_locked(PrefetchState* pf) {
+    pf->demand_head = (pf->demand_head + 1) % pf->demand_cap;
+    pf->demand_len--;
+}
+
+static PrefetchSlot* pf_pick_evict_slot_locked(PrefetchState* pf, bool is_demand, uint64_t target_blk) {
+    // Priority 1: EMPTY or FAILED slot (prefer one that already has an mmap'd buffer to avoid page faults).
+    PrefetchSlot* p1_mapped = NULL;
+    PrefetchSlot* p1_unmapped = NULL;
+    for (int i = 0; i < pf->n_slots; ++i) {
+        PrefetchSlot* s = &pf->slots[i];
+        if (s->readers == 0 && (s->state == SLOT_EMPTY || s->state == SLOT_FAILED)) {
+            if (s->buf) {
+                p1_mapped = s;
+                break;
+            }
+            if (!p1_unmapped) p1_unmapped = s;
+        }
+    }
+    if (p1_mapped) return p1_mapped;
+    if (p1_unmapped) return p1_unmapped;
+
+    // Priority 2: READY && readers == 0 && fully consumed (pick lowest blk / oldest use).
+    PrefetchSlot* p2 = NULL;
+    for (int i = 0; i < pf->n_slots; ++i) {
+        PrefetchSlot* s = &pf->slots[i];
+        if (s->state == SLOT_READY && s->readers == 0 && s->consumed >= s->len) {
+            if (!p2 || s->blk < p2->blk || (s->blk == p2->blk && s->last_use < p2->last_use)) {
+                p2 = s;
+            }
+        }
+    }
+    if (p2) return p2;
+
+    // Priority 3: READY && readers == 0 && behind active reader frontier (handles skipped alignment gaps).
+    PrefetchSlot* p3 = NULL;
+    for (int i = 0; i < pf->n_slots; ++i) {
+        PrefetchSlot* s = &pf->slots[i];
+        if (s->state == SLOT_READY && s->readers == 0 && pf->has_reader && s->blk + 4 < pf->max_reader_blk) {
+            if (!p3 || s->blk < p3->blk) p3 = s;
+        }
+    }
+    if (p3) return p3;
+
+    // Priority 4 (demand misses only): evict READY && readers == 0 furthest from target_blk.
+    if (!is_demand) return NULL;
+    PrefetchSlot* p4 = NULL;
+    uint64_t best_dist = 0;
+    for (int i = 0; i < pf->n_slots; ++i) {
+        PrefetchSlot* s = &pf->slots[i];
+        if (s->state == SLOT_READY && s->readers == 0) {
+            uint64_t dist = (s->blk > target_blk) ? (s->blk - target_blk) : (target_blk - s->blk);
+            if (!p4 || dist > best_dist || (dist == best_dist && s->last_use < p4->last_use)) {
+                p4 = s;
+                best_dist = dist;
+            }
+        }
+    }
+    return p4;
+}
+
+static void pf_reap_idle_locked(PrefetchState* pf, double now_s) {
+    if (pf->workers_paused || !pf->has_reader) return;
+    if (pf->loading_cnt > 0 || pf->active_readers > 0 || pf->demand_len > 0) return;
+    double idle_s = now_s - pf->last_read_mono;
+    double threshold = pf->last_blk_touched ? 1.0 : 3.0;
+    if (idle_s < threshold) return;
+
+    int freed = 0;
+    for (int i = 0; i < pf->n_slots; ++i) {
+        PrefetchSlot* s = &pf->slots[i];
+        if (s->buf) {
+            munmap(s->buf, pf->chunk_bytes);
+            s->buf = NULL;
+            freed++;
+        }
+        s->state = SLOT_EMPTY;
+        s->consumed = 0;
+        s->len = 0;
+    }
+    pf->workers_paused = true;
+    double dt = pf->last_read_mono - pf->first_read_mono;
+    if (dt < 1e-3) dt = 1e-3;
+    fprintf(
+        stderr,
+        "[basalt_vfile] prefetch released: %.2f GiB fetched, %.2f GiB served in %.1fs "
+        "(%.0f MB/s, hits=%" PRIu64 ", misses=%" PRIu64 ", freed=%d slots)\n",
+        (double) pf->total_bytes_fetched / 1073741824.0,
+        (double) pf->total_bytes_served / 1073741824.0,
+        dt,
+        (double) pf->total_bytes_fetched / 1e6 / dt,
+        pf->hits,
+        pf->misses,
+        freed
+    );
+    pthread_cond_broadcast(&pf->cv_workers);
+}
+
+static void* prefetch_worker_main(void* arg) {
+    PrefetchState* pf = (PrefetchState*) arg;
+    CURL* c = NULL;
+
+    pthread_mutex_lock(&pf->mu);
+    for (;;) {
+        if (pf->workers_paused) {
+            if (c) {
+                pthread_mutex_unlock(&pf->mu);
+                g_curl.easy_cleanup(c);
+                c = NULL;
+                pthread_mutex_lock(&pf->mu);
+                continue;
+            }
+            pthread_cond_wait(&pf->cv_workers, &pf->mu);
+            continue;
+        }
+
+        PrefetchSlot* slot = NULL;
+        uint64_t blk = 0;
+        bool have_work = false;
+
+        // 1. Drain demand-miss queue first (strict priority over speculative prefetch).
+        while (pf->demand_len > 0) {
+            uint64_t cand = pf_demand_peek_locked(pf);
+            PrefetchSlot* existing = pf_find_slot_locked(pf, cand);
+            if (existing) {
+                if (existing->state == SLOT_LOADING || existing->state == SLOT_READY) {
+                    pf_demand_pop_locked(pf);
+                    continue;
+                }
+                if (existing->state == SLOT_FAILED && existing->readers == 0) {
+                    pf_demand_pop_locked(pf);
+                    slot = existing;
+                    blk = cand;
+                    have_work = true;
+                    break;
+                }
+            }
+            slot = pf_pick_evict_slot_locked(pf, true, cand);
+            if (slot) {
+                pf_demand_pop_locked(pf);
+                blk = cand;
+                have_work = true;
+            }
+            break;
+        }
+
+        // 2. Otherwise schedule speculative sequential prefetch within bounded lookahead.
+        if (!have_work && pf->has_reader) {
+            uint64_t lookahead = (pf->n_slots > 8) ? (uint64_t) (pf->n_slots - 8) : 4ull;
+            while (pf->next_spec_blk < pf->total_blks &&
+                   pf->next_spec_blk <= pf->max_reader_blk + lookahead) {
+                if (pf_find_slot_locked(pf, pf->next_spec_blk) != NULL) {
+                    pf->next_spec_blk++;
+                    continue;
+                }
+                slot = pf_pick_evict_slot_locked(pf, false, pf->next_spec_blk);
+                if (slot) {
+                    blk = pf->next_spec_blk++;
+                    have_work = true;
+                }
+                break;
+            }
+        }
+
+        if (!have_work) {
+            pf_reap_idle_locked(pf, vfile_now_mono());
+            if (pf->workers_paused) continue;
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 1;
+            pthread_cond_timedwait(&pf->cv_workers, &pf->mu, &ts);
+            continue;
+        }
+
+        uint64_t blk_rel_off = blk * (uint64_t) pf->chunk_bytes;
+        uint64_t rem = pf->reg->len - blk_rel_off;
+        size_t blk_len = (rem < (uint64_t) pf->chunk_bytes) ? (size_t) rem : pf->chunk_bytes;
+        uint8_t* buf = slot->buf;
+        slot->blk = blk;
+        slot->len = blk_len;
+        slot->consumed = 0;
+        slot->state = SLOT_LOADING;
+        pf->loading_cnt++;
+        pthread_mutex_unlock(&pf->mu);
+
+        bool ok = true;
+        if (!buf) {
+            void* p = real_mmap(NULL, pf->chunk_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) {
+                ok = false;
+            } else {
+                buf = (uint8_t*) p;
+            }
+        }
+        if (ok) {
+            ok = http_fetch_with_handle(&c, pf->reg, pf->reg->off + blk_rel_off, buf, blk_len);
+        }
+
+        pthread_mutex_lock(&pf->mu);
+        slot->buf = buf;
+        slot->last_use = ++pf->use_seq;
+        pf->loading_cnt--;
+        if (ok) {
+            slot->state = SLOT_READY;
+            pf->total_bytes_fetched += blk_len;
+        } else {
+            slot->state = SLOT_FAILED;
+        }
+        pthread_cond_broadcast(&pf->cv_readers);
+        if (pf->loading_cnt == 0) {
+            pthread_cond_broadcast(&pf->cv_workers);
+        }
+    }
+    return NULL;
+}
+
+static PrefetchState* prefetch_ensure_started(Region* reg) {
+    if (!g_prefetch_env || g_prefetch_workers <= 0 || reg->len < g_prefetch_min_bytes) {
+        return NULL;
+    }
+    pthread_mutex_lock(&reg->pf_mu);
+    PrefetchState* pf = reg->pf;
+    if (pf) {
+        pid_t cur_pid = getpid();
+        pthread_mutex_unlock(&reg->pf_mu);
+        return (pf->owner_pid == cur_pid) ? pf : NULL;
+    }
+
+    pthread_once(&g_curl.once, init_curl_once);
+    if (!g_curl.ok || !resolve_http_region(reg, 0)) {
+        pthread_mutex_unlock(&reg->pf_mu);
+        return NULL;
+    }
+
+    pf = (PrefetchState*) calloc(1, sizeof(PrefetchState));
+    if (!pf) {
+        pthread_mutex_unlock(&reg->pf_mu);
+        return NULL;
+    }
+    pf->reg = reg;
+    pf->owner_pid = getpid();
+    pf->chunk_bytes = (size_t) g_prefetch_chunk_mb << 20;
+    pf->total_blks = (reg->len + (uint64_t) pf->chunk_bytes - 1ull) / (uint64_t) pf->chunk_bytes;
+    pf->n_slots = g_prefetch_slots;
+    if (pf->total_blks < (uint64_t) pf->n_slots && pf->total_blks >= 4) {
+        pf->n_slots = (int) pf->total_blks;
+    }
+    // Keep at least 4 slots free of concurrent LOADING workers (when n_slots >= 8) so demand misses never starve.
+    int max_w = (pf->n_slots >= 8) ? (pf->n_slots - 4) : (pf->n_slots > 1 ? pf->n_slots - 1 : 1);
+    pf->n_workers = g_prefetch_workers;
+    if (pf->n_workers > max_w) pf->n_workers = max_w;
+    if ((uint64_t) pf->n_workers > pf->total_blks) pf->n_workers = (int) (pf->total_blks ? pf->total_blks : 1);
+
+    pf->slots = (PrefetchSlot*) calloc((size_t) pf->n_slots, sizeof(PrefetchSlot));
+    pf->demand_cap = pf->n_slots * 4;
+    if (pf->demand_cap < 256) pf->demand_cap = 256;
+    pf->demand_q = (uint64_t*) calloc((size_t) pf->demand_cap, sizeof(uint64_t));
+    if (!pf->slots || !pf->demand_q) {
+        free(pf->slots);
+        free(pf->demand_q);
+        free(pf);
+        pthread_mutex_unlock(&reg->pf_mu);
+        return NULL;
+    }
+    pthread_mutex_init(&pf->mu, NULL);
+    pthread_cond_init(&pf->cv_workers, NULL);
+    pthread_cond_init(&pf->cv_readers, NULL);
+
+    int spawned = 0;
+    for (int i = 0; i < pf->n_workers; ++i) {
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, prefetch_worker_main, pf) == 0) {
+            pthread_detach(tid);
+            spawned++;
+        }
+    }
+    if (spawned == 0) {
+        free(pf->slots);
+        free(pf->demand_q);
+        free(pf);
+        pthread_mutex_unlock(&reg->pf_mu);
+        return NULL;
+    }
+    pf->n_workers = spawned;
+    reg->pf = pf;
+    fprintf(
+        stderr,
+        "[basalt_vfile] prefetch started: region=%.2f GiB workers=%d chunk=%d MiB slots=%d (max %.2f GiB RAM)\n",
+        (double) reg->len / 1073741824.0,
+        pf->n_workers,
+        g_prefetch_chunk_mb,
+        pf->n_slots,
+        (double) ((uint64_t) pf->n_slots * (uint64_t) pf->chunk_bytes) / 1073741824.0
+    );
+    pthread_mutex_unlock(&reg->pf_mu);
+    return pf;
+}
+
+static bool prefetch_read_region(PrefetchState* pf, uint64_t abs_off, uint8_t* dst, size_t len) {
+    uint64_t cur_rel = abs_off - pf->reg->off;
+    size_t rem = len;
+    uint8_t* out = dst;
+
+    while (rem > 0) {
+        uint64_t blk = cur_rel / (uint64_t) pf->chunk_bytes;
+        uint64_t blk_rel_off = blk * (uint64_t) pf->chunk_bytes;
+        uint64_t blk_avail = pf->reg->len - blk_rel_off;
+        size_t blk_len = (blk_avail < (uint64_t) pf->chunk_bytes) ? (size_t) blk_avail : pf->chunk_bytes;
+        size_t in_blk = (size_t) (cur_rel - blk_rel_off);
+        size_t copy_n = blk_len - in_blk;
+        if (copy_n > rem) copy_n = rem;
+
+        bool waited = false;
+        pthread_mutex_lock(&pf->mu);
+        double now_s = vfile_now_mono();
+        pf->last_read_mono = now_s;
+        bool wake_workers = false;
+        if (!pf->has_reader) {
+            pf->has_reader = true;
+            pf->first_read_mono = now_s;
+            pf->max_reader_blk = blk;
+            pf->next_spec_blk = blk;
+            wake_workers = true;
+        } else {
+            if (blk > pf->max_reader_blk) {
+                pf->max_reader_blk = blk;
+                wake_workers = true;
+            }
+            if (blk > pf->next_spec_blk) {
+                pf->next_spec_blk = blk;
+                wake_workers = true;
+            }
+        }
+        if (pf->workers_paused) {
+            pf->workers_paused = false;
+            pf->first_read_mono = now_s;
+            pf->next_spec_blk = blk;
+            pf->max_reader_blk = blk;
+            pf->last_blk_touched = false;
+            wake_workers = true;
+        }
+        if (wake_workers) {
+            pthread_cond_broadcast(&pf->cv_workers);
+        }
+
+        PrefetchSlot* slot = NULL;
+        for (;;) {
+            slot = pf_find_slot_locked(pf, blk);
+            if (slot && slot->state == SLOT_READY) {
+                slot->readers++;
+                pf->active_readers++;
+                slot->last_use = ++pf->use_seq;
+                if (waited) pf->misses++;
+                else pf->hits++;
+                break;
+            }
+            if (slot && slot->state == SLOT_LOADING) {
+                waited = true;
+                pthread_cond_wait(&pf->cv_readers, &pf->mu);
+                continue;
+            }
+            if (slot && slot->state == SLOT_FAILED) {
+                if (waited) {
+                    pthread_mutex_unlock(&pf->mu);
+                    errno = EIO;
+                    return false;
+                }
+                if (slot->readers == 0) {
+                    slot->state = SLOT_EMPTY;
+                }
+            }
+            waited = true;
+            if (!pf_demand_push_locked(pf, blk)) {
+                pthread_mutex_unlock(&pf->mu);
+                errno = ENOMEM;
+                return false;
+            }
+            pthread_cond_broadcast(&pf->cv_workers);
+            pthread_cond_wait(&pf->cv_readers, &pf->mu);
+        }
+        const uint8_t* src = slot->buf + in_blk;
+        pthread_mutex_unlock(&pf->mu);
+
+        memcpy(out, src, copy_n);
+
+        pthread_mutex_lock(&pf->mu);
+        slot->readers--;
+        pf->active_readers--;
+        slot->consumed += copy_n;
+        if (slot->consumed > slot->len) slot->consumed = slot->len;
+        pf->total_bytes_served += copy_n;
+        pf->last_read_mono = vfile_now_mono();
+        if (blk == pf->total_blks - 1) {
+            pf->last_blk_touched = true;
+        }
+        if (slot->readers == 0 && (slot->consumed >= slot->len || pf->demand_len > 0 || pf->active_readers == 0)) {
+            pthread_cond_broadcast(&pf->cv_workers);
+        }
+        pthread_mutex_unlock(&pf->mu);
+
+        cur_rel += copy_n;
+        out += copy_n;
+        rem -= copy_n;
+    }
+    return true;
+}
+
 typedef struct {
     Region* reg;
     uint64_t off;
@@ -634,6 +1195,10 @@ static void* subrange_worker(void* arg) {
 }
 
 static bool http_fetch_region(Region* reg, uint64_t off, uint8_t* dst, size_t len) {
+    PrefetchState* pf = prefetch_ensure_started(reg);
+    if (pf) {
+        return prefetch_read_region(pf, off, dst, len);
+    }
     if (g_subconns <= 1 || len < (4ull << 20)) {
         return http_fetch_single(reg, off, dst, len);
     }

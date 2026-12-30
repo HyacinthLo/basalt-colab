@@ -71,6 +71,74 @@ def fetch_range_bytes(url: str, start: int, length: int, auth_header: str | None
     )
 
 
+def _find_pfetch_c() -> str | None:
+    if os.name != "posix":
+        return None
+    env_bin = os.environ.get("PFETCH_C_BIN")
+    if env_bin is not None:
+        val = env_bin.strip()
+        if val.lower() in ("", "0", "none", "off", "false", "disabled"):
+            return None
+        return val if (os.path.isfile(val) and os.access(val, os.X_OK)) else None
+    for cand in ("/content/basalt/pfetch_c", os.path.join(_VM_DIR, "pfetch_c")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _try_pfetch_c_range(
+    url: str,
+    remote_start: int,
+    length: int,
+    tmp_path: Path,
+    auth_header: str | None,
+    auth_file: str | None,
+    conns: int,
+    chunk_bytes: int,
+    label: str,
+) -> bool:
+    pfetch_bin = _find_pfetch_c()
+    if not pfetch_bin or any(c in url or c in str(tmp_path) for c in ("\t", "\n", "\r")):
+        return False
+    import tempfile
+
+    hdr_path = auth_file if (auth_file and os.path.isfile(auth_file)) else ""
+    tmp_hdr: str | None = None
+    tsv_path: str | None = None
+    try:
+        if not hdr_path and auth_header:
+            hfd, tmp_hdr = tempfile.mkstemp(prefix="stage_hdr_", suffix=".txt")
+            os.chmod(tmp_hdr, 0o600)
+            with os.fdopen(hfd, "w", encoding="utf-8") as hf:
+                hf.write(auth_header.strip() + "\n")
+            hdr_path = tmp_hdr
+        tfd, tsv_path = tempfile.mkstemp(prefix="stage_plan_", suffix=".tsv")
+        with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+            tf.write(f"{url}\t{hdr_path}\t{tmp_path}\t{length}\t{remote_start}\t0\t{length}\traw\n")
+        chunk_mb = max(1, chunk_bytes // MIB)
+        workers = max(1, min(conns, 64))
+        cmd = [
+            pfetch_bin,
+            tsv_path,
+            "--workers", str(workers),
+            "--chunk-mb", str(chunk_mb),
+            "--tag", f"stage-{label}",
+        ]
+        rc = subprocess.run(cmd).returncode
+        if rc == 0:
+            return True
+        if rc == 125:
+            return False
+        raise RuntimeError(f"pfetch_c failed for {label} (rc={rc})")
+    finally:
+        for p in (tsv_path, tmp_hdr):
+            if p:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+
 def parallel_download_range(
     url: str,
     remote_start: int,
@@ -80,6 +148,7 @@ def parallel_download_range(
     conns: int = 16,
     chunk_bytes: int = 16 * MIB,
     label: str = "range",
+    auth_file: str | None = None,
 ) -> None:
     """Download [remote_start, remote_start + length) into dest_path (0-based) with persistent Keep-Alive Range."""
     if dest_path.is_file() and dest_path.stat().st_size == length:
@@ -87,6 +156,18 @@ def parallel_download_range(
         return
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
+    if length >= 64 * MIB:
+        ok_c = False
+        try:
+            ok_c = _try_pfetch_c_range(
+                url, remote_start, length, tmp_path, auth_header, auth_file, conns, chunk_bytes, label
+            )
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        if ok_c:
+            os.replace(tmp_path, dest_path)
+            return
     with open(tmp_path, "wb") as f:
         f.truncate(length)
 
@@ -350,7 +431,11 @@ def main() -> int:
             raise RuntimeError("nvme-direct selected without target directory")
         direct_dir.mkdir(parents=True, exist_ok=True)
         pack_path = direct_dir / args.filename
-        parallel_download_range(args.url, 0, total_bytes, pack_path, auth_header, conns=max(args.conns, 24), label="full-pack")
+        parallel_download_range(
+            args.url, 0, total_bytes, pack_path, auth_header,
+            conns=max(args.conns, 64), chunk_bytes=64 * MIB, label="full-pack",
+            auth_file=args.auth_file or None,
+        )
         if not args.skip_sha256:
             for s in sections:
                 if s["name"] == "experts":
@@ -380,8 +465,15 @@ def main() -> int:
 
     head_path = cache_dir / "head.bin"
     tail_path = cache_dir / "tail.bin"
-    parallel_download_range(args.url, 0, exp_off, head_path, auth_header, conns=4, label="head(header+tokenizer)")
-    parallel_download_range(args.url, exp_end, tail_len, tail_path, auth_header, conns=args.conns, label="tail(layout+gguf+meta)")
+    parallel_download_range(
+        args.url, 0, exp_off, head_path, auth_header,
+        conns=4, label="head(header+tokenizer)", auth_file=args.auth_file or None,
+    )
+    parallel_download_range(
+        args.url, exp_end, tail_len, tail_path, auth_header,
+        conns=max(args.conns, 64), chunk_bytes=32 * MIB, label="tail(layout+gguf+meta)",
+        auth_file=args.auth_file or None,
+    )
 
     if not args.skip_sha256:
         for s in sections:
@@ -409,6 +501,7 @@ def main() -> int:
         f"VPATH {vpath}",
         f"SIZE {total_bytes}",
         f"SUBCONNS {args.subconns}",
+        "PREFETCH 64 32 96",
         f"MAP 0 {exp_off} {head_path}",
         f"HTTP {exp_off} {exp_len} {args.url}",
         f"MAP {exp_end} {tail_len} {tail_path}",

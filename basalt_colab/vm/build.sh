@@ -59,7 +59,8 @@ if [ -n "$PREBUILT_URL" ] && [ -z "${BASALT_REF:-}" ]; then
       && grep -a -q "BASALT_ENGRAM_MMAP" "$S/bin/basalt" \
       && grep -a -q "BASALT_ENGRAM_CACHE_MIB" "$S/bin/basalt" \
       && grep -a -q "BASALT_ENGRAM_LAZY_OPEN" "$S/bin/basalt" \
-      && grep -a -q "BASALT_ENGRAM_INFLIGHT" "$S/bin/basalt"; then
+      && grep -a -q "BASALT_ENGRAM_INFLIGHT" "$S/bin/basalt" \
+      && grep -a -q "BASALT_LOADER_STREAM_ORDER" "$S/bin/basalt"; then
       PREBUILT_OK=1
       st "basalt prebuilt binary ready"
     else
@@ -127,7 +128,7 @@ fi
 
 # Only compile engram_transcode when streaming Engram transcode is active (skip on mistral5-flash & ud-iq1_m).
 if [ -n "${ENGRAM_TRANSCODE_MODE:-}" ] && [ -f "$V/engram_transcode.c" ]; then
-  TC_SRC_SHA=$(sha256sum "$V/engram_transcode.c" | awk '{print $1}')
+  TC_SRC_SHA=$(cat "$V/engram_transcode.c" "$V/engram_transcode_core.h" 2>/dev/null | sha256sum | awk '{print $1}')
   if [ ! -x "$D/engram_transcode" ] || [ "$(cat "$D/engram_transcode.c.sha256" 2>/dev/null)" != "$TC_SRC_SHA" ]; then
     gcc -O3 -march=native -fno-math-errno -fno-trapping-math -Wall -Wextra -Werror "$V/engram_transcode.c" -lm -o "$D/engram_transcode" \
       >> "$R/build.txt" 2>&1 \

@@ -389,7 +389,7 @@ def missing_vm_files(vm_dir: Path) -> list[str]:
         p = vm_dir / f
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
-            refs |= set(re.findall(r"(?:\$V|/content/vm)/([\w.-]+\.(?:py|sh|txt|c|json))\b", text))
+            refs |= set(re.findall(r"(?:\$V|/content/vm)/([\w.-]+\.(?:py|sh|txt|c|h|json))\b", text))
         except OSError:
             refs.add(f)
     refs |= set(scripts) | {"manifest.json"}

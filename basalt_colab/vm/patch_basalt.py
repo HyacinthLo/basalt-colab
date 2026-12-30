@@ -195,7 +195,7 @@ def patch_expert_tier(src):
 
 
 def patch_loader(src):
-    """Two-wave barriered execution + inward-4K fallocate(PUNCH_HOLE) on BASALT_PUNCH_FILE."""
+    """Two-wave punch-on-read (BASALT_PUNCH_FILE) and ascending stream-order (BASALT_LOADER_STREAM_ORDER=1)."""
     patch_file(
         src,
         'src/core/loader.cpp',
@@ -211,6 +211,8 @@ def patch_loader(src):
     const int n_workers = (int) std::min<size_t>((size_t) m.threads, std::max(rounds[0].size(), rounds[1].size()));''',
                 '''    // BASALT_COLAB_PUNCH_ON_READ: when punching a tmpfs model file on read, run
     // Wave 1 (VRAM) -> punch, then Wave 2 (RAM) -> punch.
+    // BASALT_LOADER_STREAM_ORDER=1: merge VRAM + RAM reads into one ascending file-offset pass
+    // so HTTP sliding-window prefetchers (basalt_vfile.so) hit ~100% sequential line rate.
     int punch_fd = -1;
     std::vector<bool> file_is_punch(handles.size(), false);
 #ifdef __linux__
@@ -234,6 +236,11 @@ def patch_loader(src):
         }
     }
 #endif
+    bool stream_order = false;
+    if (punch_fd < 0) {
+        const char* so = std::getenv("BASALT_LOADER_STREAM_ORDER");
+        stream_order = (so && std::strcmp(so, "1") == 0);
+    }
     const size_t device_tasks = rounds[0].size();
     std::vector<Task> punch_host_wave;
     if (punch_fd >= 0 && device_tasks > 0 && !host_reads.empty()) {
@@ -243,6 +250,23 @@ def patch_loader(src):
     }
     const size_t max_wave_tasks = std::max(std::max(rounds[0].size(), rounds[1].size()), punch_host_wave.size());
     const int n_workers = (int) std::min<size_t>((size_t) m.threads, max_wave_tasks);''',
+            ),
+            (
+                '''    auto device_done = [&]() {
+        if (device_tasks == rounds[0].size()) return;   // no RAM reads follow
+        host_label(std::min(ram_next.load(), rounds[0].size() - 1));
+        basalt::log::info("basalt loader", "the cards' share is read (%.2f GiB in %.1f s); RAM next",
+                          (double) device_bytes / 1073741824.0,
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - run_t0).count());
+    };''',
+                '''    auto device_done = [&]() {
+        if (device_tasks == rounds[0].size()) return;   // no RAM reads follow
+        if (!stream_order) host_label(std::min(ram_next.load(), rounds[0].size() - 1));
+        else LoadProgress::into("ram");
+        basalt::log::info("basalt loader", "the cards' share is read (%.2f GiB in %.1f s); RAM next",
+                          (double) device_bytes / 1073741824.0,
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - run_t0).count());
+    };''',
             ),
             (
                 '''        for (size_t ti = device_tasks; ti < rounds[0].size(); ++ti) {   // then host memory and the named parts, as queued
@@ -259,6 +283,35 @@ def patch_loader(src):
             if (std::find(stages.begin(), stages.end(), part) == stages.end()) stages.push_back(part);
         }
         LoadProgress::stages(stages);''',
+            ),
+            (
+                '''    auto take = [&](int wi, const std::vector<Task>& tasks, std::atomic<size_t>& next) -> size_t {
+        if (&tasks != &rounds[0] || device_tasks == 0) return next.fetch_add(1);''',
+                '''    if (stream_order && rounds[0].size() > 1) {
+        std::stable_sort(rounds[0].begin(), rounds[0].end(), [&](const Task& a, const Task& b) {
+            const LoadItem& ia = items[a.item];
+            const LoadItem& ib = items[b.item];
+            if (ia.file != ib.file) return ia.file < ib.file;
+            return (ia.off + a.off) < (ib.off + b.off);
+        });
+        basalt::log::info("basalt loader", "stream-order: sorted %zu read tasks by ascending file offset", rounds[0].size());
+    }
+    auto take = [&](int wi, const std::vector<Task>& tasks, std::atomic<size_t>& next) -> size_t {
+        if (&tasks != &rounds[0] || device_tasks == 0 || stream_order) return next.fetch_add(1);''',
+            ),
+            (
+                '''            if (&tasks == &rounds[0] && ti >= device_tasks && device_left.load() == 0) host_label(ti);''',
+                '''            if (&tasks == &rounds[0] && (stream_order ? items[t.item].host != nullptr : ti >= device_tasks) && device_left.load() == 0) host_label(ti);''',
+            ),
+            (
+                '''            if (&tasks == &rounds[0] && ti < device_tasks) {
+                card_placed(it.device);
+                if (device_left.fetch_sub(1) == 1) device_done();
+            }''',
+                '''            if (&tasks == &rounds[0] && (stream_order ? items[t.item].dev != nullptr : ti < device_tasks)) {
+                card_placed(it.device);
+                if (device_left.fetch_sub(1) == 1) device_done();
+            }''',
             ),
             (
                 '''    for (const std::vector<Task>& tasks : rounds) {   // each round's copies are complete before the next round reads them
