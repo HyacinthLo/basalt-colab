@@ -4,8 +4,8 @@
   "basalt_ref": "fork/mistral5-flash",
   "basalt_commit": "7c9e9c9585a38920315cea5dbb75a4dfceb5a6ad",
   "basalt_models": "deepseek41,mistral5",
-  "prebuilt_url": "",
-  "prebuilt_sha256": "",
+  "prebuilt_url": "https://github.com/HyacinthLo/basalt-colab/releases/download/prebuilt-v0.12.0/basalt-v0.12.0-sm120-linux-x64.tar.gz",
+  "prebuilt_sha256": "eb5ff6bb3c7cce3ec92ca2e4ba44855f2c1a176d491c34ec8cb9b8402cb0293c",
   "pack_url": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt",
   "pack_model_id": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
   "packs": {
