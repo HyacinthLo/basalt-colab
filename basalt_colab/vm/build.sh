@@ -115,8 +115,9 @@ if [ ! -x "$S/bin/basalt" ]; then
   done
   GEN_ARGS=()
   command -v ninja >/dev/null 2>&1 && GEN_ARGS=(-G Ninja)
+  CMAKE_MODELS="${BASALT_MODELS//,/;}"
   cmake -S "$S" -B "$S/build" "${GEN_ARGS[@]}" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120 \
-    -DBASALT_MODELS="$BASALT_MODELS" -DBUILD_TESTING=OFF \
+    "-DBASALT_MODELS=$CMAKE_MODELS" -DBUILD_TESTING=OFF \
     > $R/build_cmake.log 2>&1 || { st "basalt cmake FAILED: $(tail -3 $R/build_cmake.log | tr '\n' ' ')"; exit 1; }
   JOBS=$(nproc); [ "$JOBS" -gt 24 ] && JOBS=24
   nice -n 5 cmake --build "$S/build" -j "$JOBS" --target basalt \

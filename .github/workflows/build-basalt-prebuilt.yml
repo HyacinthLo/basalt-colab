@@ -97,11 +97,13 @@ jobs:
           ref = in_ref or in_tag or m.get("basalt_ref") or m["basalt_tag"]
           commit = "" if (in_tag or in_ref) else m.get("basalt_commit", "")
           models = m.get("basalt_models") or "deepseek41,mistral5"
+          cmake_models = ";".join(x.strip() for x in models.replace(";", ",").split(",") if x.strip())
           print(f"tag={tag}")
           print(f"ref={ref}")
           print(f"repo={m['basalt_repo']}")
           print(f"commit={commit}")
           print(f"models={models}")
+          print(f"cmake_models={cmake_models}")
           EOF
         env:
           INPUT_TAG: ${{ inputs.basalt_tag }}
@@ -128,7 +130,7 @@ jobs:
           cmake -S /tmp/basalt -B /tmp/basalt/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES=120 \
-            -DBASALT_MODELS="${{ steps.meta.outputs.models }}" \
+            "-DBASALT_MODELS=${{ steps.meta.outputs.cmake_models }}" \
             -DBUILD_TESTING=OFF
           cmake --build /tmp/basalt/build -j "$(nproc)" --target basalt
           mkdir -p /tmp/dist/bin
