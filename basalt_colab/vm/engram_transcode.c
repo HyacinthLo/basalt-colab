@@ -154,8 +154,45 @@ static inline void pack_scales_k4(const uint8_t sc[8], const uint8_t mn[8], uint
     }
 }
 
+static inline void quantize_k_pack(
+    const float *restrict x,
+    float d_eff,
+    float dmin_eff,
+    const uint8_t sc[8],
+    const uint8_t mn[8],
+    uint8_t *restrict ql,
+    uint8_t *restrict qh,
+    int nmax
+) {
+    if (qh) memset(qh, 0, 32);
+    for (int g = 0; g < 4; ++g) {
+        const float d1 = d_eff * (float)sc[g * 2];
+        const float m1 = dmin_eff * (float)mn[g * 2];
+        const float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+        const float d2 = d_eff * (float)sc[g * 2 + 1];
+        const float m2 = dmin_eff * (float)mn[g * 2 + 1];
+        const float id2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
+        const float *restrict x0 = x + g * 64;
+        const float *restrict x1 = x0 + 32;
+        uint8_t *restrict ql_g = ql + g * 32;
+        const uint8_t u1 = (uint8_t)(1u << (2 * g));
+        const uint8_t u2 = (uint8_t)(2u << (2 * g));
+        for (int l = 0; l < 32; ++l) {
+            int q0 = (int)((x0[l] + m1) * id1 + 0.5f);
+            if (q0 < 0) q0 = 0;
+            else if (q0 > nmax) q0 = nmax;
+            int q1 = (int)((x1[l] + m2) * id2 + 0.5f);
+            if (q1 < 0) q1 = 0;
+            else if (q1 > nmax) q1 = nmax;
+            ql_g[l] = (uint8_t)((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+            if (qh) {
+                qh[l] |= (uint8_t)(((q0 >> 4) ? u1 : 0u) | ((q1 >> 4) ? u2 : 0u));
+            }
+        }
+    }
+}
+
 static inline void quantize_k_row(const float *restrict x, uint8_t *restrict dst, int is_q5k) {
-    const int nmax = is_q5k ? 31 : 15;
     const float inv_nmax = is_q5k ? (1.0f / 31.0f) : (1.0f / 15.0f);
     float scales_f[8];
     float mins_f[8];
@@ -205,54 +242,9 @@ static inline void quantize_k_row(const float *restrict x, uint8_t *restrict dst
     pack_scales_k4(sc, mn, dst + 4);
 
     if (is_q5k) {
-        uint8_t *restrict qh = dst + 16;
-        uint8_t *restrict ql = dst + 48;
-        memset(qh, 0, 32);
-        for (int g = 0; g < 4; ++g) {
-            const float d1 = d_eff * (float)sc[g * 2];
-            const float m1 = dmin_eff * (float)mn[g * 2];
-            const float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
-            const float d2 = d_eff * (float)sc[g * 2 + 1];
-            const float m2 = dmin_eff * (float)mn[g * 2 + 1];
-            const float id2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
-            const float *restrict x0 = x + g * 64;
-            const float *restrict x1 = x0 + 32;
-            uint8_t *restrict ql_g = ql + g * 32;
-            const uint8_t u1 = (uint8_t)(1u << (2 * g));
-            const uint8_t u2 = (uint8_t)(2u << (2 * g));
-            for (int l = 0; l < 32; ++l) {
-                int q0 = (int)((x0[l] + m1) * id1 + 0.5f);
-                if (q0 < 0) q0 = 0;
-                else if (q0 > 31) q0 = 31;
-                int q1 = (int)((x1[l] + m2) * id2 + 0.5f);
-                if (q1 < 0) q1 = 0;
-                else if (q1 > 31) q1 = 31;
-                ql_g[l] = (uint8_t)((q0 & 0x0F) | ((q1 & 0x0F) << 4));
-                qh[l] |= (uint8_t)(((q0 >> 4) ? u1 : 0u) | ((q1 >> 4) ? u2 : 0u));
-            }
-        }
+        quantize_k_pack(x, d_eff, dmin_eff, sc, mn, dst + 48, dst + 16, 31);
     } else {
-        uint8_t *restrict ql = dst + 16;
-        for (int g = 0; g < 4; ++g) {
-            const float d1 = d_eff * (float)sc[g * 2];
-            const float m1 = dmin_eff * (float)mn[g * 2];
-            const float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
-            const float d2 = d_eff * (float)sc[g * 2 + 1];
-            const float m2 = dmin_eff * (float)mn[g * 2 + 1];
-            const float id2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
-            const float *restrict x0 = x + g * 64;
-            const float *restrict x1 = x0 + 32;
-            uint8_t *restrict ql_g = ql + g * 32;
-            for (int l = 0; l < 32; ++l) {
-                int q0 = (int)((x0[l] + m1) * id1 + 0.5f);
-                if (q0 < 0) q0 = 0;
-                else if (q0 > nmax) q0 = nmax;
-                int q1 = (int)((x1[l] + m2) * id2 + 0.5f);
-                if (q1 < 0) q1 = 0;
-                else if (q1 > nmax) q1 = nmax;
-                ql_g[l] = (uint8_t)((q0 & 0x0F) | ((q1 & 0x0F) << 4));
-            }
-        }
+        quantize_k_pack(x, d_eff, dmin_eff, sc, mn, dst + 16, NULL, 15);
     }
 }
 

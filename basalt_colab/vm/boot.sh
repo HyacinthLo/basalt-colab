@@ -22,7 +22,7 @@ export MODEL_URL=${MODEL_URL:-}
 [ -s /content/secrets/hf_hdr ] && export HF_HDR=/content/secrets/hf_hdr
 R=/content/res; V=/content/vm; D=/content/basalt
 mkdir -p "$R" /mnt/ram /content/patch "$D"
-rm -f "$R/READY"
+rm -f "$R/READY" "$R/header.bin" "$R/meta.json"
 # Truncate timeline at boot start so warm restarts are never poisoned by prior FAILED lines
 : > "$R/timeline.txt"
 
@@ -39,26 +39,7 @@ seen() { grep -qE "$1" "$R/timeline.txt"; }
 hdr() { echo "Authorization: Bearer $(cat /content/secrets/key)"; }
 
 # Read pinned URLs & SHA-256 from symmetric models->packs manifest.json
-eval "$(python3 - "$V/manifest.json" "$MODEL_FAMILY" "$MODEL_QUANT" <<'EOF'
-import json, os, shlex, sys
-m = json.load(open(sys.argv[1], encoding="utf-8"))
-fam = sys.argv[2].strip().lower()
-q = sys.argv[3].strip().lower()
-models = m.get("models") or {}
-ms = models.get(fam) or models.get(m.get("default_model", "deepseek41")) or {}
-packs = ms.get("packs") or {}
-pinfo = packs.get(q) or {}
-pack_url = pinfo.get("url", "")
-ablit_url = os.environ.get("ABLIT_URL") or pinfo.get("abliteration_url") or ms.get("abliteration_url", "")
-ablit_sha = os.environ.get("ABLIT_SHA") or pinfo.get("abliteration_sha256") or ms.get("abliteration_sha256", "")
-for env_k, val in (
-    ("ABLIT_URL", ablit_url),
-    ("ABLIT_SHA", ablit_sha),
-    ("MANIFEST_PACK_URL", pack_url),
-):
-    print(f"export {env_k}={shlex.quote(str(val))}")
-EOF
-)"
+eval "$(python3 "$V/_basalt_pack.py" manifest-env "$V/manifest.json" --family "$MODEL_FAMILY" --quant "$MODEL_QUANT")"
 
 [ -n "$MODEL_URL" ] || MODEL_URL="$MANIFEST_PACK_URL"
 if [ -z "$MODEL_URL" ]; then
@@ -131,31 +112,7 @@ else
     avail_g=$(df -BG --output=avail "$mnt" 2>/dev/null | tail -1 | tr -dc '0-9')
     [ "${avail_g:-0}" -ge 120 ] || continue
     probe="$mnt/.basalt_io_probe.$$"
-    w_mibs=$(python3 - "$probe" <<'PYEOF'
-import os, sys, time
-p = sys.argv[1]
-sz = 128 * 1024 * 1024
-try:
-    t0 = time.monotonic()
-    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        buf = b"\x5a" * (4 * 1024 * 1024)
-        for _ in range(sz // len(buf)):
-            os.write(fd, buf)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    dt = max(time.monotonic() - t0, 1e-4)
-    print(int((sz / 1048576.0) / dt))
-except OSError:
-    print(0)
-finally:
-    try:
-        os.unlink(p)
-    except OSError:
-        pass
-PYEOF
-    )
+    w_mibs=$(python3 "$V/_basalt_pack.py" io-probe "$probe")
     if [ "${w_mibs:-0}" -gt 600 ]; then
       SSD_DIR="$mnt/basalt_scratch"
       mkdir -p "$SSD_DIR"
@@ -179,56 +136,7 @@ if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
     NEED_ABLIT=1
   fi
   # Reconcile prior in-place abliteration state on warm re-runs (never double-abliterate or reuse dirty weights)
-  eval "$(python3 - "$ABLIT_INPROG" "$ABLIT_MARKER" "$NEED_ABLIT" "$UNCENSOR_SCALE" "$ABLIT_SHA" "$MODEL_URL" <<'EOF'
-import json, os, sys
-inprog_p, marker_p, need_s, scale_s, sha_s, url_s = sys.argv[1:7]
-need = need_s == "1"
-skip_sha = 0
-still_need = 1 if need else 0
-
-def unlink_quiet(p):
-    if p and os.path.exists(p):
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
-
-if os.path.exists(inprog_p):
-    try:
-        with open(inprog_p, encoding="utf-8") as f:
-            dirty = f.read().strip()
-    except OSError:
-        dirty = ""
-    unlink_quiet(dirty)
-    unlink_quiet(inprog_p)
-    unlink_quiet(marker_p)
-
-if os.path.exists(marker_p):
-    try:
-        with open(marker_p, encoding="utf-8") as f:
-            rec = json.loads(f.read())
-    except Exception:
-        rec = {}
-    target = str(rec.get("target") or "")
-    same = (
-        need
-        and target
-        and os.path.isfile(target)
-        and str(rec.get("scale", "")) == scale_s
-        and str(rec.get("ablit_sha", "")) == sha_s
-        and str(rec.get("model_url", "")) == url_s
-    )
-    if same:
-        skip_sha = 1
-        still_need = 0
-    else:
-        unlink_quiet(target)
-        unlink_quiet(marker_p)
-
-print(f"SKIP_STAGE_SHA={skip_sha}")
-print(f"NEED_ABLIT={still_need}")
-EOF
-  )"
+  eval "$(python3 "$V/_basalt_pack.py" ablit-check "$ABLIT_INPROG" "$ABLIT_MARKER" "$NEED_ABLIT" "$UNCENSOR_SCALE" "$ABLIT_SHA" "$MODEL_URL")"
 
   { bash "$V/build.sh" > "$R/basalt_build.log" 2>&1 && st "basalt built" || st "basalt build FAILED ($(tail -1 "$R/build.txt" 2>/dev/null))"; } &
   PID_BUILD=$!
@@ -268,12 +176,7 @@ EOF
         --data-file "$FLASH_GGUF_TARGET_PATH" \
         --data-base-offset "${FLASH_GGUF_BASE_OFFSET:-0}" \
         --scale "$UNCENSOR_SCALE" > "$R/patch.log" 2>&1; then
-      python3 - "$ABLIT_MARKER" "$FLASH_GGUF_TARGET_PATH" "$UNCENSOR_SCALE" "$ABLIT_SHA" "$MODEL_URL" "${FLASH_STAGE_TIER:-ld_preload}" <<'EOF'
-import json, sys
-out, target, scale, sha, url, tier = sys.argv[1:7]
-with open(out, "w", encoding="utf-8") as f:
-    json.dump({"target": target, "scale": scale, "ablit_sha": sha, "model_url": url, "tier": tier}, f)
-EOF
+      python3 "$V/_basalt_pack.py" ablit-mark "$ABLIT_MARKER" "$FLASH_GGUF_TARGET_PATH" "$UNCENSOR_SCALE" "$ABLIT_SHA" "$MODEL_URL" "${FLASH_STAGE_TIER:-ld_preload}"
       rm -f "$ABLIT_INPROG"
       st "abliteration applied (scale=$UNCENSOR_SCALE)"
     else
@@ -313,8 +216,9 @@ VRAM_GIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/
 VRAM_GIB=${VRAM_GIB:-96.0}
 mountpoint -q /mnt/ram || mount -t tmpfs -o size=${TMPFS_GIB}G tmpfs /mnt/ram
 
-# Inspect remote 64 KiB .basalt header and plan ram+ram / ram+hybrid / ssd+hybrid (fail-fast if > VM RAM+VRAM)
+# Inspect remote 64 KiB .basalt header once (cached to $R/header.bin + $R/meta.json) and plan storage
 PLAN_OUT=$(python3 "$V/basalt_jobs.py" --plan --quant "$MODEL_QUANT" --url "$MODEL_URL" \
+  --header-cache "$R/header.bin" --meta-cache "$R/meta.json" \
   --ssd-dir "$SSD_DIR" --ram-total-gib "$RAM_GIB" --disk-free-gib "$DISK_FREE_GIB" --vram-gib "$VRAM_GIB" \
   --ram-budget "$RAM_BUDGET" --ctx "$CTX" --max-running "$MAX_RUNNING" \
   --engram-transcode "${BASALT_ENGRAM_TRANSCODE:-auto}" 2> "$R/plan_err.txt") || {
@@ -348,6 +252,7 @@ if [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
   PLAN_EXTRA_ARGS=(--engram-plan-out "$R/engram_plan.json" --est-ram-avail-gib "$EST_RAM_AVAIL_GIB")
   [ "${PARALLEL_TAIL:-0}" = 0 ] && PLAN_EXTRA_ARGS+=(--no-initial-ssd)
   python3 "$V/basalt_jobs.py" --quant "$MODEL_QUANT" --url "$MODEL_URL" \
+    --header-cache "$R/header.bin" --meta-cache "$R/meta.json" \
     --backbone-dest "$MODEL_PATH" --backbone-jobs "$R/j_basalt_bb.json" \
     --engram-dest "$ENGRAM_PATH" --engram-jobs "$R/j_basalt_eng.json" \
     --engram-tail-dest "$ENGRAM_TAIL_PATH" --engram-head-bytes "${ENGRAM_HEAD_BYTES:-0}" \
@@ -361,6 +266,7 @@ else
     TC_JOB_ARGS=(--engram-transcode-mode "$ENGRAM_TRANSCODE_MODE" --engram-transcode-bin "$D/engram_transcode")
   fi
   python3 "$V/basalt_jobs.py" --quant "$MODEL_QUANT" --url "$MODEL_URL" \
+    --header-cache "$R/header.bin" --meta-cache "$R/meta.json" \
     --backbone-dest "$MODEL_PATH" --backbone-jobs "$R/j_basalt_bb.json" \
     --engram-dest "$ENGRAM_PATH" --engram-jobs "$R/j_basalt_eng.json" \
     --engram-size-out "$R/engram_size.txt" "${TC_JOB_ARGS[@]}" > "$R/fetch.log" 2>&1 || { st "basalt_jobs FAILED"; exit 1; }

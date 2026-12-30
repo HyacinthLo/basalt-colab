@@ -33,14 +33,16 @@ multi-window lazy Engram on Colab G4:
 
 Usage: python3 patch_basalt.py BASALT_SRC_DIR
 """
-import os, sys
+import os
+import sys
 
 
 def patch_file(src_dir, rel, marker, edits):
     path = os.path.join(src_dir, rel)
     if not os.path.isfile(path):
         sys.exit(f'[PATCH FAIL] {marker}: target file missing in Basalt tree: {rel}')
-    text = open(path, 'r', encoding='utf-8').read()
+    with open(path, encoding='utf-8') as f:
+        text = f.read()
     if marker in text:
         print(f'already patched {rel} ({marker})')
         return

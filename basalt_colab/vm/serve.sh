@@ -5,6 +5,7 @@
 set -uo pipefail
 S=/content/src/basalt
 R=/content/res
+V=/content/vm
 BIN="$S/bin/basalt"
 [ -x "$BIN" ] || BIN="$S/build/bin/basalt"
 export MODEL_FAMILY=${MODEL_FAMILY:-deepseek41}
@@ -31,65 +32,7 @@ export CONV_CACHE_DIR=${CONV_CACHE_DIR:-/content/conv_cache}
 export BASALT_SAMPLING_JSON=${BASALT_SAMPLING_JSON:-}
 mkdir -p "$CONV_CACHE_DIR"
 
-python3 - "$R/basalt_config.json" <<'EOF'
-import json, os, sys
-fam = os.environ.get("MODEL_FAMILY", "deepseek41").strip().lower()
-is_m5 = fam == "mistral5-flash"
-ar = os.environ["ANSWER_ROOM"]
-spec = int(os.environ["SPEC_MAX"])
-max_running = int(os.environ.get("MAX_RUNNING", "0"))
-kvr = os.environ.get("KV_RESIDENT", "auto").strip().lower()
-model = {
-    "model": os.environ["MODEL_PATH"],
-    "alias": os.environ["MODEL_ALIAS"],
-    "gpu": "0",
-    "max-context": int(os.environ["CTX"]),
-    "kv": os.environ["KV_TYPE"],
-    "vision": os.environ["VISION_MODE"],
-    "spec": spec,
-    "answer-room": int(ar) if ar.isdigit() else ar,
-    "idle-unload": 0,
-}
-if is_m5:
-    if kvr in ("", "auto", "host", "ram"):
-        model["kv-resident"] = "host"
-else:
-    model["draft-experts"] = int(os.environ["DRAFT_EXPERTS"]) if spec > 0 else 0
-if max_running > 0:
-    model["max-running"] = max_running
-sampling_raw = os.environ.get("BASALT_SAMPLING_JSON", "").strip()
-if sampling_raw:
-    for k, v in json.loads(sampling_raw).items():
-        model[k] = v
-
-engine = {
-    "vram-reserve-mib": int(os.environ["VRAM_RESERVE"]),
-}
-if int(os.environ["RAM_BUDGET"]) > 0:
-    engine["resident-budget-gib"] = int(os.environ["RAM_BUDGET"])
-if int(os.environ["POOL_WORKERS"]) > 0:
-    engine["pool-workers"] = int(os.environ["POOL_WORKERS"])
-rt = os.environ.get("ROUTING_MODE", "exact").strip().lower()
-if not is_m5 and rt == "balanced":
-    engine["route-prior"] = 0.1
-    engine["route-tail-skip"] = 5
-if int(os.environ["CONV_CACHE_MIB"]) > 0:
-    engine["conversation-cache-disk-mib"] = int(os.environ["CONV_CACHE_MIB"])
-    engine["conversation-cache-dir"] = os.environ["CONV_CACHE_DIR"]
-
-cfg = {
-    "version": 2,
-    "models": [model],
-    "engine": engine,
-    "server": {
-        "host": "127.0.0.1",
-        "port": int(os.environ["PORT"]),
-        "allowed-host": ["*"],
-    },
-}
-with open(sys.argv[1], "w", encoding="utf-8") as f:
-    f.write(json.dumps(cfg, indent=2) + "\n")
-EOF
+python3 "$V/_basalt_pack.py" render-serve-config "$R/basalt_config.json"
 
 if [ -d /mnt/ram/pydeps ]; then
   export PYTHONPATH="/mnt/ram/pydeps${PYTHONPATH:+:$PYTHONPATH}"

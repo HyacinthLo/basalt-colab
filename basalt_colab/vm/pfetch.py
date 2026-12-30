@@ -6,7 +6,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import http.client
 import json
 import os
 import queue
@@ -14,66 +13,22 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 
+_VM_DIR = os.path.dirname(os.path.abspath(__file__))
+if _VM_DIR not in sys.path:
+    sys.path.insert(0, _VM_DIR)
 
-def _load_headers(hdr: str | None) -> dict[str, str]:
-    headers: dict[str, str] = {}
-    if hdr and os.path.exists(hdr):
-        with open(hdr, encoding="utf-8") as f:
-            for line in f:
-                k, _, v = line.strip().partition(":")
-                if k:
-                    headers[k.strip()] = v.strip()
-    return headers
-
-
-def _origin_of(url: str) -> tuple[str, str]:
-    parts = urllib.parse.urlsplit(url)
-    return parts.scheme.lower(), parts.netloc.lower()
+from _basalt_pack import load_auth_headers, pwrite_all, resolve_redirect_url  # noqa: E402
 
 
 def resolve(url: str, hdr: str | None) -> tuple[str, bool]:
     """Resolves 30x redirects once, tracking whether the final URL stays on the original origin."""
-    cur = url
-    orig_origin = _origin_of(url)
-    same_origin = True
-    auth_hdrs = _load_headers(hdr)
-    for _ in range(8):
-        parts = urllib.parse.urlsplit(cur)
-        conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-        conn = conn_cls(parts.netloc, timeout=30)
-        req_hdrs = {"Range": "bytes=0-0", "User-Agent": "basalt-pfetch/1.0"}
-        if same_origin:
-            req_hdrs.update(auth_hdrs)
-        path = parts.path + (f"?{parts.query}" if parts.query else "")
-        try:
-            conn.request("GET", path, headers=req_hdrs)
-            resp = conn.getresponse()
-            resp.read()
-            loc = resp.getheader("Location")
-            if resp.status in (301, 302, 303, 307, 308) and loc:
-                cur = urllib.parse.urljoin(cur, loc)
-                if _origin_of(cur) != orig_origin:
-                    same_origin = False
-                continue
-            if resp.status not in (200, 206):
-                raise RuntimeError(f"resolve HTTP {resp.status} for {url}")
-            return cur, same_origin
-        finally:
-            conn.close()
-    return cur, same_origin
-
-
-def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
-    view = memoryview(data)
-    written = 0
-    total = len(view)
-    while written < total:
-        n = os.pwrite(fd, view[written:], offset + written)
-        if n <= 0:
-            raise OSError("short os.pwrite() wrote 0 bytes")
-        written += n
+    return resolve_redirect_url(
+        url,
+        auth_headers=load_auth_headers(hdr),
+        user_agent="basalt-pfetch/1.0",
+        timeout=30,
+    )
 
 
 def main() -> None:
@@ -161,7 +116,7 @@ def main() -> None:
                             resolved_cache[u] = entry
                         return entry
                     except Exception as e:
-                        say("resolve retry %s: %r" % (os.path.basename(u.split("?")[0]), e))
+                        say(f"resolve retry {os.path.basename(u.split('?')[0])}: {e!r}")
                         time.sleep(2**attempt)
                 return u, True, next_gen
 
@@ -226,7 +181,7 @@ def main() -> None:
                                     p_curl.kill()
                                     got = -1
                                     break
-                                _pwrite_all(dest_fd, buf, off + got)
+                                pwrite_all(dest_fd, buf, off + got)
                                 got += len(buf)
                         except OSError:
                             p_curl.kill()
@@ -258,15 +213,16 @@ def main() -> None:
             now = time.time()
             if now - last >= 5:
                 say(
-                    "%.1f/%.1f GB, last 5 s %.0f MB/s, avg %.0f MB/s"
-                    % (done[0] / 1e9, total / 1e9, (done[0] - last_done) / 1e6 / (now - last), done[0] / 1e6 / max(now - t0, 1e-3))
+                    f"{done[0] / 1e9:.1f}/{total / 1e9:.1f} GB, "
+                    f"last 5 s {(done[0] - last_done) / 1e6 / (now - last):.0f} MB/s, "
+                    f"avg {done[0] / 1e6 / max(now - t0, 1e-3):.0f} MB/s"
                 )
                 last, last_done = now, done[0]
         dt = max(time.time() - t0, 1e-3)
         if errors:
-            say("FAILED %d chunks" % len(errors))
+            say(f"FAILED {len(errors)} chunks")
             sys.exit(1)
-        say("DONE %.2f GB in %.1f s = %.0f MB/s (curl, w=%d, chunk=%dM)" % (done[0] / 1e9, dt, done[0] / 1e6 / dt, nw, a.chunk_mb))
+        say(f"DONE {done[0] / 1e9:.2f} GB in {dt:.1f} s = {done[0] / 1e6 / dt:.0f} MB/s (curl, w={nw}, chunk={a.chunk_mb}M)")
     finally:
         for fd in dest_fds.values():
             try:

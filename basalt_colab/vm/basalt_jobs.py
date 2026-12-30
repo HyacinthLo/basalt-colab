@@ -11,7 +11,26 @@ and plans zero-SSD-expert staging (honoring Stage 0 `--ssd-dir` when fast local 
       Engram sparse SSD (~17-20 GiB Layer 14 2-gram, +4096 B boundary overlap) -> $SSD_DIR/engram_tail.bin (parallel at t=2s!)
   - Fail-fast guard rejects packs whose backbone exceeds zero-SSD-expert VRAM+RAM capacity (e.g. NVFP4).
 """
-import argparse, ctypes, hashlib, json, os, shlex, struct, sys, tempfile, time, urllib.request
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import shlex
+import sys
+import tempfile
+
+_VM_DIR = os.path.dirname(os.path.abspath(__file__))
+if _VM_DIR not in sys.path:
+    sys.path.insert(0, _VM_DIR)
+
+from _basalt_pack import (  # noqa: E402
+    GIB,
+    HEADER_BYTES,
+    fetch_range_bytes,
+    load_auth_headers,
+    parse_basalt_header,
+)
 
 TRANSCODE_SPECS = {
     'q6k_to_q5k': {
@@ -32,70 +51,67 @@ TRANSCODE_SPECS = {
     },
 }
 
-HEADER_BYTES = 65536
-GIB = 1024 ** 3
 SPLIT_ALIGN = 64 * 1024 * 1024  # 64 MiB (page-aligned + pfetch chunk-aligned)
 PAGE_BYTES = 4096
 
+parse_header = parse_basalt_header
+
 
 def _range_get(url, start, end, hdr_file=None, timeout=60, retries=5):
-    headers = {'Range': f'bytes={int(start)}-{int(end)}'}
-    if hdr_file and os.path.exists(hdr_file):
-        with open(hdr_file, encoding='utf-8') as f:
-            for line in f:
-                k, _, v = line.strip().partition(':')
-                if k:
-                    headers[k.strip()] = v.strip()
-    expected = int(end) - int(start) + 1
-    last_err = None
-    for attempt in range(max(1, int(retries))):
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                data = r.read()
-            if len(data) != expected:
-                raise RuntimeError(f'short HTTP range read: got {len(data)} bytes, expected {expected}')
-            return data
-        except Exception as e:
-            last_err = e
-            if attempt + 1 < retries:
-                time.sleep(min(2 ** attempt, 8))
-    raise RuntimeError(f'HTTP range {start}-{end} failed after {retries} attempts: {last_err}')
+    return fetch_range_bytes(
+        url,
+        int(start),
+        int(end) - int(start) + 1,
+        auth_headers=load_auth_headers(hdr_file),
+        timeout=timeout,
+        retries=retries,
+        user_agent='basalt-jobs/1.0',
+    )
 
 
-def parse_header(data):
-    if len(data) != HEADER_BYTES:
-        raise ValueError(f'expected {HEADER_BYTES} header bytes, got {len(data)}')
-    magic, ver, nsec, file_bytes, part, extra_parts = struct.unpack('<8sIIQBB', data[:26])
-    if magic != b'BASALTMF' or ver not in (2, 3):
-        raise ValueError(f'bad basalt header: magic={magic!r} ver={ver}')
-    if ver == 3 and (part != 0 or extra_parts != 0):
-        raise ValueError(
-            f'multi-part BASALTMF v3 pack (part={part}, extra_parts={extra_parts}) is not supported for single-file G4 staging'
-        )
-    sections = []
-    for i in range(nsec):
-        off = 64 + i * 128
-        name_b, soff, sbytes, sha = struct.unpack('<64sQQ32s', data[off:off + 112])
-        name = name_b.split(b'\x00', 1)[0].decode('utf-8')
-        sections.append({'name': name, 'offset': soff, 'bytes': sbytes, 'sha256': sha.hex()})
-    return file_bytes, sections
+def read_header(url, hdr_file=None, cache_file=None):
+    if cache_file and os.path.isfile(cache_file):
+        with open(cache_file, 'rb') as f:
+            raw = f.read()
+        if len(raw) == HEADER_BYTES:
+            return parse_header(raw)
+    raw = _range_get(url, 0, HEADER_BYTES - 1, hdr_file=hdr_file)
+    parsed = parse_header(raw)
+    if cache_file:
+        parent = os.path.dirname(os.path.abspath(cache_file))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f'{cache_file}.tmp.{os.getpid()}'
+        with open(tmp, 'wb') as f:
+            f.write(raw)
+        os.replace(tmp, cache_file)
+    return parsed
 
 
-def read_header(url, hdr_file=None):
-    return parse_header(_range_get(url, 0, HEADER_BYTES - 1, hdr_file=hdr_file))
-
-
-def read_meta(url, sections, hdr_file=None):
+def read_meta(url, sections, hdr_file=None, cache_file=None):
     """Fetches and parses the small BASALTMF v2/v3 `meta` JSON section via HTTP Range (fail-fast on error)."""
     meta_sec = next((s for s in sections if s['name'] == 'meta' and s['bytes'] > 0), None)
     if meta_sec is None:
         return {}
+    if cache_file and os.path.isfile(cache_file):
+        with open(cache_file, 'rb') as f:
+            raw = f.read()
+        if len(raw) == meta_sec['bytes']:
+            return json.loads(raw.decode('utf-8'))
     raw = _range_get(url, meta_sec['offset'], meta_sec['offset'] + meta_sec['bytes'] - 1, hdr_file=hdr_file)
     try:
-        return json.loads(raw.decode('utf-8'))
+        parsed = json.loads(raw.decode('utf-8'))
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         raise RuntimeError(f'corrupt BASALTMF meta section JSON: {e}') from e
+    if cache_file:
+        parent = os.path.dirname(os.path.abspath(cache_file))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f'{cache_file}.tmp.{os.getpid()}'
+        with open(tmp, 'wb') as f:
+            f.write(raw)
+        os.replace(tmp, cache_file)
+    return parsed
 
 
 def extract_engram_subtables(meta, engram_bytes):
@@ -238,16 +254,16 @@ def plan_engram_windows(engram_bytes, avail_ram_gib, engram_info=None, reserve_g
             cand_lo = (int(st['byte_lo']) // SPLIT_ALIGN) * SPLIT_ALIGN
             cand_hi = min(eng, ((int(st['byte_hi']) + SPLIT_ALIGN - 1) // SPLIT_ALIGN) * SPLIT_ALIGN)
             merged = _merge_ranges(selected + [(cand_lo, cand_hi)])
-            if sum(h - l for l, h in merged) <= budget_bytes:
+            if sum(hi - lo for lo, hi in merged) <= budget_bytes:
                 selected = merged
                 continue
             # Extend an adjacent RAM window into cold 3/4-gram subtables without fragmenting or chewing 2-gram headroom.
             if int(st['ngram']) >= 3:
-                cur_bytes = sum(h - l for l, h in selected)
+                cur_bytes = sum(hi - lo for lo, hi in selected)
                 rem = ((budget_bytes - cur_bytes) // SPLIT_ALIGN) * SPLIT_ALIGN
                 if rem >= SPLIT_ALIGN:
-                    touch_hi = any(l <= cand_hi <= h for l, h in selected)
-                    touch_lo = any(l <= cand_lo <= h for l, h in selected)
+                    touch_hi = any(lo <= cand_hi <= hi for lo, hi in selected)
+                    touch_lo = any(lo <= cand_lo <= hi for lo, hi in selected)
                     if touch_hi or touch_lo:
                         if touch_hi:
                             p_lo = max(cand_lo, ((cand_hi - rem) // SPLIT_ALIGN) * SPLIT_ALIGN)
@@ -256,7 +272,7 @@ def plan_engram_windows(engram_bytes, avail_ram_gib, engram_info=None, reserve_g
                             p_lo = cand_lo
                             p_hi = min(cand_hi, cand_lo + rem)
                         trial = _merge_ranges(selected + [(p_lo, p_hi)])
-                        if sum(h - l for l, h in trial) <= budget_bytes:
+                        if sum(hi - lo for lo, hi in trial) <= budget_bytes:
                             selected = trial
         ram_windows = selected
     else:
@@ -277,8 +293,8 @@ def plan_engram_windows(engram_bytes, avail_ram_gib, engram_info=None, reserve_g
         'ram_windows': ram_windows,
         'ssd_ranges': ssd_ranges,
         'cache_skip_rows': cache_skip_rows,
-        'ram_bytes': sum(h - l for l, h in ram_windows),
-        'ssd_bytes': sum(h - l for l, h in ssd_ranges),
+        'ram_bytes': sum(hi - lo for lo, hi in ram_windows),
+        'ssd_bytes': sum(hi - lo for lo, hi in ssd_ranges),
     }
 
 
@@ -820,6 +836,8 @@ def main():
     ap.add_argument('--engram-dst-type', default='')
     ap.add_argument('--engram-dst-type-id', type=int, default=0)
     ap.add_argument('--engram-dst-row-bytes', type=int, default=0)
+    ap.add_argument('--header-cache', default=None, help='Optional local path to cache the 64 KiB BASALTMF header')
+    ap.add_argument('--meta-cache', default=None, help='Optional local path to cache the BASALTMF meta JSON section')
     args = ap.parse_args()
 
     if args.test_punch:
@@ -883,7 +901,7 @@ def main():
         sys.exit(f'--url is required (got quant={args.quant!r})')
 
     hf_hdr = os.environ.get('HF_HDR')
-    file_bytes, sections = read_header(url, hf_hdr)
+    file_bytes, sections = read_header(url, hf_hdr, cache_file=args.header_cache)
 
     if args.plan:
         bb_bytes, eng_bytes = summarize_sections(sections)
@@ -899,7 +917,7 @@ def main():
                 and (tc_pol != 'auto' or (ram_need + eng_gib) > (float(args.ram_total_gib) - 8.0))
             )
             if need_meta:
-                meta = read_meta(url, sections, hf_hdr)
+                meta = read_meta(url, sections, hf_hdr, cache_file=args.meta_cache)
                 tc = choose_engram_transcode(
                     bb_bytes,
                     eng_bytes,
@@ -973,7 +991,7 @@ def main():
     eng_total = eng_sec['bytes'] if eng_sec is not None else 0
 
     if args.engram_plan_out and args.engram_tail_dest and eng_sec is not None:
-        meta = read_meta(url, sections, hf_hdr)
+        meta = read_meta(url, sections, hf_hdr, cache_file=args.meta_cache)
         engram_info = extract_engram_subtables(meta, eng_total)
         if args.no_initial_ssd:
             initial_ssd = []

@@ -15,119 +15,60 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import hashlib
 import http.client
 import os
 import shlex
 import shutil
 import ssl
-import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
-GIB = 1024**3
-MIB = 1024**2
-HEADER_BYTES = 65536
+_VM_DIR = os.path.dirname(os.path.abspath(__file__))
+if _VM_DIR not in sys.path:
+    sys.path.insert(0, _VM_DIR)
 
-
-def parse_basalt_header(buf: bytes) -> tuple[int, list[dict[str, object]]]:
-    if len(buf) < HEADER_BYTES:
-        raise ValueError(f"short header: {len(buf)} bytes")
-    magic, version, n_sections, file_bytes, part, extra_parts = struct.unpack_from("<8sIIQBB", buf, 0)
-    if magic != b"BASALTMF":
-        raise ValueError(f"bad magic: {magic!r}")
-    if version not in (2, 3):
-        raise ValueError(f"unsupported basalt version: {version}")
-    if version == 3 and (part != 0 or extra_parts != 0):
-        raise ValueError(f"expected single-part pack, got part={part} extra_parts={extra_parts}")
-    sections: list[dict[str, object]] = []
-    for i in range(n_sections):
-        base = 64 + i * 128
-        if base + 112 > len(buf):
-            raise ValueError("section table exceeds 64 KiB header")
-        name_b, s_off, s_bytes, sha = struct.unpack_from("<64sQQ32s", buf, base)
-        name = name_b.split(b"\x00", 1)[0].decode("utf-8")
-        sections.append({"name": name, "offset": s_off, "bytes": s_bytes, "sha256": sha.hex()})
-    return file_bytes, sections
-
-
-def load_auth_header(auth_file: str | None) -> str | None:
-    if auth_file and os.path.isfile(auth_file):
-        lines = Path(auth_file).read_text(encoding="utf-8").strip().splitlines()
-        raw = lines[0].strip() if lines else ""
-        if raw:
-            return raw if raw.lower().startswith("authorization:") else f"Authorization: Bearer {raw}"
-    tok = os.environ.get("HF_TOKEN", "").strip()
-    if tok:
-        return f"Authorization: Bearer {tok}"
-    return None
+from _basalt_pack import (  # noqa: E402
+    GIB,
+    HEADER_BYTES,
+    MIB,
+    auth_header_to_dict,
+    load_auth_header,
+    parse_basalt_header,
+    pwrite_all,
+    verify_section_sha256,
+)
+from _basalt_pack import (  # noqa: E402
+    fetch_range_bytes as _fetch_range_bytes,
+)
+from _basalt_pack import (  # noqa: E402
+    resolve_redirect_url as _resolve_redirect_url,
+)
 
 
 def resolve_redirect_url(url: str, auth_header: str | None) -> tuple[str, bool]:
     """Resolve 30x redirect chain once, stripping Authorization cross-origin."""
-    cur = url
-    orig_host = urllib.parse.urlsplit(url).netloc.lower()
-    same_origin = True
-    for _ in range(8):
-        parts = urllib.parse.urlsplit(cur)
-        conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-        conn = conn_cls(parts.netloc, timeout=20)
-        hdrs = {"User-Agent": "basalt-stage/1.0"}
-        if same_origin and auth_header:
-            k, _, v = auth_header.partition(":")
-            hdrs[k.strip()] = v.strip()
-        path = parts.path + (f"?{parts.query}" if parts.query else "")
-        try:
-            conn.request("HEAD", path, headers=hdrs)
-            resp = conn.getresponse()
-            resp.read()
-            loc = resp.getheader("Location")
-            if resp.status in (301, 302, 303, 307, 308) and loc:
-                cur = urllib.parse.urljoin(cur, loc)
-                if urllib.parse.urlsplit(cur).netloc.lower() != orig_host:
-                    same_origin = False
-                continue
-            return cur, same_origin
-        finally:
-            conn.close()
-    return cur, same_origin
+    return _resolve_redirect_url(
+        url,
+        auth_headers=auth_header_to_dict(auth_header),
+        user_agent="basalt-stage/1.0",
+        timeout=20,
+    )
 
 
 def fetch_range_bytes(url: str, start: int, length: int, auth_header: str | None) -> bytes:
-    last_err: Exception | None = None
-    for attempt in range(5):
-        try:
-            resolved, same_origin = resolve_redirect_url(url, auth_header)
-            req = urllib.request.Request(resolved, headers={"Range": f"bytes={start}-{start + length - 1}"})
-            if same_origin and auth_header:
-                k, _, v = auth_header.partition(":")
-                req.add_header(k.strip(), v.strip())
-            with urllib.request.urlopen(req, timeout=30) as r:
-                data = r.read()
-            if len(data) != length:
-                raise RuntimeError(f"short range read: got {len(data)}, expected {length}")
-            return data
-        except Exception as e:
-            last_err = e
-            if attempt + 1 < 5:
-                time.sleep(min(2**attempt, 8))
-    raise RuntimeError(f"failed to fetch range {start}..{start + length - 1}: {last_err}")
-
-
-def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
-    view = memoryview(data)
-    written = 0
-    total = len(view)
-    while written < total:
-        n = os.pwrite(fd, view[written:], offset + written)
-        if n <= 0:
-            raise OSError("short os.pwrite() wrote 0 bytes")
-        written += n
+    return _fetch_range_bytes(
+        url,
+        start,
+        length,
+        auth_headers=auth_header_to_dict(auth_header),
+        timeout=30,
+        retries=5,
+        user_agent="basalt-stage/1.0",
+    )
 
 
 def parallel_download_range(
@@ -234,7 +175,7 @@ def parallel_download_range(
                         buf = resp.read(min(1024 * 1024, n - written))
                         if not buf:
                             break
-                        _pwrite_all(fd, buf, local_off + written)
+                        pwrite_all(fd, buf, local_off + written)
                         written += len(buf)
                     if resp.will_close or written != n:
                         _close_thread_conn()
@@ -287,25 +228,6 @@ def parallel_download_range(
                 pass
 
     os.replace(tmp_path, dest_path)
-
-
-def verify_section_sha256(file_path: Path, rel_offset: int, length: int, expected_hex: str, name: str) -> None:
-    if not expected_hex or expected_hex == "0" * 64:
-        return
-    h = hashlib.sha256()
-    with open(file_path, "rb") as f:
-        f.seek(rel_offset)
-        rem = length
-        while rem > 0:
-            chunk = f.read(min(8 * MIB, rem))
-            if not chunk:
-                raise RuntimeError(f"unexpected EOF verifying {name}")
-            h.update(chunk)
-            rem -= len(chunk)
-    got = h.hexdigest()
-    if got != expected_hex:
-        raise RuntimeError(f"SHA256 mismatch on {name}: expected {expected_hex}, got {got}")
-    print(f"[stage] verified SHA256 ok: {name} ({length / MIB:.2f} MiB)", flush=True)
 
 
 def probe_nvme_direct(need_bytes: int) -> Path | None:

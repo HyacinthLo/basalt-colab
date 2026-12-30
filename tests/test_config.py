@@ -250,8 +250,8 @@ class ConfigAndUnitTests(unittest.TestCase):
 
     def test_serve_sh_v2_schema_jobs_and_abliterate(self) -> None:
         serve_sh = (self.p.vm_dir / "serve.sh").read_text(encoding="utf-8")
-        m = re.search(r"python3 - \"\$R/basalt_config\.json\" <<'EOF'\n(.*?)\nEOF", serve_sh, re.S)
-        self.assertIsNotNone(m)
+        self.assertIn('python3 "$V/_basalt_pack.py" render-serve-config "$R/basalt_config.json"', serve_sh)
+        pack_cli = str(self.p.vm_dir / "_basalt_pack.py")
         cfg_path = self.tmp / "basalt_config.json"
         env = dict(
             os.environ,
@@ -262,7 +262,7 @@ class ConfigAndUnitTests(unittest.TestCase):
             MODEL_PATH="/mnt/ram/model.basalt", ENGRAM_PATH="/mnt/ram/engram.bin",
             BASALT_SAMPLING_JSON='{"temperature":0.7,"top-p":0.95}',
         )
-        r = subprocess.run([sys.executable, "-c", m.group(1), str(cfg_path)], env=env, capture_output=True, text=True)
+        r = subprocess.run([sys.executable, pack_cli, "render-serve-config", str(cfg_path)], env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         doc = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(doc["version"], 2)
@@ -281,7 +281,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
         # Opt-in balanced routing sets route-prior=0.1, route-tail-skip=5, and explicit pool-workers
         env_bal = dict(env, ROUTING_MODE="balanced", POOL_WORKERS="12")
-        self.assertEqual(subprocess.run([sys.executable, "-c", m.group(1), str(cfg_path)], env=env_bal).returncode, 0)
+        self.assertEqual(subprocess.run([sys.executable, pack_cli, "render-serve-config", str(cfg_path)], env=env_bal).returncode, 0)
         doc_bal = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual((doc_bal["engine"]["route-prior"], doc_bal["engine"]["route-tail-skip"]), (0.1, 5))
         self.assertEqual(doc_bal["engine"]["pool-workers"], 12)
@@ -289,7 +289,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
         # Solo lossless sets max-running=1, vram-reserve=400, and zero lossy routing flags
         env_solo = dict(env, ROUTING_MODE="exact", MAX_RUNNING="1", VRAM_RESERVE="400")
-        self.assertEqual(subprocess.run([sys.executable, "-c", m.group(1), str(cfg_path)], env=env_solo).returncode, 0)
+        self.assertEqual(subprocess.run([sys.executable, pack_cli, "render-serve-config", str(cfg_path)], env=env_solo).returncode, 0)
         doc_s = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertNotIn("parallel", doc_s["models"][0])
         self.assertNotIn("kv-resident", doc_s["models"][0])
@@ -299,14 +299,14 @@ class ConfigAndUnitTests(unittest.TestCase):
 
         # Mistral 5 Flash defaults KV_RESIDENT=auto -> kv-resident="host" (Host RAM KV) and omits draft-experts
         env_m5_auto = dict(env, MODEL_FAMILY="mistral5-flash", MODEL_ALIAS="Mistral-5-Flash-Preview-MXFP4", SPEC_MAX="4", KV_RESIDENT="auto")
-        self.assertEqual(subprocess.run([sys.executable, "-c", m.group(1), str(cfg_path)], env=env_m5_auto).returncode, 0)
+        self.assertEqual(subprocess.run([sys.executable, pack_cli, "render-serve-config", str(cfg_path)], env=env_m5_auto).returncode, 0)
         doc_m5 = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(doc_m5["models"][0]["kv-resident"], "host")
         self.assertNotIn("draft-experts", doc_m5["models"][0])
 
         # Mistral 5 Flash KV_RESIDENT=0 omits kv-resident (VRAM KV)
         env_m5_vram = dict(env_m5_auto, KV_RESIDENT="0")
-        self.assertEqual(subprocess.run([sys.executable, "-c", m.group(1), str(cfg_path)], env=env_m5_vram).returncode, 0)
+        self.assertEqual(subprocess.run([sys.executable, pack_cli, "render-serve-config", str(cfg_path)], env=env_m5_vram).returncode, 0)
         doc_m5_v = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertNotIn("kv-resident", doc_m5_v["models"][0])
 
@@ -345,7 +345,7 @@ class ConfigAndUnitTests(unittest.TestCase):
             struct.pack_into("<8sIIQBB", hdr_v3_multi, 0, b"BASALTMF", 3, len(sections), file_bytes, 0, 1)
             with self.assertRaises(ValueError):
                 bj.parse_header(bytes(hdr_v3_multi))
-            with self.assertRaises(AssertionError):
+            with self.assertRaises(ValueError):
                 ab.parse_basalt_header(bytes(hdr_v3_multi))
 
             # Split Engram build_jobs produces contiguous head + tail summing to total engram
@@ -1819,6 +1819,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
         sys.path.insert(0, str(self.p.vm_dir))
         try:
+            import _basalt_pack as bp  # type: ignore[import-not-found]
             import basalt_jobs as bj  # type: ignore[import-not-found]
             import pfetch as pf  # type: ignore[import-not-found]
             import stage_flash as sf  # type: ignore[import-not-found]
@@ -1836,7 +1837,7 @@ class ConfigAndUnitTests(unittest.TestCase):
             err_port = err_srv.server_address[1]
             threading.Thread(target=err_srv.serve_forever, daemon=True).start()
             try:
-                with unittest.mock.patch.object(bj.time, "sleep", return_value=None):
+                with unittest.mock.patch.object(bp.time, "sleep", return_value=None):
                     with self.assertRaises(RuntimeError):
                         bj.read_meta(
                             f"http://127.0.0.1:{err_port}/pack.basalt",
@@ -1845,6 +1846,44 @@ class ConfigAndUnitTests(unittest.TestCase):
             finally:
                 err_srv.shutdown()
                 err_srv.server_close()
+
+            # 1b. basalt_jobs.read_header(..., cache_file=...) hits HTTP only once across repeated calls
+            hdr_blob = bytearray(bp.HEADER_BYTES)
+            struct.pack_into("<8sIIQBB", hdr_blob, 0, b"BASALTMF", 3, 1, bp.HEADER_BYTES + 16, 0, 0)
+            struct.pack_into("<64sQQ", hdr_blob, 64, b"meta", bp.HEADER_BYTES, 16)
+            hdr_gets = [0]
+
+            class _HdrOnceHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: object) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    m_rng = re.match(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+                    if m_rng:
+                        a, b = int(m_rng.group(1)), int(m_rng.group(2))
+                        if b > 0:
+                            hdr_gets[0] += 1
+                        chunk = bytes(hdr_blob[a:b + 1])
+                        self.send_response(206)
+                        self.send_header("Content-Length", str(len(chunk)))
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                    else:
+                        self.send_response(200)
+                        self.end_headers()
+
+            hdr_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HdrOnceHandler)
+            hdr_port = hdr_srv.server_address[1]
+            threading.Thread(target=hdr_srv.serve_forever, daemon=True).start()
+            try:
+                cache_p = str(self.tmp / "hdr_cache.bin")
+                fb1, secs1 = bj.read_header(f"http://127.0.0.1:{hdr_port}/p.basalt", cache_file=cache_p)
+                fb2, secs2 = bj.read_header(f"http://127.0.0.1:{hdr_port}/p.basalt", cache_file=cache_p)
+                self.assertEqual((fb1, secs1), (fb2, secs2))
+                self.assertEqual(hdr_gets[0], 1)
+            finally:
+                hdr_srv.shutdown()
+                hdr_srv.server_close()
 
             # 2. stage_flash.parallel_download_range rejects HTTP 200 when remote_start > 0 and cleans .part
             class _Always200Handler(http.server.BaseHTTPRequestHandler):

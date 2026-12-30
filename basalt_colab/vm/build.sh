@@ -7,21 +7,7 @@ st() { echo "$(date +%T) $*" >> $R/build.txt; }
 mkdir -p $R /content/src $D
 st "basalt build start"
 
-eval "$(python3 - "$V/manifest.json" <<'EOF'
-import json, shlex, sys
-m = json.load(open(sys.argv[1], encoding="utf-8"))
-vals = {
-    "BASALT_REPO": m.get("basalt_repo", ""),
-    "PIN_TAG": m.get("basalt_ref") or m.get("basalt_tag", ""),
-    "PIN_COMMIT": m.get("basalt_commit", ""),
-    "BASALT_MODELS": m.get("basalt_models") or "deepseek41,mistral5",
-    "MANIFEST_PREBUILT_URL": m.get("prebuilt_url", ""),
-    "MANIFEST_PREBUILT_SHA": m.get("prebuilt_sha256", ""),
-}
-for env_k, val in vals.items():
-    print(f"{env_k}={shlex.quote(str(val))}")
-EOF
-)"
+eval "$(python3 "$V/_basalt_pack.py" build-env "$V/manifest.json")"
 
 REF="${BASALT_REF:-$PIN_TAG}"
 PREBUILT_URL="${BASALT_PREBUILT_URL:-}"
@@ -104,37 +90,7 @@ fi
 
 PYDEPS=/mnt/ram/pydeps
 MISSING_REQ=$R/missing_req.txt
-PYTHONPATH="$PYDEPS${PYTHONPATH:+:$PYTHONPATH}" python3 - "$S/uv.lock" "$MISSING_REQ" <<'EOF'
-import importlib.metadata, sys, tomllib
-from pathlib import Path
-
-lock_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
-
-def installed_ver(name: str) -> str | None:
-    try:
-        return importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError:
-        return None
-
-lines: list[str] = []
-if lock_path.is_file():
-    # Basalt v0.8.0+ serve/doctor.py enforces exact version parity against uv.lock for every project dep
-    lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
-    packages = lock.get("package", [])
-    versions = {p["name"]: str(p.get("version", "")) for p in packages if "name" in p}
-    project = next((p for p in packages if (p.get("source") or {}).get("virtual") == "."), None)
-    if project is not None:
-        for dep in project.get("dependencies", []):
-            name = str(dep.get("name", "")).strip()
-            ver = versions.get(name, "")
-            if not name:
-                continue
-            have = installed_ver(name)
-            if have is None or (ver and have != ver):
-                lines.append(f"{name}=={ver}" if ver else name)
-
-out_path.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
-EOF
+PYTHONPATH="$PYDEPS${PYTHONPATH:+:$PYTHONPATH}" python3 "$V/_basalt_pack.py" uv-missing "$S/uv.lock" "$MISSING_REQ"
 if [ -s "$MISSING_REQ" ]; then
   if mountpoint -q /mnt/ram 2>/dev/null; then
     mkdir -p "$PYDEPS" /mnt/ram/tmp

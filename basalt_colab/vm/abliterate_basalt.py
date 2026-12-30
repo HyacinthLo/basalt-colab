@@ -14,10 +14,25 @@ Usage:
   python3 abliterate_basalt.py VIRTUAL.basalt EDIT.npz ABLITERATE_BIN \\
       --header-file head.bin --data-file tail.bin --data-base-offset EXP_END [--scale 1.0]
 """
-import argparse, ast, json, os, re, struct, subprocess, sys, tempfile, zipfile
+import argparse
+import ast
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+_VM_DIR = os.path.dirname(os.path.abspath(__file__))
+if _VM_DIR not in sys.path:
+    sys.path.insert(0, _VM_DIR)
+
+from _basalt_pack import HEADER_BYTES  # noqa: E402
+from _basalt_pack import parse_basalt_header as _parse_basalt_header_list  # noqa: E402
 
 DS41_TARGET_RE = re.compile(r'^blk\.(\d+)\.(attn_output_b|ffn_down_shexp)\.weight$')
-HEADER_BYTES = 65536
 
 
 def load_npy(raw):
@@ -139,19 +154,8 @@ def parse_mistral5_blocks(pattern):
 
 
 def parse_basalt_header(hdr_bytes):
-    assert len(hdr_bytes) == HEADER_BYTES
-    magic, ver, nsec, file_bytes, part, extra_parts = struct.unpack('<8sIIQBB', hdr_bytes[:26])
-    assert magic == b'BASALTMF' and ver in (2, 3), f'not a BASALTMF v2/v3 file: magic={magic!r} ver={ver}'
-    if ver == 3:
-        assert part == 0 and extra_parts == 0, (
-            f'multi-part BASALTMF v3 pack (part={part}, extra_parts={extra_parts}) is not supported for in-place abliteration'
-        )
-    secs = {}
-    for i in range(nsec):
-        entry_off = 64 + i * 128
-        name_b, soff, sbytes = struct.unpack('<64sQQ', hdr_bytes[entry_off:entry_off + 80])
-        name = name_b.split(b'\x00', 1)[0].decode('utf-8')
-        secs[name] = (soff, sbytes, entry_off)
+    file_bytes, sections = _parse_basalt_header_list(hdr_bytes)
+    secs = {s["name"]: (s["offset"], s["bytes"], s["entry_off"]) for s in sections}
     return file_bytes, secs
 
 
