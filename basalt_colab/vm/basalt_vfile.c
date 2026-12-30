@@ -772,7 +772,7 @@ struct PrefetchState {
     pthread_cond_t cv_readers;
 
     PrefetchSlot* slots;
-    bool workers_paused;
+    _Atomic bool workers_paused;
     int loading_cnt;
     int active_readers;
 
@@ -894,10 +894,12 @@ static PrefetchSlot* pf_pick_evict_slot_locked(PrefetchState* pf, bool is_demand
 }
 
 static void pf_reap_idle_locked(PrefetchState* pf, double now_s, bool force) {
-    if (pf->workers_paused || !pf->has_reader) return;
+    if (atomic_load_explicit(&pf->workers_paused, memory_order_relaxed) || !pf->has_reader) return;
     if (pf->loading_cnt > 0 || pf->active_readers > 0 || pf->demand_len > 0) return;
     double idle_s = now_s - pf->last_read_mono;
-    double threshold = pf->last_blk_touched ? 1.0 : 3.0;
+    bool pass_complete = (pf->last_blk_touched && pf->total_bytes_served >= (pf->reg->len * 3ull) / 4ull)
+                         || (pf->total_bytes_served >= (pf->reg->len * 85ull) / 100ull);
+    double threshold = (pf->last_blk_touched || pass_complete) ? 1.0 : 3.0;
     if (!force && idle_s < threshold) return;
 
     int freed = 0;
@@ -912,8 +914,8 @@ static void pf_reap_idle_locked(PrefetchState* pf, double now_s, bool force) {
         s->consumed = 0;
         s->len = 0;
     }
-    pf->workers_paused = true;
-    if (pf->last_blk_touched || force) {
+    atomic_store_explicit(&pf->workers_paused, true, memory_order_release);
+    if (pass_complete) {
         atomic_store_explicit(&pf->initial_pass_done, true, memory_order_release);
     }
     double dt = pf->last_read_mono - pf->first_read_mono;
@@ -921,14 +923,15 @@ static void pf_reap_idle_locked(PrefetchState* pf, double now_s, bool force) {
     fprintf(
         stderr,
         "[basalt_vfile] prefetch released: %.2f GiB fetched, %.2f GiB served in %.1fs "
-        "(%.0f MB/s, hits=%" PRIu64 ", misses=%" PRIu64 ", freed=%d slots)\n",
+        "(%.0f MB/s, hits=%" PRIu64 ", misses=%" PRIu64 ", freed=%d slots, complete=%d)\n",
         (double) pf->total_bytes_fetched / 1073741824.0,
         (double) pf->total_bytes_served / 1073741824.0,
         dt,
         (double) pf->total_bytes_fetched / 1e6 / dt,
         pf->hits,
         pf->misses,
-        freed
+        freed,
+        (int) pass_complete
     );
     pthread_cond_broadcast(&pf->cv_workers);
 }
@@ -954,7 +957,7 @@ static void* prefetch_worker_main(void* arg) {
 
     pthread_mutex_lock(&pf->mu);
     for (;;) {
-        if (pf->workers_paused) {
+        if (atomic_load_explicit(&pf->workers_paused, memory_order_relaxed)) {
             if (c) {
                 pthread_mutex_unlock(&pf->mu);
                 g_curl.easy_cleanup(c);
@@ -1016,7 +1019,7 @@ static void* prefetch_worker_main(void* arg) {
 
         if (!have_work) {
             pf_reap_idle_locked(pf, vfile_now_mono(), false);
-            if (pf->workers_paused) continue;
+            if (atomic_load_explicit(&pf->workers_paused, memory_order_relaxed)) continue;
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_sec += 1;
@@ -1070,13 +1073,19 @@ static PrefetchState* prefetch_ensure_started(Region* reg, size_t req_len) {
     if (!g_prefetch_env || g_prefetch_workers <= 0 || reg->len < g_prefetch_min_bytes) {
         return NULL;
     }
+    // Check fast path under reg->pf_mu; reap other regions only outside reg->pf_mu to avoid lock inversion.
     pthread_mutex_lock(&reg->pf_mu);
     PrefetchState* pf = reg->pf;
     if (pf) {
         pid_t cur_pid = getpid();
         bool done = atomic_load_explicit(&pf->initial_pass_done, memory_order_acquire);
+        bool paused = atomic_load_explicit(&pf->workers_paused, memory_order_acquire);
         pthread_mutex_unlock(&reg->pf_mu);
         if (pf->owner_pid != cur_pid || done) return NULL;
+        if (paused) {
+            if (req_len < (256u << 10)) return NULL;
+            pf_reap_other_regions(reg);
+        }
         return pf;
     }
     // Do not spin up 64-96 speculative workers for tiny metadata/fingerprint probes (< 256 KiB).
@@ -1084,8 +1093,22 @@ static PrefetchState* prefetch_ensure_started(Region* reg, size_t req_len) {
         pthread_mutex_unlock(&reg->pf_mu);
         return NULL;
     }
-    // Free any previously finished HTTP region's mmap ring before allocating this region's ring.
+    pthread_mutex_unlock(&reg->pf_mu);
+
+    // Free any previously finished or preempted HTTP region's mmap ring before allocating this region's ring.
     pf_reap_other_regions(reg);
+
+    pthread_mutex_lock(&reg->pf_mu);
+    pf = reg->pf;
+    if (pf) {
+        pid_t cur_pid = getpid();
+        bool done = atomic_load_explicit(&pf->initial_pass_done, memory_order_acquire);
+        bool paused = atomic_load_explicit(&pf->workers_paused, memory_order_acquire);
+        pthread_mutex_unlock(&reg->pf_mu);
+        if (pf->owner_pid != cur_pid || done) return NULL;
+        if (paused && req_len < (256u << 10)) return NULL;
+        return pf;
+    }
 
     pthread_once(&g_curl.once, init_curl_once);
     if (!g_curl.ok || !resolve_http_region(reg, 0)) {
@@ -1192,13 +1215,19 @@ static bool prefetch_read_region(PrefetchState* pf, uint64_t abs_off, uint8_t* d
                 wake_workers = true;
             }
         }
-        if (pf->workers_paused) {
-            pf->workers_paused = false;
+        if (atomic_load_explicit(&pf->workers_paused, memory_order_relaxed)) {
+            atomic_store_explicit(&pf->workers_paused, false, memory_order_release);
             pf->first_read_mono = now_s;
             pf->next_spec_blk = blk;
             pf->max_reader_blk = blk;
             pf->last_blk_touched = false;
             wake_workers = true;
+            fprintf(
+                stderr,
+                "[basalt_vfile] prefetch resumed: region=%.2f GiB blk=%" PRIu64 "\n",
+                (double) pf->reg->len / 1073741824.0,
+                blk
+            );
         }
         if (wake_workers) {
             pthread_cond_broadcast(&pf->cv_workers);

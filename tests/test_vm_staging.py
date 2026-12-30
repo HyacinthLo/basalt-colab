@@ -1301,6 +1301,7 @@ print("PREFETCH_STRESS_OK")
             self.assertIn("PREFETCH_STRESS_OK", r_pf.stdout)
             self.assertIn("[basalt_vfile] prefetch started:", r_pf.stderr)
             self.assertEqual(r_pf.stderr.count("[basalt_vfile] prefetch released:"), 1, r_pf.stderr)
+            self.assertIn("complete=1", r_pf.stderr)
             self.assertGreaterEqual(gen_counter[0], 2, "expected vfile prefetcher to refresh URL after 403")
             self.assertTrue(all(v is None for v in cdn_auth_seen), f"auth leaked to CDN: {cdn_auth_seen}")
         finally:
@@ -1308,6 +1309,131 @@ print("PREFETCH_STRESS_OK")
             orig_srv.server_close()
             cdn_srv.shutdown()
             cdn_srv.server_close()
+
+    def test_vfile_multi_region_preempt_and_resume(self) -> None:
+        if not (sys.platform.startswith("linux") and shutil.which("gcc")):
+            return
+        import ctypes
+        import hashlib
+        import http.server
+        import threading
+
+        try:
+            ctypes.CDLL("libcurl.so.4")
+        except OSError:
+            return
+
+        so_path = self.tmp / "libbasalt_vfile_mr.so"
+        r_cc = subprocess.run(
+            ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+             str(self.p.vm_dir / "basalt_vfile.c"), "-o", str(so_path), "-ldl", "-lpthread"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+
+        # Model Mistral 5 Flash access order: vision reads tail 2 MiB of 8 MiB gguf ->
+        # experts (6 MiB) preempts gguf -> loader returns to read remaining 6 MiB of gguf.
+        head_len = 65536
+        exp_len = 6 * 1024 * 1024
+        gguf_len = 8 * 1024 * 1024
+        total_len = head_len + exp_len + gguf_len
+        head_data = b"BASALTMF" + bytes((i * 3) & 0xFF for i in range(head_len - 8))
+        exp_data = bytes((i * 7 + 1) & 0xFF for i in range(exp_len))
+        gguf_data = bytes((i * 11 + 5) & 0xFF for i in range(gguf_len))
+        full_blob = head_data + exp_data + gguf_data
+
+        head_file = self.tmp / "mr_head.bin"
+        head_file.write_bytes(head_data)
+        vpath = self.tmp / "mr_virtual.basalt"
+        vpath.touch()
+
+        class _RangeHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_HEAD(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Length", str(total_len))
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                m_rng = re.match(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+                if not m_rng:
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                a, b = int(m_rng.group(1)), int(m_rng.group(2))
+                chunk = full_blob[a:b + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {a}-{b}/{total_len}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            cfg_f = self.tmp / "mr_vfile.conf"
+            cfg_f.write_text(
+                "\n".join([
+                    f"VPATH {vpath}",
+                    f"SIZE {total_len}",
+                    "SUBCONNS 2",
+                    "PREFETCH 4 1 6",
+                    f"MAP 0 {head_len} {head_file}",
+                    f"HTTP {head_len} {exp_len} http://127.0.0.1:{port}/pack.basalt",
+                    f"HTTP {head_len + exp_len} {gguf_len} http://127.0.0.1:{port}/pack.basalt",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            want_exp_sha = hashlib.sha256(exp_data).hexdigest()
+            want_gguf_sha = hashlib.sha256(gguf_data).hexdigest()
+            probe = f"""
+import hashlib, os, time
+vpath = {str(vpath)!r}
+head_len, exp_len, gguf_len = {head_len}, {exp_len}, {gguf_len}
+gguf_off = head_len + exp_len
+fd = os.open(vpath, os.O_RDONLY)
+
+# 1. Vision reads tail 2 MiB of gguf (25%, touches last block!)
+vis = os.pread(fd, 2 * 1024 * 1024, gguf_off + 6 * 1024 * 1024)
+assert len(vis) == 2 * 1024 * 1024
+
+# 2. Experts reads full 6 MiB sequentially (must preempt gguf with complete=0!)
+exp_parts = [os.pread(fd, 512 * 1024, head_len + off) for off in range(0, exp_len, 512 * 1024)]
+assert hashlib.sha256(b"".join(exp_parts)).hexdigest() == {want_exp_sha!r}
+
+# 3. Loader returns to read first 6 MiB of gguf (must RESUME gguf prefetcher!)
+g_parts = [os.pread(fd, 512 * 1024, gguf_off + off) for off in range(0, 6 * 1024 * 1024, 512 * 1024)]
+assert hashlib.sha256(b"".join(g_parts) + vis).hexdigest() == {want_gguf_sha!r}
+
+# 4. Wait for reaper to release gguf with complete=1, then confirm probe does not resume again
+time.sleep(2.2)
+assert os.pread(fd, 512 * 1024, gguf_off) == g_parts[0]
+time.sleep(1.3)
+os.close(fd)
+print("MULTI_REGION_RESUME_OK")
+"""
+            env = dict(
+                os.environ,
+                LD_PRELOAD=str(so_path),
+                BASALT_VFILE_CONFIG=str(cfg_f),
+                BASALT_VFILE_PREFETCH="1",
+                BASALT_VFILE_PREFETCH_MIN_BYTES="1",
+            )
+            r = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=45)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("MULTI_REGION_RESUME_OK", r.stdout)
+            self.assertIn("complete=0", r.stderr)
+            self.assertIn("[basalt_vfile] prefetch resumed:", r.stderr)
+            self.assertEqual(r.stderr.count("complete=1"), 2, r.stderr)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
