@@ -22,6 +22,7 @@ from basalt_colab.colab import (
     alive,
     boot_cmd,
     build_bundle,
+    check_control_proxy_tcp,
     cleanup_local,
     colab_env,
     colab_run,
@@ -37,6 +38,7 @@ from basalt_colab.colab import (
     proc_start,
     read_api_key,
     redact,
+    resolve_control_proxy,
     save_session,
     session_alive,
     spawn_detached,
@@ -76,7 +78,9 @@ UPSTREAM_TIMEOUT = 3600
 # Permanent allocation errors that should abort --wait-gpu immediately.
 # Use non-hex lookarounds around HTTP status codes so random Colab notebook hashes (e.g. nbh=..._403cf...) never false-match.
 PERMANENT_ALLOC_ERR_RE = re.compile(
-    r"not logged in|oauth|unauthenticated|unauthorized|(?<![0-9a-fA-F_])(?:401|403|411)(?![0-9a-fA-F_])|forbidden|length required|insufficient.*compute|no compute units|rejected accelerator|unknown flag|invalid argument",
+    r"control_proxy unreachable|proxyerror|cannot connect to proxy|tunnel connection failed|proxy authentication required|"
+    r"not logged in|oauth|unauthenticated|unauthorized|(?<![0-9a-fA-F_])(?:401|403|407|411)(?![0-9a-fA-F_])|"
+    r"forbidden|length required|insufficient.*compute|no compute units|rejected accelerator|unknown flag|invalid argument",
     re.I,
 )
 
@@ -214,6 +218,20 @@ def spawn_watchdog(paths: Paths, session: str, t0: float, max_hours: float, idle
     return {"pid": p.pid, "start": proc_start(p.pid)}
 
 
+def _teardown_needs_direct_fallback(paths: Paths, logger: Logger, configured: str | None = None) -> bool:
+    """Returns True if a configured control_proxy is unreachable and teardown must fall back direct."""
+    proxy = resolve_control_proxy(paths) if configured is None else configured
+    if not proxy:
+        return False
+    ok, _, err = check_control_proxy_tcp(proxy, timeout=2.0)
+    if ok:
+        return False
+    logger.log(
+        f"teardown: control_proxy ({redact(proxy)}) unreachable ({err}); falling back direct to stop G4 safely"
+    )
+    return True
+
+
 def run_watchdog(paths: Paths, session: str, t0: float, deadline: float, idle_min: float, max_hours: float) -> None:
     """Detached guard: stops the VM at hard deadline, or after idle_min once the proxy process dies."""
     logger = Logger(paths, echo=False)
@@ -232,13 +250,27 @@ def run_watchdog(paths: Paths, session: str, t0: float, deadline: float, idle_mi
         if why:
             logger.log(f"watchdog {session}: {why}, stopping the VM")
             kill_rec((s or {}).get("tunnel"))
+            direct = _teardown_needs_direct_fallback(paths, logger)
             for _ in range(3):
-                colab_run(["stop", "-s", session], 120)
-                if not session_alive(session):
+                rc_stop, _ = (
+                    colab_run(["stop", "-s", session], 120, control_proxy="")
+                    if direct
+                    else colab_run(["stop", "-s", session], 120)
+                )
+                if rc_stop != 0 and not direct and resolve_control_proxy(paths):
+                    logger.log(f"watchdog {session}: stop via control_proxy failed; retrying direct")
+                    direct = True
+                    colab_run(["stop", "-s", session], 120, control_proxy="")
+                alive_now = session_alive(session, control_proxy="") if direct else session_alive(session)
+                if not alive_now:
                     break
                 time.sleep(5)
-            mcp_still = ensure_mcp_runtime_deleted(paths, s or {}, logger)
-            still_alive = session_alive(session) or mcp_still
+            mcp_still = (
+                ensure_mcp_runtime_deleted(paths, s or {}, logger, proxy_url="")
+                if direct
+                else ensure_mcp_runtime_deleted(paths, s or {}, logger)
+            )
+            still_alive = (session_alive(session, control_proxy="") if direct else session_alive(session)) or mcp_still
             logger.log(f"watchdog {session}: session {'STILL ACTIVE' if still_alive else 'stopped'}")
             return
         time.sleep(max(0.2, min(poll, deadline - now)))
@@ -268,19 +300,50 @@ def stop_cloud(
     session = (s or {}).get("name") or cfg.colab.session
     s = s or {"name": session}
     kill_rec(s.get("tunnel"))
-    was_alive = session_alive(session)
+    configured_proxy = cfg.colab.control_proxy or resolve_control_proxy(paths)
+    direct = _teardown_needs_direct_fallback(paths, logger, configured=configured_proxy)
+    if configured_proxy and not direct:
+        rc_chk, named_chk, _ = list_colab_sessions(timeout=90)
+        if rc_chk != 0:
+            logger.log(
+                f"down ({reason}): control_proxy ({redact(configured_proxy)}) failed during sessions check; "
+                "falling back direct to stop G4 safely"
+            )
+            direct = True
+            was_alive = session_alive(session, control_proxy="")
+        else:
+            was_alive = session in named_chk
+    else:
+        was_alive = session_alive(session, control_proxy="") if direct else session_alive(session)
     if was_alive:
-        vmx(session, "rm -rf /content/secrets; echo CLEANED", 30)
+        if direct:
+            colab_run(
+                ["exec", "-s", session, "--timeout", "50"],
+                70,
+                "import subprocess; subprocess.run('rm -rf /content/secrets; echo CLEANED', shell=True)",
+                control_proxy="",
+            )
+        else:
+            vmx(session, "rm -rf /content/secrets; echo CLEANED", 30)
         for _ in range(3):
-            colab_run(["stop", "-s", session], 120)
-            if not session_alive(session):
-                break
+            if direct:
+                colab_run(["stop", "-s", session], 120, control_proxy="")
+                if not session_alive(session, control_proxy=""):
+                    break
+            else:
+                colab_run(["stop", "-s", session], 120)
+                if not session_alive(session):
+                    break
             time.sleep(5)
-    still = session_alive(session)
+    still = session_alive(session, control_proxy="") if direct else session_alive(session)
     if s.get("mcp_runtime_name"):
-        mcp_still = ensure_mcp_runtime_deleted(paths, s, logger)
+        mcp_still = (
+            ensure_mcp_runtime_deleted(paths, s, logger, proxy_url="")
+            if direct
+            else ensure_mcp_runtime_deleted(paths, s, logger)
+        )
         still = still or mcp_still
-    bal, _ = colab_usage()
+    bal, _ = colab_usage(control_proxy="") if direct else colab_usage()
     alloc_t0 = s.get("allocated_ts") or s.get("t0")
     billed = was_alive or bool(s.get("mcp_runtime_name")) or (s.get("stages") or {}).get("allocated") is not None
     alloc_ts = float(alloc_t0) if (alloc_t0 is not None and billed) else None
@@ -847,6 +910,7 @@ class Manager:
         max_attempts: int | None,
         delay_scale: float,
         baseline_endpoints: set[str],
+        control_proxy: str | None = None,
     ) -> bool:
         """Allocates a G4 via Colab Remote MCP and hands over natively to google-colab-cli.
 
@@ -854,7 +918,11 @@ class Manager:
         or raises StartError on permanent/exhausted/orphan/cancelled failures.
         """
         try:
-            client, bridge, quota_project, _ = prepare_mcp_client(self.paths, cfg)
+            client, bridge, quota_project, _ = (
+                prepare_mcp_client(self.paths, cfg, proxy_url=control_proxy)
+                if control_proxy is not None
+                else prepare_mcp_client(self.paths, cfg)
+            )
         except (McpUnavailableError, McpAuthError, McpError) as exc:
             if alloc_backend == "auto":
                 self.logger.log(f"MCP allocator unavailable ({exc}); falling back to colab CLI")
@@ -1005,8 +1073,14 @@ class Manager:
             cfg.basalt = applied.basalt
             env_vars = cfg.boot_vars(manifest=self.manifest)
             alloc_backend = self._overrides.resolve_alloc_backend(cfg)
+            control_proxy = self._overrides.resolve_control_proxy(cfg)
         except ConfigError as e:
             raise StartError(str(e)) from e
+        proxy_ov: str | None = control_proxy if self._overrides.control_proxy is not None else None
+        if control_proxy:
+            ok_p, _, err_p = check_control_proxy_tcp(control_proxy, timeout=3.0)
+            if not ok_p:
+                raise StartError(f"control_proxy unreachable ({redact(control_proxy)}): {err_p}")
         try:
             missing = missing_vm_files(self.paths.vm_dir)
         except OSError as e:
@@ -1016,7 +1090,7 @@ class Manager:
         for p in (self.paths.key_file, self.paths.ssh_key):
             if not p.exists():
                 raise StartError(f"missing {p}; run: basalt-colab setup")
-        bal, _ = colab_usage()
+        bal, _ = colab_usage(control_proxy=proxy_ov) if proxy_ov is not None else colab_usage()
         if bal is None:
             raise StartError("the Colab CLI cannot read your balance (login expired?); run: basalt-colab setup")
         wait_gpu, wait_limit_min = self._overrides.resolve_wait_gpu(cfg)
@@ -1047,9 +1121,10 @@ class Manager:
         s["watchdog"] = spawn_watchdog(self.paths, session, t0, cfg.colab.max_hours, cfg.colab.idle_min)
         save_session(self.paths, s)
         self.sess = s
+        proxy_note = f", proxy {redact(control_proxy)}" if control_proxy else ""
         self.logger.log(
             f"up: {model_id} ({cfg.describe_engine()}, {cfg.describe_uncensor()}), balance {bal:.2f} CU, "
-            f"alloc {alloc_backend}, hard stop {cfg.colab.max_hours:.1f} h, idle stop {cfg.colab.idle_min:.1f} min"
+            f"alloc {alloc_backend}{proxy_note}, hard stop {cfg.colab.max_hours:.1f} h, idle stop {cfg.colab.idle_min:.1f} min"
         )
         alloc_start = time.time()
         if wait_gpu:
@@ -1075,6 +1150,7 @@ class Manager:
                 max_attempts=max_attempts,
                 delay_scale=delay_scale,
                 baseline_endpoints=known_orphans,
+                control_proxy=proxy_ov,
             )
 
         if not allocated_via_mcp:
@@ -1088,7 +1164,11 @@ class Manager:
             consecutive_rl = 0
             while True:
                 att_t0 = time.monotonic()
-                rc, out = colab_run(["new", "-s", session, "--gpu", "G4"], 120, extra_env=alloc_env)
+                rc, out = (
+                    colab_run(["new", "-s", session, "--gpu", "G4"], 120, extra_env=alloc_env, control_proxy=proxy_ov)
+                    if proxy_ov is not None
+                    else colab_run(["new", "-s", session, "--gpu", "G4"], 120, extra_env=alloc_env)
+                )
                 attempt_dt = time.monotonic() - att_t0
                 if rc == 0 and "READY" in out:
                     with self.cond:
@@ -1287,7 +1367,7 @@ class Manager:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
-                    env=colab_env(),
+                    env=colab_env(include_proxy=False),
                     creationflags=CHILD_FLAGS,
                     start_new_session=not IS_WIN,
                 )
@@ -1517,6 +1597,7 @@ class Manager:
                 "wait_gpu": running_cfg.colab.wait_gpu,
                 "wait_gpu_min": running_cfg.colab.wait_gpu_min,
                 "alloc_backend": s.get("alloc_backend") or running_cfg.colab.alloc_backend,
+                "control_proxy": redact(running_cfg.colab.control_proxy) or None,
                 "mcp_runtime_name": s.get("mcp_runtime_name"),
                 "mcp_quota_project": s.get("mcp_quota_project"),
                 "strict_model": running_cfg.proxy.strict_model,

@@ -14,7 +14,7 @@ clients / browser --HTTP--> basalt-colab :18080 (/_console, /_control/*, /v1/*, 
 | `basalt-colab doctor` | verifies Python 3.11+, OpenSSH, Colab CLI, OAuth balance, Colab MCP, `config.toml`, VM payload & port | no |
 | `basalt-colab setup` | installs Colab CLI, runs Google OAuth, generates keys & `config.toml`, migrates legacy `./state/` | no |
 | `basalt-colab console [--no-open]` | starts local proxy (no GPU) and opens `/_console#key=...` | no |
-| `basalt-colab up [--model deepseek41\|mistral5-flash] [--quant Q] [--kv-resident auto\|host\|0] [--profile exact\|solo\|balanced] [--alloc-backend auto\|mcp\|cli] [--wait-gpu [MIN]]` | allocates G4 (MCP-first + `colab` CLI takeover, CLI fallback), boots unified Basalt `v0.12.0` (~1.5–2 min DS4.1 / ~10–15 min M5F), prints endpoints | **yes (~12.35 CU/hr)** |
+| `basalt-colab up [--model deepseek41\|mistral5-flash] [--quant Q] [--kv-resident auto\|host\|0] [--profile exact\|solo\|balanced] [--alloc-backend auto\|mcp\|cli] [--control-proxy URL] [--wait-gpu [MIN]]` | allocates G4 (MCP-first + `colab` CLI takeover, CLI fallback; optional HTTP(S) control-plane proxy while SSH tunnel stays direct), boots unified Basalt `v0.12.0` (~1.5–2 min DS4.1 / ~10–15 min M5F), prints endpoints | **yes (~12.35 CU/hr)** |
 | `basalt-colab restart [up opts]` | stops current G4, reloads `config.toml`, and boots fresh (keeps local proxy running) | **yes (~12.35 CU/hr)** |
 | `basalt-colab status` / `watch` | endpoints, Basalt live telemetry (SSE push in `watch`), CU billing ledger, Colab balance | no |
 | `basalt-colab config [show\|path\|wizard\|get\|set\|profile]` | inspect or edit `config.toml` (hot-reloads `HOT_FIELDS` live via `/_control/reload`) | no |

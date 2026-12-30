@@ -34,6 +34,7 @@ from basalt_colab.clients import (
 from basalt_colab.colab import (
     Logger,
     alive,
+    check_control_proxy_tcp,
     colab_cmd,
     colab_env,
     colab_present,
@@ -111,6 +112,7 @@ usage: basalt-colab COMMAND [options]
      --max-running N                   max concurrent slots (0=engine default 1 in v0.7.2+; 2..64 concurrent)
      --uncensor-scale S                refusal-removal multiplier (0.0=off, 1.0=default, 1.15-1.25=stronger)
      --alloc-backend B                 auto (default: Colab MCP + CLI takeover, CLI fallback) | mcp | cli
+     --control-proxy URL               optional HTTP(S) proxy for Colab control-plane (SSH tunnel stays direct; 'direct' to clear)
      --wait-gpu [MIN]                  retry G4 allocation (default 120m; 0 = unlimited; fail-fast on auth/quota errors)
      --no-notify                       disable terminal bell on ready/failure
      --basalt-ref REF                  build an upstream Basalt tag/branch/SHA from source
@@ -133,7 +135,7 @@ usage: basalt-colab COMMAND [options]
 env: BASALT_COLAB_HOME, BASALT_COLAB_PORT, BASALT_COLAB_BIND, BASALT_COLAB_MODEL, BASALT_COLAB_QUANT,
      BASALT_COLAB_PACK_URL, BASALT_COLAB_PROFILE, BASALT_COLAB_ROUTING_MODE, BASALT_COLAB_ANSWER_ROOM (auto|0..65536),
      BASALT_COLAB_UNCENSOR, BASALT_COLAB_UNCENSOR_SCALE, BASALT_COLAB_IDLE_MIN, BASALT_COLAB_MAX_HOURS,
-     BASALT_COLAB_ALLOC_BACKEND (auto|mcp|cli), BASALT_COLAB_MCP_QUOTA_PROJECT,
+     BASALT_COLAB_ALLOC_BACKEND (auto|mcp|cli), BASALT_COLAB_MCP_QUOTA_PROJECT, BASALT_COLAB_CONTROL_PROXY,
      BASALT_COLAB_WAIT_GPU, BASALT_COLAB_WAIT_GPU_MIN, BASALT_COLAB_NO_NOTIFY, BASALT_COLAB_REF,
      BASALT_COLAB_MAX_CONTEXT (32K..1M), BASALT_COLAB_MAX_RUNNING (0..64), BASALT_COLAB_KV (fp8|fp16|int8),
      BASALT_COLAB_KV_RESIDENT (auto|host|0), BASALT_COLAB_EFFORT, BASALT_COLAB_STRICT_MODEL, HF_TOKEN, BASALT_COLAB_YES=1"""
@@ -698,6 +700,8 @@ def cmd_status(paths: Paths, cfg: Config) -> None:
                 perf = format_telemetry(st.get("basalt"))
                 if perf:
                     rows.append(("Telemetry", perf))
+                if st.get("control_proxy"):
+                    rows.append(("Proxy", f"{st['control_proxy']} (control-plane only; SSH direct)"))
                 if st.get("last_error"):
                     rows.append(("Last error", st["last_error"]))
             except (OSError, ValueError, KeyError, http.client.HTTPException) as e:
@@ -1167,6 +1171,16 @@ def cmd_doctor(paths: Paths, cfg: Config, manifest: Manifest) -> None:
                 "Colab CLI",
                 f"{colab_cmd()[0]} (v{c_ver}, unverified; supported: {supported_str}; switch: uv tool install --force {manifest.colab_cli})",
             )
+    if cfg.colab.control_proxy:
+        p_ok, p_ms, p_err = check_control_proxy_tcp(cfg.colab.control_proxy, timeout=3.0)
+        safe_p = redact(cfg.colab.control_proxy)
+        check(
+            "Control proxy",
+            p_ok,
+            f"{safe_p} (reachable, {p_ms:.0f} ms; SSH tunnel direct)" if (p_ok and p_ms is not None) else f"{safe_p} (unreachable: {p_err})",
+        )
+    else:
+        check("Control proxy", True, "direct (set colab.control_proxy to route Colab APIs via an HTTP(S) proxy)")
     if c_ok:
         bal, _ = colab_usage()
         check("Colab OAuth", bal is not None, f"balance {bal:.1f} CU" if bal is not None else f"not logged in (run {cli_name()} setup)")
@@ -1246,6 +1260,11 @@ def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-running", dest="max_running", type=int, help="max concurrent slots (0=default 1 in v0.7.2+, 1-64)")
     p.add_argument("--uncensor-scale", dest="uncensor_scale", type=float, help="refusal-removal multiplier (0.0-2.0)")
     p.add_argument("--alloc-backend", dest="alloc_backend", help="auto (default: MCP first + CLI fallback) | mcp | cli")
+    p.add_argument(
+        "--control-proxy",
+        dest="control_proxy",
+        help="optional HTTP(S) proxy URL for Colab control-plane APIs (SSH tunnel stays direct; 'direct' to clear)",
+    )
     p.add_argument(
         "--wait-gpu",
         dest="wait_gpu",
@@ -1378,6 +1397,7 @@ def main(argv: list[str] | None = None) -> None:
                 wait_gpu=True if ns.wait_gpu is not None else None,
                 wait_gpu_min=None if ns.wait_gpu in (None, _WAIT_GPU_DEFAULT) else float(ns.wait_gpu),
                 alloc_backend=ns.alloc_backend,
+                control_proxy=ns.control_proxy,
                 basalt_ref=ns.basalt_ref,
                 model=ns.model,
                 quant=ns.quant,

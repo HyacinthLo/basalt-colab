@@ -37,10 +37,15 @@ _AUTH_RE = re.compile(
     r"HTTP 40[13]|(?<![0-9a-fA-F_])40[13](?![0-9a-zA-Z_])",
     re.I,
 )
+_PROXY_ERR_RE = re.compile(
+    r"control_proxy unreachable|ProxyError|Cannot connect to proxy|Unable to connect to proxy|"
+    r"Tunnel connection failed|Proxy Authentication Required|HTTP 407|(?<![0-9a-fA-F_])407(?![0-9a-zA-Z_])",
+    re.I,
+)
 _ALLOC_WRAPPER_RE = re.compile(r"^no G4 GPU from Colab(?:\s+MCP)?[^:]*:\s*", re.I)
 _NON_PRECOND_PROBE_GUARD_RE = re.compile(
     r"start cancelled|boot failed on VM:|boot did not finish|tunnel kept failing|VM disappeared|"
-    r"CLI takeover check failed|MCP allocation unavailable|MCP allocation rejected|"
+    r"CLI takeover check failed|MCP allocation unavailable|MCP allocation rejected|control_proxy unreachable|"
     r"stop in progress|below min_balance|orphan runtime|unexpected runtime",
     re.I,
 )
@@ -220,6 +225,8 @@ def classify_error(
         kind = "rate_limit"
     elif re.search(r"DEADLINE_EXCEEDED", brief, re.I):
         kind = "deadline"
+    elif _PROXY_ERR_RE.search(text):
+        kind = "proxy_error"
     elif _AUTH_RE.search(brief):
         kind = "auth"
     elif _PRECOND_RE.search(brief) or _HTTP_503_RE.search(brief):

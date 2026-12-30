@@ -9,6 +9,7 @@ import tomllib
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from basalt_colab.colab import normalize_control_proxy
 from basalt_colab.manifest import Manifest
 from basalt_colab.paths import Paths, atomic_write_text
 
@@ -103,6 +104,7 @@ HOT_FIELDS = frozenset({
     "colab.orphan_boot_s",
     "colab.alloc_backend",
     "colab.mcp_quota_project",
+    "colab.control_proxy",
     "proxy.strict_model",
     "basalt.effort",
 })
@@ -222,6 +224,7 @@ class ColabConfig:
     orphan_boot_s: float = 30.0
     alloc_backend: str = "auto"
     mcp_quota_project: str = ""
+    control_proxy: str = ""
 
 
 @dataclass(slots=True)
@@ -498,6 +501,7 @@ class Config:
             orphan_boot_s=float(c_raw.get("orphan_boot_s", dc.orphan_boot_s)),
             alloc_backend=ab_parsed,
             mcp_quota_project=str(c_raw.get("mcp_quota_project", dc.mcp_quota_project)).strip(),
+            control_proxy=str(c_raw.get("control_proxy", dc.control_proxy)).strip(),
         )
         proxy = ProxyConfig(
             bind=str(p_raw.get("bind", dp.bind)).strip(),
@@ -612,6 +616,10 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError(f"colab.alloc_backend must be one of {VALID_ALLOC_BACKENDS}, got {cfg.colab.alloc_backend!r}")
     if cfg.colab.mcp_quota_project and not re.match(r"^[A-Za-z0-9._:/-]+$", cfg.colab.mcp_quota_project):
         raise ConfigError(f"invalid colab.mcp_quota_project: {cfg.colab.mcp_quota_project!r}")
+    try:
+        cfg.colab.control_proxy = normalize_control_proxy(cfg.colab.control_proxy)
+    except ValueError as e:
+        raise ConfigError(f"invalid colab.control_proxy: {e}") from e
 
     if not (1 <= cfg.proxy.port <= 65535):
         raise ConfigError("proxy.port must be 1..65535")
@@ -732,6 +740,8 @@ def apply_env_overrides(cfg: Config) -> Config:
         c.colab.alloc_backend = ab
     if env.get("BASALT_COLAB_MCP_QUOTA_PROJECT"):
         c.colab.mcp_quota_project = env["BASALT_COLAB_MCP_QUOTA_PROJECT"].strip()
+    if env.get("BASALT_COLAB_CONTROL_PROXY"):
+        c.colab.control_proxy = env["BASALT_COLAB_CONTROL_PROXY"].strip()
     if env.get("BASALT_COLAB_BIND"):
         c.proxy.bind = env["BASALT_COLAB_BIND"].strip()
     if env.get("BASALT_COLAB_PORT"):
@@ -842,6 +852,7 @@ def dump_toml(cfg: Config) -> str:
         f"orphan_boot_s = {_toml_val(c.orphan_boot_s)}",
         f"alloc_backend = {_toml_val(c.alloc_backend)}",
         f"mcp_quota_project = {_toml_val(c.mcp_quota_project)}",
+        f"control_proxy = {_toml_val(c.control_proxy)}",
         "",
         "[proxy]",
         f"bind = {_toml_val(p.bind)}",
@@ -957,7 +968,7 @@ def set_config_value(cfg: Config, key: str, raw_value: str) -> tuple[Config, str
         data["basalt"]["sampling"][parts[2]] = None if val_str.lower() in ("", "none", "null", "unset", "-") else val_str
     else:
         sec, field_name = parts[0], parts[1]
-        data[sec][field_name] = "" if (field_name in ("pack_url", "ref", "model_alias", "mcp_quota_project") and val_str in ("-", "none", "auto")) else val_str
+        data[sec][field_name] = "" if (field_name in ("pack_url", "ref", "model_alias", "mcp_quota_project", "control_proxy") and val_str.lower() in ("-", "none", "auto", "direct")) else val_str
         if canonical == "basalt.quant":
             q = quant_value(data["basalt"]["quant"])
             if q and q != "custom":
@@ -991,6 +1002,7 @@ class BootOverrides:
     wait_gpu: bool | None = None
     wait_gpu_min: float | None = None
     alloc_backend: str | None = None
+    control_proxy: str | None = None
     basalt_ref: str | None = None
     model: str | None = None
     quant: str | None = None
@@ -1016,6 +1028,7 @@ class BootOverrides:
             wait_gpu=wg,
             wait_gpu_min=wgm,
             alloc_backend=None if raw.get("alloc_backend") is None else str(raw["alloc_backend"]).strip(),
+            control_proxy=None if raw.get("control_proxy") is None else str(raw["control_proxy"]).strip(),
             basalt_ref=None if raw.get("basalt_ref") is None else str(raw["basalt_ref"]).strip(),
             model=None if raw.get("model") is None else str(raw["model"]).strip(),
             quant=None if raw.get("quant") is None else str(raw["quant"]).strip(),
@@ -1029,7 +1042,7 @@ class BootOverrides:
 
     def to_dict(self) -> dict[str, Any]:
         fields = (
-            "wait_gpu", "wait_gpu_min", "alloc_backend", "basalt_ref", "model", "quant", "pack_url",
+            "wait_gpu", "wait_gpu_min", "alloc_backend", "control_proxy", "basalt_ref", "model", "quant", "pack_url",
             "kv_resident", "uncensor_scale", "profile", "routing_mode", "max_running",
         )
         return {k: getattr(self, k) for k in fields if getattr(self, k) is not None}
@@ -1047,11 +1060,21 @@ class BootOverrides:
             raise ConfigError(f"invalid --alloc-backend {self.alloc_backend!r} (expected auto, mcp, or cli)")
         return ab
 
+    def resolve_control_proxy(self, cfg: Config) -> str:
+        if self.control_proxy is None:
+            return cfg.colab.control_proxy
+        try:
+            return normalize_control_proxy(self.control_proxy)
+        except ValueError as e:
+            raise ConfigError(f"invalid --control-proxy {self.control_proxy!r}: {e}") from e
+
     def apply_to(self, cfg: Config, *, manifest: Manifest | None = None) -> Config:
         """Returns a validated cloned Config with all non-None boot overrides applied."""
         want = cfg.clone()
         if self.alloc_backend is not None:
             want.colab.alloc_backend = self.resolve_alloc_backend(want)
+        if self.control_proxy is not None:
+            want.colab.control_proxy = self.resolve_control_proxy(want)
         if self.profile is not None:
             p = profile_value(self.profile)
             if not p:

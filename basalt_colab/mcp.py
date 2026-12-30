@@ -30,6 +30,8 @@ from basalt_colab.colab import (
     Logger,
     colab_cmd,
     colab_env,
+    is_loopback_url,
+    resolve_control_proxy,
     run_cmd,
     split_cmd,
 )
@@ -297,6 +299,13 @@ def classify_mcp_error(res: McpCallResult) -> McpErrorKind:
     if res.http_status == 200 and not res.is_error:
         return McpErrorKind.OK
     up = res.text.upper()
+    if (
+        res.http_status == 407
+        or "CONTROL_PROXY UNREACHABLE" in up
+        or "TUNNEL CONNECTION FAILED" in up
+        or "PROXY AUTHENTICATION REQUIRED" in up
+    ):
+        return McpErrorKind.PERMANENT
     if res.http_status == 429 or "RESOURCE_EXHAUSTED" in up or "RATE LIMIT" in up or "TOO MANY REQUESTS" in up:
         return McpErrorKind.RATE_LIMIT
     if "DEADLINE_EXCEEDED" in up or "TIMED OUT" in up or "TIMEOUT" in up:
@@ -646,10 +655,14 @@ class ColabMcpClient:
         *,
         endpoint_url: str | None = None,
         crm_endpoint_url: str | None = None,
+        proxy_url: str | None = None,
+        paths: Paths | None = None,
     ) -> None:
         self._token_provider = token_provider
         self.endpoint_url = endpoint_url or mcp_url()
         self.crm_endpoint_url = crm_endpoint_url or crm_url()
+        self._proxy_url = proxy_url
+        self._paths = paths
         self._token = ""
         self._token_expiry_ts: float | None = None
         self._req_seq = 0
@@ -685,8 +698,20 @@ class ColabMcpClient:
             if extra_headers:
                 headers.update(extra_headers)
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            eff_proxy = (
+                ""
+                if is_loopback_url(url)
+                else (self._proxy_url if self._proxy_url is not None else resolve_control_proxy(self._paths))
+            )
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if eff_proxy:
+                    opener = urllib.request.build_opener(
+                        urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy})
+                    )
+                    ctx_resp = opener.open(req, timeout=timeout)
+                else:
+                    ctx_resp = urllib.request.urlopen(req, timeout=timeout)
+                with ctx_resp as resp:
                     status = int(resp.status)
                     raw_text = resp.read().decode("utf-8", "replace")
             except urllib.error.HTTPError as exc:
@@ -860,6 +885,7 @@ def prepare_mcp_client(
     colab_exe: str | None = None,
     bridge: ColabCliBridge | None = None,
     client: ColabMcpClient | None = None,
+    proxy_url: str | None = None,
 ) -> tuple[ColabMcpClient, ColabCliBridge, str, int]:
     """Initializes MCP client + colab CLI bridge and resolves a verified quota project."""
     if bridge is None:
@@ -868,7 +894,8 @@ def prepare_mcp_client(
             raise McpUnavailableError("google-colab-cli Python environment not found")
         bridge = ColabCliBridge(py)
     if client is None:
-        client = ColabMcpClient(bridge.get_access_token)
+        eff_proxy = cfg.colab.control_proxy if proxy_url is None else proxy_url
+        client = ColabMcpClient(bridge.get_access_token, proxy_url=eff_proxy, paths=paths)
 
     state = load_mcp_state(paths)
     cached_qp = str(state.get("quota_project") or "")
@@ -914,7 +941,7 @@ def refresh_mcp_session_token(
                 return False
             bridge = ColabCliBridge(py)
         if client is None:
-            client = ColabMcpClient(bridge.get_access_token)
+            client = ColabMcpClient(bridge.get_access_token, paths=paths)
         res = client.get_runtime(qp, rt_name, timeout=30.0)
         if res.http_status != 200 or res.is_error:
             return False
@@ -941,10 +968,13 @@ def ensure_mcp_runtime_deleted(
     client: ColabMcpClient | None = None,
     bridge: ColabCliBridge | None = None,
     retry_sleep_s: float = 5.0,
+    proxy_url: str | None = None,
 ) -> bool:
     """Verifies an MCP-allocated runtime is deleted via MCP; deletes it if still active.
 
-    Returns True ONLY if the runtime is confirmed still alive after retries.
+    If `control_proxy` is unreachable during teardown, falls back directly so a dead
+    local proxy never strands a billing G4 runtime. Returns True ONLY if the runtime
+    is confirmed still alive after retries.
     """
     rt_name = str(s.get("mcp_runtime_name") or "").strip()
     qp = str(s.get("mcp_quota_project") or "").strip()
@@ -956,10 +986,16 @@ def ensure_mcp_runtime_deleted(
             if not py:
                 return False
             bridge = ColabCliBridge(py)
+        created_client = client is None
         if client is None:
-            client = ColabMcpClient(bridge.get_access_token)
+            client = ColabMcpClient(bridge.get_access_token, proxy_url=proxy_url, paths=paths)
 
         ok, rts, _ = client.list_runtimes(qp, timeout=30.0)
+        if not ok and created_client and proxy_url is None and resolve_control_proxy(paths):
+            if logger:
+                logger.log("mcp teardown: control_proxy unreachable; retrying directly to prevent G4 billing leak")
+            client = ColabMcpClient(bridge.get_access_token, proxy_url="", paths=paths)
+            ok, rts, _ = client.list_runtimes(qp, timeout=30.0)
         if ok and all(r.get("name") != rt_name for r in rts):
             return False
         if not ok:

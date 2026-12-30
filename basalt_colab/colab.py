@@ -15,6 +15,8 @@ import sys
 import tarfile
 import threading
 import time
+import tomllib
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,99 @@ NO_WINDOW, DETACHED, NEW_GROUP, BREAKAWAY = 0x08000000, 0x00000008, 0x00000200, 
 CHILD_FLAGS = NO_WINDOW if IS_WIN else 0
 VM_PORT = 18080
 KEYRING_SHIM_DIR = PACKAGE_DIR / "keyring_shim"
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_CONTROL_PROXY_CACHE_LOCK = threading.Lock()
+_CONTROL_PROXY_CACHE: tuple[str, int, int, str] | None = None
+
+
+def normalize_control_proxy(raw: str) -> str:
+    """Validates and normalizes an optional HTTP(S) proxy URL for Colab control-plane traffic."""
+    s = str(raw or "").strip()
+    if not s or s.lower() in ("direct", "none", "-"):
+        return ""
+    if any(ch.isspace() for ch in s):
+        raise ValueError("control_proxy must not contain whitespace")
+    u = urllib.parse.urlsplit(s)
+    if u.scheme.lower() not in ("http", "https"):
+        raise ValueError("control_proxy must start with http:// or https://")
+    if not u.hostname:
+        raise ValueError("control_proxy must include a host")
+    try:
+        port = u.port
+    except ValueError as exc:
+        raise ValueError(f"control_proxy has an invalid port: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"control_proxy port out of range: {port}")
+    return s
+
+
+def is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in _LOOPBACK_HOSTS or host.endswith(".localhost")
+
+
+def merge_no_proxy(existing: str) -> str:
+    items = [p.strip() for p in existing.split(",") if p.strip()]
+    seen = {p.lower() for p in items}
+    for h in _LOOPBACK_HOSTS:
+        if h not in seen:
+            items.append(h)
+            seen.add(h)
+    return ",".join(items)
+
+
+def resolve_control_proxy(paths: Paths | None = None) -> str:
+    """Returns the configured control-plane HTTP(S) proxy URL, or '' for direct."""
+    global _CONTROL_PROXY_CACHE
+    env_raw = os.environ.get("BASALT_COLAB_CONTROL_PROXY")
+    if env_raw is not None and env_raw.strip():
+        try:
+            return normalize_control_proxy(env_raw)
+        except ValueError:
+            return ""
+    cfg_path = (paths or get_paths()).config_file
+    try:
+        st = cfg_path.stat()
+    except OSError:
+        return ""
+    key_path = str(cfg_path)
+    with _CONTROL_PROXY_CACHE_LOCK:
+        cached = _CONTROL_PROXY_CACHE
+        if cached is not None and cached[0] == key_path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return cached[3]
+    val = ""
+    try:
+        doc = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        raw = doc.get("colab", {}).get("control_proxy", "")
+        if isinstance(raw, str):
+            val = normalize_control_proxy(raw)
+    except (OSError, ValueError):
+        val = ""
+    with _CONTROL_PROXY_CACHE_LOCK:
+        _CONTROL_PROXY_CACHE = (key_path, st.st_mtime_ns, st.st_size, val)
+    return val
+
+
+def check_control_proxy_tcp(proxy_url: str, *, timeout: float = 3.0) -> tuple[bool, float | None, str]:
+    """Fast 0-CU TCP reachability check against the configured control_proxy host:port."""
+    try:
+        clean = normalize_control_proxy(proxy_url)
+    except ValueError as exc:
+        return False, None, str(exc)
+    if not clean:
+        return True, None, ""
+    u = urllib.parse.urlsplit(clean)
+    host = u.hostname or ""
+    port = u.port or (443 if u.scheme.lower() == "https" else 80)
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, round((time.monotonic() - t0) * 1000.0, 1), ""
+    except OSError as exc:
+        return False, None, f"{exc.__class__.__name__}: {exc}"
 
 
 def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -33,13 +128,23 @@ def child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def colab_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+def colab_env(
+    extra: dict[str, str] | None = None,
+    *,
+    include_proxy: bool = True,
+    control_proxy: str | None = None,
+) -> dict[str, str]:
     """Environment for Colab CLI / SSH ProxyCommand subprocesses.
 
     On Linux, injects a zero-dependency FallbackFileKeyring shim when the user
     has not configured PYTHON_KEYRING_BACKEND, so google-colab-cli >= 0.7.6
     uses native GNOME Keyring / KWallet when available and falls back to an
     owner-only (0600) file store on headless Linux / WSL2 / Docker / SSH / Termux.
+
+    When `include_proxy=True` (control-plane commands), injects `colab.control_proxy`
+    into HTTP(S)_PROXY with loopback NO_PROXY protection. SSH inference tunnels pass
+    `include_proxy=False` so data-plane traffic stays direct while preserving any
+    user-exported system proxy variables.
     """
     env = child_env(extra)
     if sys.platform == "linux" and not env.get("PYTHON_KEYRING_BACKEND") and KEYRING_SHIM_DIR.is_dir():
@@ -52,6 +157,16 @@ def colab_env(extra: dict[str, str] | None = None) -> dict[str, str]:
         env["PYTHON_KEYRING_BACKEND"] = "basalt_colab_keyring.FallbackFileKeyring"
         if not env.get("BASALT_COLAB_KEYRING_FILE"):
             env["BASALT_COLAB_KEYRING_FILE"] = str(get_paths().state_dir / "colab_keyring.json")
+    if include_proxy and not (extra and ("HTTPS_PROXY" in extra or "https_proxy" in extra)):
+        eff_proxy = resolve_control_proxy() if control_proxy is None else control_proxy
+        if eff_proxy:
+            no_proxy = merge_no_proxy(env.get("NO_PROXY") or env.get("no_proxy") or "")
+            env["HTTP_PROXY"] = eff_proxy
+            env["HTTPS_PROXY"] = eff_proxy
+            env["http_proxy"] = eff_proxy
+            env["https_proxy"] = eff_proxy
+            env["NO_PROXY"] = no_proxy
+            env["no_proxy"] = no_proxy
     return env
 
 
@@ -146,8 +261,15 @@ def colab_run(
     timeout: float = 120,
     input_text: str | None = None,
     extra_env: dict[str, str] | None = None,
+    *,
+    control_proxy: str | None = None,
 ) -> tuple[int, str]:
-    return run_cmd(colab_cmd() + args, timeout, input_text, env=colab_env(extra_env))
+    return run_cmd(
+        colab_cmd() + args,
+        timeout,
+        input_text,
+        env=colab_env(extra_env, control_proxy=control_proxy),
+    )
 
 
 def vmx(session: str, cmd: str, timeout: int = 100) -> tuple[int, str]:
@@ -172,8 +294,8 @@ def colab_version() -> str | None:
     return parse_colab_version(out) if rc == 0 else None
 
 
-def colab_usage() -> tuple[float | None, float | None]:
-    rc, out = colab_run(["usage"], 90)
+def colab_usage(*, control_proxy: str | None = None) -> tuple[float | None, float | None]:
+    rc, out = colab_run(["usage"], 90, control_proxy=control_proxy)
     bal = re.search(r"balance: ([0-9.]+)", out)
     rate = re.search(r"rate: ([0-9.]+)", out)
     return (float(bal.group(1)) if bal else None), (float(rate.group(1)) if rate else None)
@@ -199,16 +321,20 @@ def parse_colab_sessions(out: str) -> tuple[set[str], set[str]]:
     return named, orphans
 
 
-def list_colab_sessions(timeout: float = 90) -> tuple[int, set[str], set[str]]:
-    rc, out = colab_run(["sessions"], timeout)
+def list_colab_sessions(
+    timeout: float = 90,
+    *,
+    control_proxy: str | None = None,
+) -> tuple[int, set[str], set[str]]:
+    rc, out = colab_run(["sessions"], timeout, control_proxy=control_proxy)
     if rc != 0:
         return rc, set(), set()
     named, orphans = parse_colab_sessions(out)
     return 0, named, orphans
 
 
-def session_alive(session: str) -> bool:
-    rc, out = colab_run(["sessions"], 90)
+def session_alive(session: str, *, control_proxy: str | None = None) -> bool:
+    rc, out = colab_run(["sessions"], 90, control_proxy=control_proxy)
     return f"[{session}]" in out
 
 

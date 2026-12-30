@@ -18,6 +18,7 @@ from typing import Any
 from basalt_colab.clients import ClientEndpoint, all_client_bundles, opencode_config_dict
 from basalt_colab.colab import (
     Logger,
+    check_control_proxy_tcp,
     read_api_key,
     read_bytes,
     redact,
@@ -789,6 +790,21 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b"0\r\n\r\n")
                     return
                 held_restart = True
+                try:
+                    pre_ov = BootOverrides.from_dict(opts)
+                    with mgr.config_lock:
+                        pre_cfg = load_config(paths, apply_env=True)
+                    pre_proxy = pre_ov.resolve_control_proxy(pre_cfg)
+                except (OSError, ConfigError) as e:
+                    say(f"FAILED {mgr.redact_text(str(e))}")
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
+                if pre_proxy:
+                    ok_p, _, err_p = check_control_proxy_tcp(pre_proxy, timeout=3.0)
+                    if not ok_p:
+                        say(f"FAILED {mgr.redact_text(f'control_proxy unreachable ({pre_proxy}): {err_p}')}")
+                        self.wfile.write(b"0\r\n\r\n")
+                        return
                 if mgr.state is not VmState.OFF or paths.session_file.exists():
                     mgr.pop_last_stopped()
                     mgr.request_stop("restart")

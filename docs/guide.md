@@ -87,7 +87,7 @@ basalt-colab restart                      # apply cold engine changes cleanly
 
 ### Hot Reload vs Cold Restart
 
-- **Hot (applied live, 0 downtime via `/_control/reload`):** `colab.idle_min`, `colab.max_hours`, `colab.wait_gpu`, `colab.wait_gpu_min`, `colab.orphan_boot_s`, `colab.alloc_backend`, `colab.mcp_quota_project`, `proxy.strict_model`, `basalt.effort`.
+- **Hot (applied live, 0 downtime via `/_control/reload`):** `colab.idle_min`, `colab.max_hours`, `colab.wait_gpu`, `colab.wait_gpu_min`, `colab.orphan_boot_s`, `colab.alloc_backend`, `colab.mcp_quota_project`, `colab.control_proxy`, `proxy.strict_model`, `basalt.effort`.
 - **Cold (applied on next `up` / `restart`):** All engine-level `basalt.*` fields (`model`, `quant`, `pack_url`, `ref`, `max_context`, `max_running`, `kv`, `kv_resident`, `vision`, `spec`, `draft_experts`, `routing_mode`, `engram_cache_mib`, `conv_cache_mib`, `vram_reserve_mib`, `resident_budget_gib`, `answer_room`, `uncensor*`, `workers`, `sampling.*`).
 
 ### Performance Profiles
@@ -121,8 +121,11 @@ basalt-colab doctor                                # check Colab MCP & quota pro
 basalt-colab up --wait-gpu 60                      # MCP-first allocation with paced retries up to 60 min (0 = unlimited)
 basalt-colab up --alloc-backend cli --wait-gpu 60  # force legacy `colab new` allocation path
 basalt-colab config set mcp_quota_project MY_PROJ  # pin an explicit GCP X-Goog-User-Project (auto-discovered by default)
+basalt-colab config set control_proxy http://127.0.0.1:7890  # optional HTTP(S) exit proxy for Colab APIs (SSH tunnel stays direct)
 colab sessions                                     # inspect active Colab sessions
 ```
+
+- **Optional control-plane exit proxy (`colab.control_proxy`):** Point `colab.control_proxy` (or `BASALT_COLAB_CONTROL_PROXY` / `--control-proxy`) at any local or remote HTTP(S) proxy (e.g., Clash / Mihomo / v2rayN / sing-box listening on `http://127.0.0.1:7890`) to route Colab allocation & control-plane APIs through another region while keeping the SSH inference tunnel direct. On `up`/`restart`, an unreachable proxy fails fast at 0 CU (without tearing down an active G4 on `restart`); on `down` / idle stop / watchdog teardown, an unreachable proxy automatically falls back direct so a stopped local proxy never strands a billing G4. Clear with `basalt-colab config set control_proxy direct`.
 
 - **Auto-discovery & transparent fallback:** When `colab.mcp_quota_project` is blank, `basalt-colab` probes your active GCP projects with read-only `list_runtimes` and caches the working `X-Goog-User-Project` in `state/mcp_state.json`. If no GCP quota project is accessible (or MCP returns `403` / API disabled), `alloc_backend = "auto"` transparently falls back to legacy `colab new` (set `alloc_backend = "mcp"` to require MCP strictly, or `"cli"` to skip MCP).
 - **Idempotent retries & server-hold pacing:** On MCP `DEADLINE_EXCEEDED`, `basalt-colab` preserves the identical UUID4 `requestId` so retries wait on the in-flight creation without spawning duplicate VMs, and reconciles newly created runtimes via `list_runtimes` (never touching pre-existing unrelated Colab sessions). MCP `FAILED_PRECONDITION` and legacy `colab new` 503s both use single-layer server-hold-aware pacing (3–6s rest after a `>=25s` server hold; `42–52s` cycle floor on fast failures), while rate-limit responses (`RESOURCE_EXHAUSTED` / `429` / CLI `412`) trigger an escalating **3–7 min** cooldown.
