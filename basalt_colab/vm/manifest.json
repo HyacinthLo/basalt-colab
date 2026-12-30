@@ -5,7 +5,7 @@
   "basalt_commit": "7c9e9c9585a38920315cea5dbb75a4dfceb5a6ad",
   "basalt_models": "deepseek41,mistral5",
   "prebuilt_url": "https://github.com/HyacinthLo/basalt-colab/releases/download/prebuilt-v0.12.0/basalt-v0.12.0-sm120-linux-x64.tar.gz",
-  "prebuilt_sha256": "eb5ff6bb3c7cce3ec92ca2e4ba44855f2c1a176d491c34ec8cb9b8402cb0293c",
+  "prebuilt_sha256": "3c38d6e9578468bbbbae774069c63c87d68120c7e8a70b803f685b1dfd763bfa",
   "default_model": "deepseek41",
   "models": {
     "deepseek41": {
