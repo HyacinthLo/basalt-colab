@@ -298,6 +298,7 @@ def handover_mcp_runtime(
     s["alloc_backend"] = "mcp"
     s["mcp_runtime_name"] = rt_name
     s["mcp_quota_project"] = quota_project
+    s.setdefault("allocated_ts", time.time())
     save_session(paths, s)
 
     def _cleanup_on_abort() -> None:
@@ -307,18 +308,36 @@ def handover_mcp_runtime(
 
     try:
         check_stop()
-        info = bridge.register_session(
-            session,
-            rt,
-            accelerator="G4",
-            shape="SHAPE_STANDARD",
-            baseline_endpoints=sorted(baseline_endpoints),
-        )
+        info: dict[str, Any] | None = None
+        last_reg_err: Exception | None = None
+        for reg_attempt in range(2):
+            try:
+                info = bridge.register_session(
+                    session,
+                    rt,
+                    accelerator="G4",
+                    shape="SHAPE_STANDARD",
+                    baseline_endpoints=sorted(baseline_endpoints),
+                )
+                break
+            except McpUnavailableError as exc:
+                last_reg_err = exc
+                if reg_attempt == 0:
+                    time.sleep(1.0)
+        if info is None:
+            assert last_reg_err is not None
+            raise last_reg_err
         s["mcp_endpoint"] = info["endpoint"]
         s["mcp_token_expires_at"] = info.get("expire_time", "")
         save_session(paths, s)
         check_stop()
-        rc, out = colab_run(["exec", "-s", session, "--timeout", "45"], 60, "print('CLI_TAKEOVER_OK')")
+        rc, out = -1, ""
+        for exec_attempt in range(2):
+            rc, out = colab_run(["exec", "-s", session, "--timeout", "45"], 60, "print('CLI_TAKEOVER_OK')")
+            if rc == 0 and "CLI_TAKEOVER_OK" in out:
+                break
+            if exec_attempt == 0:
+                time.sleep(2.0)
         if rc != 0 or "CLI_TAKEOVER_OK" not in out:
             raise StartError(f"colab CLI takeover check failed after MCP allocation (rc={rc}): {out.strip()[-200:]}")
         logger.log(
@@ -371,17 +390,38 @@ def alloc_via_mcp(
 
     attempt = 0
     consecutive_rl = 0
+    consecutive_bridge_err = 0
     pending_request_id = ""
     while True:
         hooks.check_stop()
         req_id = pending_request_id or str(uuid.uuid4())
-        res = client.create_runtime(
-            quota_project,
-            request_id=req_id,
-            accelerator="G4",
-            shape="SHAPE_STANDARD",
-            timeout=120.0,
-        )
+        try:
+            res = client.create_runtime(
+                quota_project,
+                request_id=req_id,
+                accelerator="G4",
+                shape="SHAPE_STANDARD",
+                timeout=120.0,
+            )
+        except McpUnavailableError as exc:
+            attempt += 1
+            consecutive_bridge_err += 1
+            brief = str(exc)[-240:]
+            hooks.record_failure("mcp", 0.0, "bridge_transient", brief)
+            logger.log(
+                f"MCP allocation attempt {attempt} hit transient bridge/auth error "
+                f"(#{consecutive_bridge_err}): {brief}"
+            )
+            if consecutive_bridge_err >= 4:
+                if alloc_backend == "auto":
+                    logger.log("MCP bridge repeatedly unavailable; falling back to colab CLI")
+                    return False
+                raise StartError(f"MCP allocation unavailable after retries: {brief}") from exc
+            if (max_attempts is not None and attempt >= max_attempts) or (deadline is not None and time.time() >= deadline):
+                raise StartError(f"no G4 GPU from Colab MCP (bridge/auth error): {brief}") from exc
+            hooks.sleep_cancelable(random.uniform(5.0, 10.0) * max(0.02, delay_scale))
+            continue
+        consecutive_bridge_err = 0
         kind = classify_mcp_error(res)
         if kind is McpErrorKind.OK and (res.structured.get("connectionInfo") or res.structured.get("name")):
             handover_mcp_runtime(

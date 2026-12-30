@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -41,8 +42,12 @@ from basalt_colab.paths import IS_WIN, Paths, atomic_write_bytes
 
 DEFAULT_MCP_URL = "https://colaboratory.googleapis.com/mcp"
 DEFAULT_CRM_URL = "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE"
+DEFAULT_ASSIGNMENTS_URL = "https://colab.research.google.com/tun/m/assignments?authuser=0"
 TOKEN_REFRESH_MARGIN_S = 300.0
-BRIDGE_TIMEOUT_S = 45.0
+OAUTH_GRACE_MARGIN_S = 30.0
+OAUTH_TOKEN_REFRESH_TIMEOUT_S = 20.0
+ENDPOINT_RECONCILE_TIMEOUT_S = 10.0
+BRIDGE_TIMEOUT_S = 25.0
 
 
 class McpError(RuntimeError):
@@ -355,7 +360,42 @@ try:
     req = json.loads(sys.stdin.read() or "{}")
     action = req.get("action", "")
 
-    if action == "get_token":
+    if action == "read_oauth_json":
+        import colab_cli.auth as cauth
+        import os
+
+        raw = ""
+        if hasattr(cauth, "_get_token_from_keyring"):
+            try:
+                raw = cauth._get_token_from_keyring() or ""
+            except Exception:
+                raw = ""
+        if not raw:
+            for attr in ("LEGACY_TOKEN_PATH", "TOKEN_PATH"):
+                p = getattr(cauth, attr, "")
+                if p and os.path.exists(p):
+                    with open(p, encoding="utf-8") as tf:
+                        raw = tf.read()
+                    break
+        if not raw:
+            _emit({"ok": False, "error": "not_logged_in"})
+        else:
+            _emit({"ok": True, "raw": raw})
+
+    elif action == "write_oauth_json":
+        import colab_cli.auth as cauth
+
+        raw = str(req.get("raw") or "")
+        saved = False
+        if raw and hasattr(cauth, "_save_token_to_keyring"):
+            try:
+                cauth._save_token_to_keyring(raw)
+                saved = True
+            except Exception:
+                saved = False
+        _emit({"ok": True, "saved": saved})
+
+    elif action == "get_token":
         import colab_cli.auth as cauth
         force = bool(req.get("force_refresh", False))
         # Pre-check stored OAuth token to avoid interactive browser prompt when logged out.
@@ -399,6 +439,7 @@ try:
         _emit({"ok": True, "token": tok, "expiry": exp_iso})
 
     elif action == "register_session":
+        # Pure local StateStore write (zero network I/O inside subprocess so it can never hang).
         from colab_cli.common import state
         from colab_cli.state import SessionState
 
@@ -406,7 +447,6 @@ try:
         rt = req.get("runtime") or {}
         accelerator = str(req.get("accelerator") or "G4")
         shape = str(req.get("shape") or "SHAPE_STANDARD")
-        baseline_eps = set(req.get("baseline_endpoints") or [])
 
         rt_name = str(rt.get("name") or "")
         rt_id = rt_name.split("/")[-1] if rt_name else ""
@@ -418,32 +458,8 @@ try:
             _emit({"ok": False, "error": f"MCP runtime missing connectionInfo url/token (name={rt_name})"})
             raise SystemExit(0)
 
-        endpoint = rt_id
-        reconciled = False
-        for attempt_i in range(3):
-            try:
-                assignments = state.client.list_assignments()
-                for a in assignments:
-                    a_url = getattr(getattr(a, "runtime_proxy_info", None), "url", "")
-                    a_ep = getattr(a, "endpoint", "")
-                    if a_url and a_url == url and a_ep:
-                        endpoint = a_ep
-                        reconciled = True
-                        break
-                if not reconciled:
-                    new_assigns = [
-                        a for a in assignments
-                        if getattr(a, "endpoint", "") and getattr(a, "endpoint", "") not in baseline_eps
-                    ]
-                    if len(new_assigns) == 1:
-                        endpoint = new_assigns[0].endpoint
-                        reconciled = True
-                if reconciled:
-                    break
-            except Exception:
-                pass
-            if attempt_i < 2:
-                time.sleep(1.0)
+        endpoint = str(req.get("endpoint") or conn.get("endpoint") or rt_id)
+        reconciled = bool(req.get("reconciled", False) or conn.get("endpoint"))
 
         exp_dt = None
         if exp_s:
@@ -519,12 +535,150 @@ except BaseException as exc:
 """
 
 
-class ColabCliBridge:
-    """Safe cross-environment bridge into google-colab-cli's auth & SessionState store.
+def _parse_iso_expiry(raw_iso: str) -> float | None:
+    if not raw_iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw_iso.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        return None
 
-    Invokes `colab`'s own Python interpreter via stdin/stdout JSON pipes (using `colab_env()`
-    for the Linux headless keyring shim) so `basalt-colab` stays zero-dependency and works
-    even when `google-colab-cli` lives in an isolated `uv tool` / `pipx` Python 3.12 venv.
+
+def _urlopen_with_proxy(req: urllib.request.Request, *, proxy_url: str, timeout: float) -> Any:
+    if proxy_url and not is_loopback_url(req.full_url):
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        )
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def refresh_oauth_token_http(
+    oauth_data: dict[str, Any],
+    *,
+    proxy_url: str = "",
+    timeout: float = OAUTH_TOKEN_REFRESH_TIMEOUT_S,
+    attempts: int = 3,
+) -> tuple[str, float | None, dict[str, Any]]:
+    """Refreshes a standard Google OAuth2 credential directly in the parent process via stdlib HTTP."""
+    token_uri = str(oauth_data.get("token_uri") or "https://oauth2.googleapis.com/token").strip()
+    client_id = str(oauth_data.get("client_id") or "").strip()
+    client_secret = str(oauth_data.get("client_secret") or "").strip()
+    refresh_token = str(oauth_data.get("refresh_token") or "").strip()
+    body = urllib.parse.urlencode({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }).encode("utf-8")
+
+    last_exc: Exception | None = None
+    for i in range(max(1, attempts)):
+        req = urllib.request.Request(
+            token_uri,
+            data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with _urlopen_with_proxy(req, proxy_url=proxy_url, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "replace"))
+            tok = str(payload.get("access_token") or "")
+            if not tok:
+                raise McpAuthError("OAuth token refresh returned no access_token")
+            expires_in = float(payload.get("expires_in") or 3600.0)
+            exp_ts = time.time() + max(0.0, expires_in)
+            updated = dict(oauth_data)
+            updated["token"] = tok
+            updated["expiry"] = datetime.fromtimestamp(exp_ts, tz=UTC).isoformat().replace("+00:00", "Z")
+            if payload.get("refresh_token"):
+                updated["refresh_token"] = str(payload["refresh_token"])
+            return tok, exp_ts, updated
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            try:
+                raw_err = exc.read().decode("utf-8", "replace")[:240]
+            except OSError:
+                raw_err = str(exc.reason or "")
+            if status in (400, 401, 403) and "invalid_grant" in raw_err.lower():
+                raise McpAuthError(f"Colab OAuth refresh_token expired or revoked ({raw_err}); run: basalt-colab setup") from exc
+            last_exc = McpUnavailableError(f"OAuth token refresh HTTP {status}: {raw_err}")
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            last_exc = McpUnavailableError(f"OAuth token refresh failed: {exc}")
+        if i + 1 < attempts:
+            time.sleep(min(3.0, 0.5 * (2**i)))
+    assert last_exc is not None
+    raise last_exc
+
+
+def reconcile_runtime_endpoint(
+    rt: dict[str, Any],
+    *,
+    token: str = "",
+    baseline_endpoints: set[str] | None = None,
+    proxy_url: str = "",
+    assignments_url: str = DEFAULT_ASSIGNMENTS_URL,
+    timeout: float = ENDPOINT_RECONCILE_TIMEOUT_S,
+) -> tuple[str, bool]:
+    """Resolves a Colab CLI tunnel endpoint with bounded parent-process HTTP (never blocks the bridge)."""
+    rt_name = str(rt.get("name") or "")
+    rt_id = rt_name.split("/")[-1] if rt_name else ""
+    conn = rt.get("connectionInfo") or {}
+    conn_ep = str(conn.get("endpoint") or "").strip()
+    if conn_ep:
+        return conn_ep, True
+    url = str(conn.get("url") or "").strip()
+    if not token or not url:
+        return rt_id, False
+
+    base_eps = set(baseline_endpoints or ())
+    for attempt_i in range(2):
+        req = urllib.request.Request(
+            assignments_url,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with _urlopen_with_proxy(req, proxy_url=proxy_url, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+            if raw.startswith(")]}'"):
+                nl = raw.find("\n")
+                raw = raw[nl + 1:] if nl >= 0 else ""
+            data = json.loads(raw or "{}")
+            assignments = data.get("assignments") if isinstance(data, dict) else None
+            if isinstance(assignments, list):
+                for a in assignments:
+                    if not isinstance(a, dict):
+                        continue
+                    a_url = str((a.get("runtimeProxyInfo") or {}).get("url") or "")
+                    a_ep = str(a.get("endpoint") or "").strip()
+                    if a_url and a_url == url and a_ep:
+                        return a_ep, True
+                new_eps = [
+                    str(a.get("endpoint") or "").strip()
+                    for a in assignments
+                    if isinstance(a, dict)
+                    and str(a.get("endpoint") or "").strip()
+                    and str(a.get("endpoint") or "").strip() not in base_eps
+                ]
+                if len(new_eps) == 1:
+                    return new_eps[0], True
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
+            pass
+        if attempt_i == 0:
+            time.sleep(0.8)
+    return rt_id, False
+
+
+class ColabCliBridge:
+    """Safe cross-environment pure-local IPC bridge into google-colab-cli's auth & SessionState store.
+
+    All network I/O (OAuth2 refresh and optional endpoint reconciliation) runs in the parent
+    process via stdlib `urllib.request` with explicit timeouts and retries, while the isolated
+    `colab` Python subprocess only reads/writes local keyring and SessionState files.
     """
 
     def __init__(
@@ -534,52 +688,99 @@ class ColabCliBridge:
         get_token_fn: Callable[[bool], tuple[str, float | None]] | None = None,
         register_fn: Callable[[str, dict[str, Any], str, str, list[str]], dict[str, Any]] | None = None,
         refresh_fn: Callable[[str, dict[str, Any]], bool] | None = None,
+        proxy_url: str | None = None,
+        paths: Paths | None = None,
     ) -> None:
         self.python_exe = python_exe
         self._get_token_fn = get_token_fn
         self._register_fn = register_fn
         self._refresh_fn = refresh_fn
+        self._proxy_url = proxy_url
+        self._paths = paths
+        self._cached_oauth: dict[str, Any] | None = None
+        self._cached_token: str = ""
+        self._cached_expiry_ts: float | None = None
 
-    def _run_bridge(self, payload: dict[str, Any], timeout: float = BRIDGE_TIMEOUT_S) -> dict[str, Any]:
+    def _effective_proxy(self) -> str:
+        return self._proxy_url if self._proxy_url is not None else resolve_control_proxy(self._paths)
+
+    def _run_bridge(
+        self,
+        payload: dict[str, Any],
+        timeout: float = BRIDGE_TIMEOUT_S,
+        attempts: int = 2,
+    ) -> dict[str, Any]:
         if not self.python_exe:
             raise McpUnavailableError("google-colab-cli Python interpreter not found")
-        try:
-            p = subprocess.Popen(
-                [self.python_exe, "-c", _BRIDGE_SCRIPT],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=colab_env(),
-                creationflags=CHILD_FLAGS,
-                start_new_session=not IS_WIN,
-            )
-        except OSError as exc:
-            raise McpUnavailableError(f"cannot launch colab Python bridge ({self.python_exe}): {exc}") from exc
-        try:
-            raw_out, raw_err = p.communicate(json.dumps(payload).encode("utf-8"), timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
+        env = colab_env()
+        # Safety net: guarantee no internal colab_cli HTTP call can ever hang without a socket timeout.
+        env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "15")
+        last_err: McpUnavailableError | None = None
+        for i in range(max(1, attempts)):
             try:
-                p.kill()
-                p.communicate(timeout=5)
-            except (OSError, subprocess.SubprocessError):
-                pass
-            raise McpUnavailableError(f"colab Python bridge timed out after {timeout:.0f}s") from exc
+                p = subprocess.Popen(
+                    [self.python_exe, "-c", _BRIDGE_SCRIPT],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    creationflags=CHILD_FLAGS,
+                    start_new_session=not IS_WIN,
+                )
+            except OSError as exc:
+                raise McpUnavailableError(f"cannot launch colab Python bridge ({self.python_exe}): {exc}") from exc
+            try:
+                raw_out, raw_err = p.communicate(json.dumps(payload).encode("utf-8"), timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    p.kill()
+                    p.communicate(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                last_err = McpUnavailableError(f"colab Python bridge timed out after {timeout:.0f}s")
+            else:
+                text = raw_out.decode("utf-8", "replace").strip()
+                last_line = text.splitlines()[-1].strip() if text else ""
+                try:
+                    parsed = json.loads(last_line) if last_line else {}
+                except ValueError:
+                    parsed = {}
+                if isinstance(parsed, dict) and parsed:
+                    return parsed
+                err_tail = raw_err.decode("utf-8", "replace").strip()[-240:]
+                last_err = McpUnavailableError(f"colab Python bridge returned invalid output (rc={p.returncode}): {err_tail}")
+            if i + 1 < attempts:
+                time.sleep(0.5 * (i + 1))
+        assert last_err is not None
+        raise last_err
 
-        text = raw_out.decode("utf-8", "replace").strip()
-        last_line = text.splitlines()[-1].strip() if text else ""
+    def _read_oauth_data(self) -> dict[str, Any] | None:
+        res = self._run_bridge({"action": "read_oauth_json"})
+        if not res.get("ok"):
+            err = str(res.get("error") or "unknown error")
+            if "not_logged_in" in err:
+                raise McpAuthError("Colab CLI OAuth credentials not found; run: basalt-colab setup")
+            if "No module named" in err:
+                raise McpUnavailableError(f"colab_cli package unavailable in {self.python_exe}: {err}")
+            return None
         try:
-            parsed = json.loads(last_line) if last_line else {}
+            parsed = json.loads(str(res.get("raw") or "{}"))
+            return parsed if isinstance(parsed, dict) else None
         except ValueError:
-            parsed = {}
-        if not isinstance(parsed, dict) or not parsed:
-            err_tail = raw_err.decode("utf-8", "replace").strip()[-240:]
-            raise McpUnavailableError(f"colab Python bridge returned invalid output (rc={p.returncode}): {err_tail}")
-        return parsed
+            return None
 
-    def get_access_token(self, force_refresh: bool = False) -> tuple[str, float | None]:
-        if self._get_token_fn is not None:
-            return self._get_token_fn(force_refresh)
-        res = self._run_bridge({"action": "get_token", "force_refresh": force_refresh})
+    def _write_oauth_data(self, oauth_data: dict[str, Any]) -> None:
+        try:
+            self._run_bridge(
+                {"action": "write_oauth_json", "raw": json.dumps(oauth_data)},
+                timeout=15.0,
+                attempts=1,
+            )
+        except McpError:
+            pass
+
+    def _legacy_get_token(self, force_refresh: bool) -> tuple[str, float | None]:
+        res = self._run_bridge({"action": "get_token", "force_refresh": force_refresh}, timeout=35.0, attempts=2)
         if not res.get("ok"):
             err = str(res.get("error") or "unknown error")
             if "not_logged_in" in err:
@@ -590,17 +791,62 @@ class ColabCliBridge:
         token = str(res.get("token") or "")
         if not token:
             raise McpAuthError("Colab CLI returned an empty OAuth access token")
-        exp_ts: float | None = None
-        exp_iso = str(res.get("expiry") or "")
-        if exp_iso:
+        return token, _parse_iso_expiry(str(res.get("expiry") or ""))
+
+    def get_access_token(self, force_refresh: bool = False) -> tuple[str, float | None]:
+        if self._get_token_fn is not None:
+            return self._get_token_fn(force_refresh)
+
+        now = time.time()
+        if (
+            not force_refresh
+            and self._cached_token
+            and self._cached_expiry_ts is not None
+            and self._cached_expiry_ts - now > TOKEN_REFRESH_MARGIN_S
+        ):
+            return self._cached_token, self._cached_expiry_ts
+
+        oauth_data = self._cached_oauth
+        if oauth_data is None or (force_refresh and not oauth_data.get("refresh_token")):
+            oauth_data = self._read_oauth_data()
+            if oauth_data is not None:
+                self._cached_oauth = oauth_data
+
+        can_direct_refresh = bool(
+            oauth_data
+            and oauth_data.get("refresh_token")
+            and oauth_data.get("client_id")
+            and oauth_data.get("client_secret")
+        )
+        if oauth_data is not None and can_direct_refresh:
+            tok = str(oauth_data.get("token") or "")
+            exp_ts = _parse_iso_expiry(str(oauth_data.get("expiry") or ""))
+            if not force_refresh and tok and exp_ts is not None and exp_ts - now > TOKEN_REFRESH_MARGIN_S:
+                self._cached_token = tok
+                self._cached_expiry_ts = exp_ts
+                return tok, exp_ts
             try:
-                dt = datetime.fromisoformat(exp_iso.replace("Z", "+00:00"))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=UTC)
-                exp_ts = dt.timestamp()
-            except ValueError:
-                exp_ts = None
-        return token, exp_ts
+                new_tok, new_exp, updated = refresh_oauth_token_http(
+                    oauth_data,
+                    proxy_url=self._effective_proxy(),
+                )
+            except McpUnavailableError:
+                # If proactive refresh briefly fails while the old token is still genuinely valid, keep going.
+                if not force_refresh and tok and exp_ts is not None and exp_ts - now > OAUTH_GRACE_MARGIN_S:
+                    self._cached_token = tok
+                    self._cached_expiry_ts = exp_ts
+                    return tok, exp_ts
+                raise
+            self._cached_oauth = updated
+            self._cached_token = new_tok
+            self._cached_expiry_ts = new_exp
+            self._write_oauth_data(updated)
+            return new_tok, new_exp
+
+        tok, exp_ts = self._legacy_get_token(force_refresh)
+        self._cached_token = tok
+        self._cached_expiry_ts = exp_ts
+        return tok, exp_ts
 
     def register_session(
         self,
@@ -610,16 +856,36 @@ class ColabCliBridge:
         accelerator: str = "G4",
         shape: str = "SHAPE_STANDARD",
         baseline_endpoints: list[str] | None = None,
+        endpoint: str = "",
+        reconciled: bool = False,
     ) -> dict[str, Any]:
         if self._register_fn is not None:
             return self._register_fn(session_name, runtime, accelerator, shape, list(baseline_endpoints or []))
+        ep = endpoint
+        is_rec = reconciled
+        if not ep:
+            conn_ep = str((runtime.get("connectionInfo") or {}).get("endpoint") or "").strip()
+            if conn_ep:
+                ep, is_rec = conn_ep, True
+            else:
+                try:
+                    tok, _ = self.get_access_token(force_refresh=False)
+                except McpError:
+                    tok = ""
+                ep, is_rec = reconcile_runtime_endpoint(
+                    runtime,
+                    token=tok,
+                    baseline_endpoints=set(baseline_endpoints or ()),
+                    proxy_url=self._effective_proxy(),
+                )
         res = self._run_bridge({
             "action": "register_session",
             "session_name": session_name,
             "runtime": runtime,
             "accelerator": accelerator,
             "shape": shape,
-            "baseline_endpoints": list(baseline_endpoints or []),
+            "endpoint": ep,
+            "reconciled": is_rec,
         })
         if not res.get("ok"):
             raise McpError(f"failed to register MCP runtime in colab CLI store: {res.get('error', 'unknown')}")
@@ -668,7 +934,18 @@ class ColabMcpClient:
         now = time.time()
         expired = self._token_expiry_ts is not None and (self._token_expiry_ts - now <= TOKEN_REFRESH_MARGIN_S)
         if force_refresh or not self._token or expired:
-            tok, exp = self._token_provider(force_refresh)
+            try:
+                tok, exp = self._token_provider(force_refresh)
+            except McpUnavailableError:
+                still_valid = (
+                    not force_refresh
+                    and bool(self._token)
+                    and self._token_expiry_ts is not None
+                    and self._token_expiry_ts - now > OAUTH_GRACE_MARGIN_S
+                )
+                if still_valid:
+                    return self._token
+                raise
             self._token = tok
             self._token_expiry_ts = exp
         return self._token
@@ -885,13 +1162,13 @@ def prepare_mcp_client(
     proxy_url: str | None = None,
 ) -> tuple[ColabMcpClient, ColabCliBridge, str, int]:
     """Initializes MCP client + colab CLI bridge and resolves a verified quota project."""
+    eff_proxy = cfg.colab.control_proxy if proxy_url is None else proxy_url
     if bridge is None:
         py = find_colab_python(colab_exe=colab_exe)
         if not py:
             raise McpUnavailableError("google-colab-cli Python environment not found")
-        bridge = ColabCliBridge(py)
+        bridge = ColabCliBridge(py, proxy_url=eff_proxy, paths=paths)
     if client is None:
-        eff_proxy = cfg.colab.control_proxy if proxy_url is None else proxy_url
         client = ColabMcpClient(bridge.get_access_token, proxy_url=eff_proxy, paths=paths)
 
     state = load_mcp_state(paths)
@@ -936,7 +1213,7 @@ def refresh_mcp_session_token(
             py = find_colab_python()
             if not py:
                 return False
-            bridge = ColabCliBridge(py)
+            bridge = ColabCliBridge(py, paths=paths)
         if client is None:
             client = ColabMcpClient(bridge.get_access_token, paths=paths)
         res = client.get_runtime(qp, rt_name, timeout=30.0)
@@ -978,11 +1255,12 @@ def ensure_mcp_runtime_deleted(
     if not rt_name or not qp:
         return False
     try:
+        created_bridge = bridge is None
+        py = find_colab_python() if created_bridge else None
         if bridge is None:
-            py = find_colab_python()
             if not py:
                 return False
-            bridge = ColabCliBridge(py)
+            bridge = ColabCliBridge(py, proxy_url=proxy_url, paths=paths)
         created_client = client is None
         if client is None:
             client = ColabMcpClient(bridge.get_access_token, proxy_url=proxy_url, paths=paths)
@@ -991,6 +1269,8 @@ def ensure_mcp_runtime_deleted(
         if not ok and created_client and proxy_url is None and resolve_control_proxy(paths):
             if logger:
                 logger.log("mcp teardown: control_proxy unreachable; retrying directly to prevent G4 billing leak")
+            if created_bridge and py:
+                bridge = ColabCliBridge(py, proxy_url="", paths=paths)
             client = ColabMcpClient(bridge.get_access_token, proxy_url="", paths=paths)
             ok, rts, _ = client.list_runtimes(qp, timeout=30.0)
         if ok and all(r.get("name") != rt_name for r in rts):
