@@ -418,7 +418,7 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
         new.basalt.pack_url = ""
     new.basalt.max_context = pick("Context/slot", "32K..1M (shared KV pool)", short_context(cfg.basalt.max_context), context_value)
     new.basalt.max_running = int(
-        pick("Max running", "0=default (1 in v0.7.2+) or 1..64 slots", cfg.basalt.max_running, lambda t: int(t) if t.isdigit() and 0 <= int(t) <= 64 else None)
+        pick("Max running", "0=default (1) or 1..64 slots", cfg.basalt.max_running, lambda t: int(t) if t.isdigit() and 0 <= int(t) <= 64 else None)
     )
     if new.basalt.is_mistral5:
         new.basalt.routing_mode = "exact"

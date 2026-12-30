@@ -36,7 +36,7 @@ Useful flags: `--raw` (snippet body only), `--json`, `--sh`, `--powershell`, `--
 ### Client Notes
 
 - **DeepSeek Harness (`dsh`)**: Generates an `llm-pi-ai` block mapping DeepSeek-V4.1 native effort tiers (`off: none`, `low`, `high`, `max`) and sets `input: [text, image]` automatically when `vision = "dynamic"`.
-- **Claude Code**: Speaks `/v1/messages` directly. With `proxy.strict_model = false` (default), `claude-*` model names route automatically to your active DeepSeek pack and effort aliases (`minimal` → `low`, `medium`/`xhigh` → `high`, `ultra` → `max`) are normalized automatically.
+- **Claude Code**: Speaks `/v1/messages` directly. With `proxy.strict_model = false` (default), `claude-*` model names route automatically to your active model pack (`deepseek41` or `mistral5-flash`) and effort aliases (`minimal` → `low`, `medium`/`xhigh` → `high`, `ultra` → `max`) are normalized automatically.
 - **Codex CLI**: Uses Basalt's native OpenAI Responses API (`wire_api = "responses"`).
 - **OpenCode**: `basalt-colab connect opencode --write` saves `~/.local/state/basalt-colab/opencode.json` (Windows: `%LOCALAPPDATA%\basalt-colab\opencode.json`) referencing `{file:<state_dir>/api_key}` and prints the `OPENCODE_CONFIG=...` command. Without `--write`, it prints a git-safe snippet using `{env:OPENAI_API_KEY}`.
 
@@ -92,18 +92,18 @@ basalt-colab restart                      # apply cold engine changes cleanly
 
 | Profile | `max_running` | `routing_mode` | `vram_reserve_mib` | Best For |
 | --- | :---: | :---: | :---: | --- |
-| **`exact`** *(default)* | `0` *(engine default: `1` in `v0.7.2+`; set `2..64` for concurrency)* | `exact` *(lossless)* | `450` | Daily coding & maximum VRAM expert residency (raise `max_running` for concurrent agents) |
+| **`exact`** *(default)* | `0` *(engine default: `1`; set `2..64` for concurrency)* | `exact` *(lossless)* | `450` | Daily coding & maximum VRAM expert residency (raise `max_running` for concurrent agents) |
 | **`solo`** | `1` | `exact` *(lossless)* | `400` | Single-user max VRAM resident experts (`400 MiB` reserve), 100% lossless |
-| **`balanced`** *(opt-in lossy)* | `0` *(engine default: `1` in `v0.7.2+`)* | `balanced` | `450` | Higher speed (including batched windows when `max_running >= 2`) when minor expert-tail approximation is acceptable (DeepSeek-V4.1) |
+| **`balanced`** *(opt-in lossy)* | `0` *(engine default: `1`)* | `balanced` | `450` | Higher speed (including batched windows when `max_running >= 2`) when minor expert-tail approximation is acceptable (DeepSeek-V4.1) |
 
 ### High-Value Tuning Notes
 
 - **Model & Quantization (`basalt.model`, `basalt.quant`):**
-  - `deepseek41` *(default)*: `stq-1.75` *(default)* runs **florian862-art STQ-Trellis 1.75 bpw v2** (`1214`, `0.0735` KLD / `93.1%` Top-1, single-source streaming `Q6_K→Q5_K` `125.9 GiB` 100% RAM Engram, `168s` boot, `4,829 tok/s` cold prefill, `148–183 tok/s` decode, 0 SSD I/O); `ud-iq1_m` (`1214` 1-bit `ram+ram`, fast `88s` boot, `168–208 tok/s`) and `custom` (`--pack-url`) are also supported.
-  - `mistral5-flash`: runs **Mistral 5 Flash 422B MXFP4** (`mxfp4` default, or `custom` via `--pack-url`) via `basalt-colab up --model mistral5-flash` or the Web Console model switcher.
+  - `deepseek41` *(default — upstream [`jesdga95/basalt`](https://github.com/jesdga95/basalt) `v0.12.0`)*: `stq-1.75` *(default)* uses [`florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt`](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt) (`1.750bpw-v2`, `0.0735` KLD / `93.1%` Top-1, streaming `Q6_K→Q5_K` `125.9 GiB` full-RAM Engram, `~100s` boot, `4,829 tok/s` cold prefill, `148–196 tok/s` decode, 0 SSD I/O); `ud-iq1_m` uses [`jesdga/DeepSeek-V4.1-Flash-1214-Basalt`](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt) (`~88s` boot, `168–208 tok/s`); `custom` (`--pack-url`) is also supported.
+  - `mistral5-flash` *(fork [`HyacinthLo/basalt`](https://github.com/HyacinthLo/basalt/tree/fork/mistral5-flash) `fork/mistral5-flash` — not in upstream `jesdga95/basalt` `v0.12.0`)*: `mxfp4` uses [`artifact882/Mistral-5-Flash-Basalt`](https://huggingface.co/artifact882/Mistral-5-Flash-Basalt) (`228 GB`, `~2.9–3.6 min` boot depending on HF CDN, `~102–119 tok/s` conv/prose on G4), or `custom` via `--pack-url`. Switch with `basalt-colab up --model mistral5-flash` or the Web Console model switcher.
 - **Context & KV Residency (`basalt.max_context`, `basalt.kv`, `basalt.kv_resident`):** Accepts `4096..1048576` (or `32K`..`1M`). DeepSeek-V4.1 uses elastic `fp8`/`fp16` KV in VRAM (`0.97 GiB @ 1M`). Mistral 5 Flash accepts `fp8`/`int8` KV and defaults `basalt.kv_resident = "auto"` to **Host RAM KV** (`--kv-resident host`), keeping long contexts in pinned host RAM so VRAM stays dedicated to hot experts (set `--kv-resident 0` or `kv_resident = "0"` to keep KV in VRAM).
 - **Reasoning effort (`basalt.effort`):** Accepts `low`, `high` (default), `max`, or `1..100` in `config.toml` (use `basalt-colab ask --no-think` or `--effort none` to disable reasoning per call).
-- **Abliteration (`basalt.uncensor`, `basalt.uncensor_scale`):** Enabled by default (`1.0`) for both models (`0.0` or `uncensor = false` disables refusal removal; `1.15–1.25` is stronger). Automatically matches the active model (`DS4.1 1214`: 80/80 tensors, KL `0.052`; `Mistral 5 Flash`: 64/64 `MXFP8`+`BF16` tensors, KL `0.015`).
+- **Abliteration (`basalt.uncensor`, `basalt.uncensor_scale`):** Enabled by default (`1.0`) for both models (`0.0` or `uncensor = false` disables refusal removal; `1.15–1.25` is stronger). Automatically matches the active model using pinned `abliteration-edit.npz` files from Hugging Face: [`mrfakename/DeepSeek-V4.1-Flash-1214-abliterated`](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated) (`80/80` tensors, KL `0.052`) and [`mrfakename/NemoChonk-Flash-422B-A24B-Preview-abliterated`](https://huggingface.co/mrfakename/NemoChonk-Flash-422B-A24B-Preview-abliterated) (`64/64` `MXFP8`+`BF16` tensors, KL `0.015`).
 - **Sampling (`[basalt.sampling]`):** Optional engine defaults for `temperature`, `top_p`, `top_k`, `min_p`, and `presence_penalty`.
 
 ---
@@ -112,7 +112,7 @@ basalt-colab restart                      # apply cold engine changes cleanly
 
 ### G4 Allocation: Colab Remote MCP + `colab` CLI Takeover (and `503` / `FAILED_PRECONDITION` Retries)
 
-By default (`colab.alloc_backend = "auto"`), `basalt-colab` allocates G4 runtimes through **Google Colab Remote MCP** (`https://colaboratory.googleapis.com/mcp`) reusing your existing `google-colab-cli` OAuth credentials, then registers the allocated runtime directly into `google-colab-cli`'s `SessionState` store (reconciling its endpoint via `list_assignments()`) so `upload`, `exec`, SSH tunnel, and `stop` all run natively through `colab`:
+By default (`colab.alloc_backend = "auto"`), `basalt-colab` allocates G4 runtimes through **Google Colab Remote MCP** (`https://colaboratory.googleapis.com/mcp`) reusing your existing `google-colab-cli` OAuth credentials via a pure-local subprocess bridge (zero network I/O inside the `colab` subprocess; OAuth2 token refresh and bounded XSSI-safe endpoint reconciliation run in the parent process via stdlib `urllib.request`). Once allocated, it writes the runtime directly into `google-colab-cli`'s `SessionState` store so `upload`, `exec`, SSH tunnel, and `stop` all run natively through `colab`:
 
 ```bash
 basalt-colab doctor                                # check Colab MCP & quota project readiness (0 CU)
@@ -126,8 +126,8 @@ colab sessions                                     # inspect active Colab sessio
 - **Optional control-plane exit proxy (`colab.control_proxy`):** Point `colab.control_proxy` (or `BASALT_COLAB_CONTROL_PROXY` / `--control-proxy`) at any local or remote HTTP(S) proxy (e.g., Clash / Mihomo / v2rayN / sing-box listening on `http://127.0.0.1:7890`) to route Colab allocation & control-plane APIs through another region while keeping the SSH inference tunnel direct. On `up`/`restart`, an unreachable proxy fails fast at 0 CU (without tearing down an active G4 on `restart`); on `down` / idle stop / watchdog teardown, an unreachable proxy automatically falls back direct so a stopped local proxy never strands a billing G4. Clear with `basalt-colab config set control_proxy direct`.
 
 - **Auto-discovery & transparent fallback:** When `colab.mcp_quota_project` is blank, `basalt-colab` probes your active GCP projects with read-only `list_runtimes` and caches the working `X-Goog-User-Project` in `state/mcp_state.json`. If no GCP quota project is accessible (or MCP returns `403` / API disabled), `alloc_backend = "auto"` transparently falls back to legacy `colab new` (set `alloc_backend = "mcp"` to require MCP strictly, or `"cli"` to skip MCP).
-- **Idempotent retries & server-hold pacing:** On MCP `DEADLINE_EXCEEDED`, `basalt-colab` preserves the identical UUID4 `requestId` so retries wait on the in-flight creation without spawning duplicate VMs, and reconciles newly created runtimes via `list_runtimes` (never touching pre-existing unrelated Colab sessions). MCP `FAILED_PRECONDITION` and legacy `colab new` 503s both use single-layer server-hold-aware pacing (3–6s rest after a `>=25s` server hold; `42–52s` cycle floor on fast failures), while rate-limit responses (`RESOURCE_EXHAUSTED` / `429` / CLI `412`) trigger an escalating **3–7 min** cooldown.
-- **Zero-leak handover & dual teardown:** If native `colab` CLI takeover fails or boot is cancelled mid-handover, `basalt-colab` immediately tears down the runtime. During `down`, idle auto-stop, hard cap, or `_watchdog` recovery, `basalt-colab` stops via `colab stop` and verifies deletion via MCP `list_runtimes` / `delete_runtime`, and refreshes >60 min proxy tokens via MCP `get_runtime` during tunnel repair. Real auth/quota/rejected-accelerator errors fail fast; if a newly entitled account hits persistent failures, open `https://colab.research.google.com/` once in a browser to accept Terms of Service. `basalt-colab` only manages its configured `[colab].session` (default `basalt-ds41`) and never touches your other Colab VMs.
+- **Idempotent retries & server-hold pacing:** On MCP `DEADLINE_EXCEEDED`, `basalt-colab` preserves the identical UUID4 `requestId` so retries wait on the in-flight creation without spawning duplicate VMs, and reconciles newly created runtimes via `list_runtimes` (never touching pre-existing unrelated Colab sessions). Transient bridge errors are retried up to 3 times before falling back in `auto` mode. MCP `FAILED_PRECONDITION` and legacy `colab new` 503s both use single-layer server-hold-aware pacing (3–6s rest after a `>=25s` server hold; `42–52s` cycle floor on fast failures), while rate-limit responses (`RESOURCE_EXHAUSTED` / `429` / CLI `412`) trigger an escalating **3–7 min** cooldown.
+- **Zero-leak handover & dual teardown:** `allocated_ts` is persisted immediately before registration so billing never includes queue wait time. If native `colab` CLI takeover fails or boot is cancelled mid-handover, `basalt-colab` retries once and then tears down the runtime. During `down`, idle auto-stop, hard cap, or `_watchdog` recovery, `basalt-colab` stops via `colab stop` and verifies deletion via MCP `list_runtimes` / `delete_runtime`, and refreshes >60 min proxy tokens via MCP `get_runtime` during tunnel repair. Real auth/quota/rejected-accelerator errors fail fast; if a newly entitled account hits persistent failures, open `https://colab.research.google.com/` once in a browser to accept Terms of Service. `basalt-colab` only manages its configured `[colab].session` (default `basalt-ds41`) and never touches your other Colab VMs.
 
 ### Headless Linux / WSL2 / Docker / SSH Keyring Errors
 
@@ -142,10 +142,10 @@ uv tool install --force google-colab-cli==0.8.1
 basalt-colab doctor
 ```
 
-### Private Hugging Face Packs & Testing Upstream Basalt Branches
+### Private Hugging Face Packs & Custom Basalt Fork Refs
 
 - **Private `.basalt` URL:** Export `HF_TOKEN=hf_...` before `basalt-colab up --pack-url "https://..."`. The token is staged in `/content/secrets/hf_hdr` (`0600`) and stripped on presigned CDN redirects.
-- **Custom Basalt ref:** Pass `--basalt-ref main` (or set `basalt.ref`) to bypass the prebuilt binary and compile upstream Basalt from source on G4.
+- **Custom Basalt ref:** Pass `--basalt-ref <ref>` (or set `basalt.ref`) to bypass the prebuilt binary and compile from `manifest.json`'s `basalt_repo` ([`HyacinthLo/basalt`](https://github.com/HyacinthLo/basalt), e.g., `fork/mistral5-flash` for Mistral 5 Flash or `v0.12.0` for `deepseek41` only) on G4.
 
 ### Diagnostics & Clean Teardown
 

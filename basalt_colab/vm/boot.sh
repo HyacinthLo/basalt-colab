@@ -3,7 +3,7 @@
 #   0. Stage 0: probe for fast local NVMe scratch (>600 MiB/s synced write, >=120 GiB free); fallback /content
 #   1. DeepSeek-V4.1-Flash: inspect 64 KiB .basalt header -> plan ram+ram / ram+hybrid, parallel fetch/build/abliteration,
 #      punch-on-read /v1/load, finalize RAM Engram windows, warmup, gate.py
-#   2. Mistral 5 Flash: adaptive nvme-direct / ld_preload vfile staging (~21.2 GiB local cache + HTTPS Range experts)
+#   2. Mistral 5 Flash: adaptive nvme-direct / ld_preload dual-stream vfile (~27 MiB metadata + 1.90 GiB RAM overlay)
 #      in parallel with unified Basalt build + abliteration edit fetch, in-place MXFP8+BF16 abliteration on GGUF target,
 #      Basalt serve with default Host RAM KV (--kv-resident host), /v1/load, warmup, gate.py
 set -uo pipefail

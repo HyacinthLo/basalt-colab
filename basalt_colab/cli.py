@@ -93,10 +93,10 @@ from basalt_colab.tui import (
 )
 from basalt_colab.usage import UsageLedger
 
-USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash & Mistral 5 Flash on Google Colab G4 via Basalt v0.12.0
+USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash & Mistral 5 Flash on Google Colab G4 (Basalt v0.12.0 + fork/mistral5-flash)
 
 usage: basalt-colab COMMAND [options]
-  up [opts]                            start G4 (~1.5-3 min DS4.1 / ~10-15 min M5F), print endpoints & live status
+  up [opts]                            start G4 (~1.5-2 min DS4.1 / ~2.5-4 min M5F), print endpoints & live status
      -d, --detach, --no-watch          return immediately after G4 is ready (skip watch view)
      --model M                         deepseek41 (default) | mistral5-flash
      --quant Q                         stq-1.75 (default) | ud-iq1_m | mxfp4 (mistral5-flash) | custom
@@ -104,7 +104,7 @@ usage: basalt-colab COMMAND [options]
      --kv-resident M                   auto (default: host RAM on mistral5-flash) | host | 0 (VRAM)
      --profile P                       exact (default, lossless) | solo (1 slot, 400M res) | balanced (opt-in lossy)
      --routing-mode M                  exact (default, lossless) | balanced (opt-in lossy: route-prior 0.1 + tail-skip 5)
-     --max-running N                   max concurrent slots (0=engine default 1 in v0.7.2+; 2..64 concurrent)
+     --max-running N                   max concurrent slots (0=engine default 1; 2..64 concurrent)
      --uncensor-scale S                refusal-removal multiplier (0.0=off, 1.0=default, 1.15-1.25=stronger)
      --alloc-backend B                 auto (default: Colab MCP + CLI takeover, CLI fallback) | mcp | cli
      --control-proxy URL               optional HTTP(S) proxy for Colab control-plane (SSH tunnel stays direct; 'direct' to clear)
@@ -171,10 +171,10 @@ def cmd_up(
         held = ensure_detached_proxy(paths)
     endpoint_path = "/_control/restart" if restart else "/_control/up"
     eta_hint = (
-        " · ~10-15 minutes (228 GiB vfile stream + abliteration)"
+        " · ~2.5-4 minutes (228 GiB dual-stream vfile + RAM overlay)"
         if want_cfg.basalt.is_mistral5
         else (
-            " · ~2.5-3 minutes (prebuilt + streaming Q5_K Engram)"
+            " · ~1.5-2 minutes (prebuilt + streaming Q5_K Engram)"
             if want_cfg.basalt.effective_quant == "stq-1.75"
             else " · ~1.5-2 minutes (prebuilt binary)"
         )
@@ -629,7 +629,7 @@ def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--kv-resident", dest="kv_resident", help="auto (host RAM on mistral5-flash) | host | 0 (VRAM)")
     p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")
     p.add_argument("--routing-mode", dest="routing_mode", help="exact (default, lossless) | balanced (opt-in lossy)")
-    p.add_argument("--max-running", dest="max_running", type=int, help="max concurrent slots (0=default 1 in v0.7.2+, 1-64)")
+    p.add_argument("--max-running", dest="max_running", type=int, help="max concurrent slots (0=default 1, 1-64)")
     p.add_argument("--uncensor-scale", dest="uncensor_scale", type=float, help="refusal-removal multiplier (0.0-2.0)")
     p.add_argument("--alloc-backend", dest="alloc_backend", help="auto (default: MCP first + CLI fallback) | mcp | cli")
     p.add_argument(
@@ -660,7 +660,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-V", "--version", action="version", version=f"basalt-colab {__version__}")
     sub = parser.add_subparsers(dest="cmd", metavar="COMMAND")
 
-    p_up = sub.add_parser("up", help="start G4 (~1.5-3 min DS4.1 / ~10-15 min M5F), print endpoints & live status")
+    p_up = sub.add_parser("up", help="start G4 (~1.5-2 min DS4.1 / ~2.5-4 min M5F), print endpoints & live status")
     _add_up_flags(p_up)
 
     p_restart = sub.add_parser("restart", help="stop current G4, reload config.toml, and boot fresh")
