@@ -200,8 +200,8 @@
         </span>
         <span class="qgroup">Quant:
           <select id="qQuant" onchange="setTomlField('quant', JSON.stringify(this.value))">
-            <option value="ud-iq1_m">ud-iq1_m (1214)</option>
             <option value="stq-1.75">stq-1.75 (1214 STQ)</option>
+            <option value="ud-iq1_m">ud-iq1_m (1214)</option>
             <option value="ud-iq2_xxs">ud-iq2_xxs (1017)</option>
             <option value="1017-ud-iq1_m">1017-ud-iq1_m</option>
             <option value="custom">custom</option>
@@ -484,9 +484,9 @@ let configMeta = {
     "balanced": { max_running: 0, routing_mode: "balanced", vram_reserve_mib: 450 },
   },
   models: ["deepseek41", "mistral5-flash"],
-  quants: ["ud-iq1_m", "stq-1.75", "ud-iq2_xxs", "1017-ud-iq1_m", "mxfp4", "custom"],
+  quants: ["stq-1.75", "ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "mxfp4", "custom"],
   model_quants: {
-    "deepseek41": ["ud-iq1_m", "stq-1.75", "ud-iq2_xxs", "1017-ud-iq1_m", "custom"],
+    "deepseek41": ["stq-1.75", "ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom"],
     "mistral5-flash": ["mxfp4", "custom"],
   },
 };
@@ -498,7 +498,7 @@ function _tomlLiteral(v) {
 function _quantsForModel(model) {
   const mq = configMeta.model_quants || {};
   if (Array.isArray(mq[model]) && mq[model].length) return mq[model];
-  return model === "mistral5-flash" ? ["mxfp4", "custom"] : ["ud-iq1_m", "stq-1.75", "ud-iq2_xxs", "1017-ud-iq1_m", "custom"];
+  return model === "mistral5-flash" ? ["mxfp4", "custom"] : ["stq-1.75", "ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom"];
 }
 
 function _syncQuantOptions(model) {
@@ -522,7 +522,7 @@ function onQuickModelChange(model) {
   const validQ = _quantsForModel(model);
   setTomlField("model", JSON.stringify(model));
   if (!validQ.includes(curQ)) {
-    setTomlField("quant", JSON.stringify(model === "mistral5-flash" ? "mxfp4" : "ud-iq1_m"));
+    setTomlField("quant", JSON.stringify(model === "mistral5-flash" ? "mxfp4" : "stq-1.75"));
   }
   if (model === "mistral5-flash") {
     if (curSpec === "6") setTomlField("spec", "4");

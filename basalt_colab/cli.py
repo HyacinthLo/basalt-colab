@@ -57,6 +57,7 @@ from basalt_colab.colab import (
 )
 from basalt_colab.config import (
     DEEPSEEK_QUANTS,
+    DEFAULT_QUANT,
     HOT_FIELDS,
     MISTRAL5_QUANTS,
     BootOverrides,
@@ -99,10 +100,10 @@ from basalt_colab.usage import UsageLedger
 USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash & Mistral 5 Flash on Google Colab G4 via Basalt v0.12.0
 
 usage: basalt-colab COMMAND [options]
-  up [opts]                            start G4 (~1.5-2 min DS4.1 / ~10-15 min M5F), print endpoints & live status
+  up [opts]                            start G4 (~1.5-3 min DS4.1 / ~10-15 min M5F), print endpoints & live status
      -d, --detach, --no-watch          return immediately after G4 is ready (skip watch view)
      --model M                         deepseek41 (default) | mistral5-flash
-     --quant Q                         ud-iq1_m (default) | stq-1.75 | ud-iq2_xxs | 1017-ud-iq1_m | mxfp4 (mistral5-flash) | custom
+     --quant Q                         stq-1.75 (default) | ud-iq1_m | ud-iq2_xxs | 1017-ud-iq1_m | mxfp4 (mistral5-flash) | custom
      --pack-url URL                    override .basalt URL (required for custom)
      --kv-resident M                   auto (default: host RAM on mistral5-flash) | host | 0 (VRAM)
      --profile P                       exact (default, lossless) | solo (1 slot, 400M res) | balanced (opt-in lossy)
@@ -498,10 +499,10 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
         if new.basalt.spec == 6 and not cfg.basalt.is_mistral5:
             new.basalt.spec = 4
     else:
-        default_q = cfg.basalt.quant if cfg.basalt.quant in DEEPSEEK_QUANTS else "ud-iq1_m"
+        default_q = cfg.basalt.quant if cfg.basalt.quant in DEEPSEEK_QUANTS else DEFAULT_QUANT
         new.basalt.quant = pick(
             "Quant pack",
-            "ud-iq1_m (1214) | stq-1.75 (1214 STQ) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom",
+            "stq-1.75 (1214 STQ default) | ud-iq1_m (1214) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom",
             default_q,
             lambda t: q if (q := quant_value(t)) in DEEPSEEK_QUANTS else None,
         )
@@ -606,7 +607,11 @@ def cmd_up(
     eta_hint = (
         " · ~10-15 minutes (228 GiB vfile stream + abliteration)"
         if want_cfg.basalt.is_mistral5
-        else " · ~1.5-2 minutes (prebuilt binary)"
+        else (
+            " · ~2.5-3 minutes (prebuilt + streaming Q5_K Engram)"
+            if want_cfg.basalt.effective_quant == "stq-1.75"
+            else " · ~1.5-2 minutes (prebuilt binary)"
+        )
     )
     header = (
         paint("Restarting Colab G4 GPU", "bold")
@@ -1229,7 +1234,7 @@ def _ask_effort_type(raw: str) -> str:
 def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-d", "--detach", "--no-watch", dest="detach", action="store_true", help="return immediately after G4 is ready")
     p.add_argument("--model", help="deepseek41 (default) | mistral5-flash")
-    p.add_argument("--quant", help="ud-iq1_m (1214 default) | stq-1.75 (1214 STQ) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | mxfp4 | custom")
+    p.add_argument("--quant", help="stq-1.75 (1214 STQ default) | ud-iq1_m (1214) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | mxfp4 | custom")
     p.add_argument("--pack-url", dest="pack_url", help="override .basalt URL (required for custom)")
     p.add_argument("--kv-resident", dest="kv_resident", help="auto (host RAM on mistral5-flash) | host | 0 (VRAM)")
     p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")
@@ -1260,7 +1265,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-V", "--version", action="version", version=f"basalt-colab {__version__}")
     sub = parser.add_subparsers(dest="cmd", metavar="COMMAND")
 
-    p_up = sub.add_parser("up", help="start G4 (~1.5-2 min DS4.1 / ~10-15 min M5F), print endpoints & live status")
+    p_up = sub.add_parser("up", help="start G4 (~1.5-3 min DS4.1 / ~10-15 min M5F), print endpoints & live status")
     _add_up_flags(p_up)
 
     p_restart = sub.add_parser("restart", help="stop current G4, reload config.toml, and boot fresh")

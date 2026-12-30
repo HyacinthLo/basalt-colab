@@ -37,11 +37,13 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(m.basalt_tag, "v0.12.0")
         self.assertEqual(m.basalt_models, "deepseek41,mistral5")
         self.assertEqual(m.pack_model_id, config.DEFAULT_MODEL_ALIAS)
-        self.assertEqual(m.pack_model_id, "DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
+        self.assertEqual(m.pack_model_id, "DeepSeek-V4.1-Flash-1214-STQ-1.75")
+        self.assertIsNotNone(m.pack("stq-1.75"))
         self.assertIsNotNone(m.pack("ud-iq1_m"))
         self.assertIsNotNone(m.pack("ud-iq2_xxs"))
         self.assertIsNotNone(m.pack("1017-ud-iq1_m"))
         self.assertIsNone(m.pack("ud-q2_k_xl"))
+        self.assertIn("STQ-1.750bpw-v2.basalt", m.pack("stq-1.75").url)
         self.assertIn("1214-UD-IQ1_M.basalt", m.pack("ud-iq1_m").url)
         self.assertIn("UD-IQ2_XXS.basalt", m.pack("ud-iq2_xxs").url)
         # Per-pack and per-model abliteration lookup
@@ -577,9 +579,9 @@ class ConfigAndUnitTests(unittest.TestCase):
         from basalt_colab import clients
         from basalt_colab.cli import _parse_wait_gpu_args, parse_ask_options
 
-        # Default answer_room is 'auto' (matching Basalt upstream); quant remains ud-iq1_m; idle_min=30m; wait_gpu_min=120m
+        # Default answer_room is 'auto' (matching Basalt upstream); quant defaults to stq-1.75; idle_min=30m; wait_gpu_min=120m
         cfg = config.Config()
-        self.assertEqual(cfg.basalt.quant, "ud-iq1_m")
+        self.assertEqual(cfg.basalt.quant, "stq-1.75")
         self.assertEqual(cfg.basalt.answer_room, "auto")
         self.assertEqual(cfg.colab.idle_min, 30.0)
         self.assertEqual(cfg.colab.wait_gpu_min, 120.0)
@@ -765,7 +767,7 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(ov.resolve_wait_gpu(cfg), (True, 45.0))
         self.assertEqual(ov.to_dict()["quant"], "ud-iq2_xxs")
         # Original cfg is untouched (immutable apply_to)
-        self.assertEqual(cfg.basalt.quant, "ud-iq1_m")
+        self.assertEqual(cfg.basalt.quant, "stq-1.75")
         with self.assertRaises(config.ConfigError):
             config.BootOverrides(quant="bogus").apply_to(cfg, manifest=m)
 
@@ -1171,12 +1173,12 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertRegex(m5.abliteration_sha256, r"^[0-9a-f]{64}$")
         self.assertIn("Mistral-5-Flash-Preview-MXFP4.basalt", m5.pack_url)
 
-        # Default config remains deepseek41 / ud-iq1_m untouched
+        # Default config is deepseek41 / stq-1.75
         base = config.Config()
         self.assertEqual(base.basalt.model, "deepseek41")
-        self.assertEqual(base.basalt.quant, "ud-iq1_m")
+        self.assertEqual(base.basalt.quant, "stq-1.75")
         self.assertEqual(base.basalt.effective_kv_resident, "0")
-        self.assertEqual(base.basalt.effective_model_alias, "DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
+        self.assertEqual(base.basalt.effective_model_alias, "DeepSeek-V4.1-Flash-1214-STQ-1.75")
 
         # BootOverrides --model mistral5-flash resolves mxfp4, spec=4, Host RAM KV, vision=dynamic, uncensor=1
         ov = config.BootOverrides(model="m5f")
@@ -1230,7 +1232,7 @@ class ConfigAndUnitTests(unittest.TestCase):
         reparsed = config.parse_toml(config.dump_toml(sw_host))
         self.assertEqual((reparsed.basalt.model, reparsed.basalt.quant, reparsed.basalt.kv_resident), ("mistral5-flash", "mxfp4", "host"))
         back, _, _ = config.set_config_value(sw_host, "model", "deepseek41")
-        self.assertEqual((back.basalt.model, back.basalt.quant, back.basalt.spec, back.basalt.kv_resident), ("deepseek41", "ud-iq1_m", 6, "auto"))
+        self.assertEqual((back.basalt.model, back.basalt.quant, back.basalt.spec, back.basalt.kv_resident), ("deepseek41", "stq-1.75", 6, "auto"))
 
         # Env overrides BASALT_COLAB_MODEL & BASALT_COLAB_KV_RESIDENT
         with mock.patch.dict(os.environ, {"BASALT_COLAB_MODEL": "mistral5-flash", "BASALT_COLAB_KV_RESIDENT": "vram"}, clear=False):

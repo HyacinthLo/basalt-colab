@@ -6,9 +6,20 @@
   "basalt_models": "deepseek41,mistral5",
   "prebuilt_url": "https://github.com/HyacinthLo/basalt-colab/releases/download/prebuilt-v0.12.0/basalt-v0.12.0-sm120-linux-x64.tar.gz",
   "prebuilt_sha256": "eb5ff6bb3c7cce3ec92ca2e4ba44855f2c1a176d491c34ec8cb9b8402cb0293c",
-  "pack_url": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt",
-  "pack_model_id": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
+  "pack_url": "https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-1.750bpw-v2.basalt",
+  "pack_model_id": "DeepSeek-V4.1-Flash-1214-STQ-1.75",
   "packs": {
+    "stq-1.75": {
+      "url": "https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-1.750bpw-v2.basalt",
+      "model_alias": "DeepSeek-V4.1-Flash-1214-STQ-1.75",
+      "size_gb": 300,
+      "kld": 0.0735,
+      "top1": 93.11,
+      "estimated_speed_tok_s": 160.6,
+      "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",
+      "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
+      "description": "1214 · STQ-Trellis 1.75 bpw v2 (default, florian862-art) · 0.0735 KLD / 93.1% Top-1; streaming Q6_K->Q5_K Engram (125.9 GiB, cos 0.9993) keeps 100% VRAM+RAM resident (0 SSD bottleneck)"
+    },
     "ud-iq1_m": {
       "url": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt",
       "model_alias": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
@@ -16,18 +27,7 @@
       "estimated_speed_tok_s": 160.4,
       "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",
       "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
-      "description": "1214 · 1-bit Dynamic V3.1 · 100% VRAM+RAM resident (default, parallel tool calls, 0 SSD bottleneck)"
-    },
-    "stq-1.75": {
-      "url": "https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-1.750bpw-v2.basalt",
-      "model_alias": "DeepSeek-V4.1-Flash-1214-STQ-1.75",
-      "size_gb": 300,
-      "kld": 0.0735,
-      "top1": 93.11,
-      "estimated_speed_tok_s": 160.0,
-      "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",
-      "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
-      "description": "1214 · STQ-Trellis 1.75 bpw v2 (florian862-art) · 0.0735 KLD / 93.1% Top-1; streaming Q6_K->Q5_K Engram (125.9 GiB, cos 0.9993) keeps 100% VRAM+RAM resident (0 SSD bottleneck)"
+      "description": "1214 · 1-bit Dynamic V3.1 · 100% VRAM+RAM resident (fast 88s boot, parallel tool calls, 0 SSD bottleneck)"
     },
     "ud-iq2_xxs": {
       "url": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt",

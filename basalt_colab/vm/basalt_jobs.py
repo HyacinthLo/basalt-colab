@@ -803,7 +803,7 @@ def _write_json(path, data):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--quant', default='ud-iq1_m')
+    ap.add_argument('--quant', default='stq-1.75')
     ap.add_argument('--url', default=None)
     ap.add_argument('--backbone-dest', default='/mnt/ram/model.basalt')
     ap.add_argument('--engram-dest', default='/mnt/ram/engram.bin')

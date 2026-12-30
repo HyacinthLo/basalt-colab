@@ -16,8 +16,8 @@ export ROUTING_MODE=${ROUTING_MODE:-exact} POOL_WORKERS=${POOL_WORKERS:-0} ENGRA
 export ENGRAM_INFLIGHT=${ENGRAM_INFLIGHT:-256}
 export CONV_CACHE_MIB=${CONV_CACHE_MIB:-32768}
 export MODEL_FAMILY=${MODEL_FAMILY:-deepseek41}
-export MODEL_QUANT=${MODEL_QUANT:-ud-iq1_m}
-export MODEL_ALIAS=${MODEL_ALIAS:-DeepSeek-V4.1-Flash-1214-UD-IQ1_M}
+export MODEL_QUANT=${MODEL_QUANT:-stq-1.75}
+export MODEL_ALIAS=${MODEL_ALIAS:-DeepSeek-V4.1-Flash-1214-STQ-1.75}
 export MODEL_URL=${MODEL_URL:-}
 export ENABLE_WAVE=${ENABLE_WAVE:-0}
 [ -s /content/secrets/hf_hdr ] && export HF_HDR=/content/secrets/hf_hdr
@@ -48,7 +48,7 @@ if ms:
     prebuilt_url = ms["prebuilt_url"] if "prebuilt_url" in ms else m.get("prebuilt_url", "")
     prebuilt_sha = ms["prebuilt_sha256"] if "prebuilt_sha256" in ms else m.get("prebuilt_sha256", "")
 else:
-    pack_url = pack_info.get("url") or (m.get("pack_url", "") if q in ("ud-iq1_m", "iq1_m") else "")
+    pack_url = pack_info.get("url") or (m.get("pack_url", "") if q in ("stq-1.75", "stq_1.75", "stq1.75") else "")
     ablit_url = os.environ.get("ABLIT_URL") or pack_info.get("abliteration_url") or ""
     ablit_sha = os.environ.get("ABLIT_SHA") or pack_info.get("abliteration_sha256") or ""
     if not ablit_url:
