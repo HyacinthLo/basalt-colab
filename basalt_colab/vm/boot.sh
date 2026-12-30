@@ -8,7 +8,7 @@
 #      Basalt serve with default Host RAM KV (--kv-resident host), /v1/load, warmup, gate.py
 set -uo pipefail
 : "${CTX:?}"
-export PORT=18081 UNCENSOR=${UNCENSOR:-1} UNCENSOR_SCALE=${UNCENSOR_SCALE:-1.0} WORKERS=${WORKERS:-64}
+export PORT=18081 UNCENSOR=${UNCENSOR:-1} UNCENSOR_SCALE=${UNCENSOR_SCALE:-1.0} WORKERS=${WORKERS:-96}
 export MAX_RUNNING=${MAX_RUNNING:-0} KV_TYPE=${KV_TYPE:-fp8} KV_RESIDENT=${KV_RESIDENT:-auto} VISION_MODE=${VISION_MODE:-dynamic}
 export SPEC_MAX=${SPEC_MAX:-6} DRAFT_EXPERTS=${DRAFT_EXPERTS:-32}
 export VRAM_RESERVE=${VRAM_RESERVE:-450} RAM_BUDGET=${RAM_BUDGET:-0}
@@ -143,8 +143,10 @@ ensure_pfetch_c() {
 }
 ensure_pfetch_c
 
-# Mainline Mistral 5 Flash 422B path (adaptive NVMe / LD_PRELOAD vfile staging + in-place abliteration + Host RAM KV)
+# Mainline Mistral 5 Flash 422B path (adaptive NVMe / zero-disk LD_PRELOAD vfile stream + compact RAM abliteration overlay + Host RAM KV)
 if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
+  TMPFS_GIB=$(awk '/MemTotal/ {print int($2/1048576) - 6}' /proc/meminfo)
+  mountpoint -q /mnt/ram || mount -t tmpfs -o size=${TMPFS_GIB}G tmpfs /mnt/ram
   STAGE_WORK="$SSD_DIR/stage_flash"
   mkdir -p "$STAGE_WORK"
   ABLIT_MARKER="$STAGE_WORK/.abliterated"
@@ -159,28 +161,31 @@ if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
 
   { bash "$V/build.sh" > "$R/basalt_build.log" 2>&1 && st "basalt built" || st "basalt build FAILED ($(tail -1 "$R/build.txt" 2>/dev/null))"; } &
   PID_BUILD=$!
-  PID_ABLIT=""
   if [ "$NEED_ABLIT" = 1 ]; then
     fetch_abliteration_bg
-    PID_ABLIT=$!
+    wait "$!"
+    seen FAILED && { wait "$PID_BUILD" 2>/dev/null || true; st "mistral5-flash abliteration fetch FAILED, stopping"; exit 1; }
   fi
   PACK_FILENAME=$(python3 -c 'import os, urllib.parse; p = os.path.basename(urllib.parse.urlsplit(os.environ["MODEL_URL"]).path); print(p if p.endswith(".basalt") else "Mistral-5-Flash-Preview-MXFP4.basalt")')
-  STAGE_SHA_ARGS=()
-  [ "$SKIP_STAGE_SHA" = 1 ] && STAGE_SHA_ARGS=(--skip-sha256)
+  STAGE_EXTRA_ARGS=()
+  [ "$SKIP_STAGE_SHA" = 1 ] && STAGE_EXTRA_ARGS+=(--skip-sha256)
+  if [ "$NEED_ABLIT" = 1 ] && [ -f /content/patch/abliteration-edit.npz ]; then
+    STAGE_EXTRA_ARGS+=(--ablit-npz /content/patch/abliteration-edit.npz --ablit-scale "$UNCENSOR_SCALE" --ram-dir /mnt/ram/stage_flash)
+  fi
   { python3 "$V/stage_flash.py" \
       --url "$MODEL_URL" \
       --work-dir "$STAGE_WORK" \
       --filename "$PACK_FILENAME" \
       --tier auto \
       --subconns 4 \
-      --conns 64 \
+      --conns "$WORKERS" \
       ${HF_HDR:+--auth-file "$HF_HDR"} \
-      "${STAGE_SHA_ARGS[@]}" \
+      "${STAGE_EXTRA_ARGS[@]}" \
       --vfile-src "$V/basalt_vfile.c" \
       > "$R/fetch.log" 2>&1 \
     && st "flash staged ($STAGE_WORK)" || st "flash stage FAILED ($(tail -3 "$R/fetch.log" 2>/dev/null | tr '\n' ' '))"; } &
   PID_STAGE=$!
-  wait "$PID_BUILD" "$PID_STAGE" ${PID_ABLIT:+"$PID_ABLIT"}
+  wait "$PID_BUILD" "$PID_STAGE"
   seen FAILED && { st "mistral5-flash fetch/build FAILED, stopping"; exit 1; }
   # shellcheck source=/dev/null
   source "$STAGE_WORK/stage_env.sh"
@@ -190,11 +195,24 @@ if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
 
   if [ "$NEED_ABLIT" = 1 ]; then
     printf '%s\n' "$FLASH_GGUF_TARGET_PATH" > "$ABLIT_INPROG"
-    if python3 -I "$V/abliterate_basalt.py" "$FLASH_PACK_PATH" /content/patch/abliteration-edit.npz "$D/abliterate" \
-        --header-file "$FLASH_HEADER_PATH" \
-        --data-file "$FLASH_GGUF_TARGET_PATH" \
-        --data-base-offset "${FLASH_GGUF_BASE_OFFSET:-0}" \
-        --scale "$UNCENSOR_SCALE" > "$R/patch.log" 2>&1; then
+    ABLIT_CMD=(
+      python3 -I "$V/abliterate_basalt.py" "$FLASH_PACK_PATH" /content/patch/abliteration-edit.npz "$D/abliterate"
+      --header-file "$FLASH_HEADER_PATH"
+      --scale "$UNCENSOR_SCALE"
+    )
+    if [ -n "${FLASH_ABLIT_MANIFEST:-}" ] && [ -f "${FLASH_ABLIT_MANIFEST}" ]; then
+      ABLIT_CMD+=(
+        --meta-file "$FLASH_META_PATH"
+        --meta-base-offset "${FLASH_META_BASE_OFFSET:-0}"
+        --overlay-manifest "$FLASH_ABLIT_MANIFEST"
+      )
+    else
+      ABLIT_CMD+=(
+        --data-file "$FLASH_GGUF_TARGET_PATH"
+        --data-base-offset "${FLASH_GGUF_BASE_OFFSET:-0}"
+      )
+    fi
+    if "${ABLIT_CMD[@]}" > "$R/patch.log" 2>&1; then
       python3 "$V/_basalt_pack.py" ablit-mark "$ABLIT_MARKER" "$FLASH_GGUF_TARGET_PATH" "$UNCENSOR_SCALE" "$ABLIT_SHA" "$MODEL_URL" "${FLASH_STAGE_TIER:-ld_preload}"
       rm -f "$ABLIT_INPROG"
       st "abliteration applied (scale=$UNCENSOR_SCALE)"
@@ -220,6 +238,12 @@ if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
   VRAM=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
   if [ "${VRAM:-0}" -lt 60000 ]; then
     st "GUARD: VRAM ${VRAM} MiB after /load FAILED"; exit 1
+  fi
+  # Immediately reclaim compact RAM abliteration overlay pages even while basalt holds the fd open
+  if [ -n "${FLASH_OVERLAY_PATH:-}" ] && [ -f "$FLASH_OVERLAY_PATH" ]; then
+    OV_SZ=$(stat -c '%s' "$FLASH_OVERLAY_PATH" 2>/dev/null || echo 0)
+    [ "${OV_SZ:-0}" -gt 0 ] && { fallocate -p -o 0 -l "$OV_SZ" "$FLASH_OVERLAY_PATH" 2>/dev/null || truncate -s 0 "$FLASH_OVERLAY_PATH" 2>/dev/null || true; }
+    rm -f "$FLASH_OVERLAY_PATH"
   fi
   st "pin: VRAM ${VRAM} MiB, tier=${FLASH_STAGE_TIER:-ld_preload}"
   free -b > "$R/free_after_engram.txt"
@@ -347,17 +371,51 @@ bash "$V/serve.sh"
 st "server started"
 wait_server_health || exit 1
 
+# Start RAM guard early so overlapping ram+ram Engram streaming is always protected
+if [[ "$ENGRAM_PATH" == /mnt/ram/* ]]; then
+  ( for _ in $(seq 1 600); do [ -f "$R/READY" ] && exit 0; a=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+      [ "$a" -lt 1200 ] && { for p in $(pgrep -f "[p]fetch(\.py|_c)"); do kill "$p" 2>/dev/null || true; done; st "GUARD: ${a} MiB RAM available, engram fetch stopped FAILED"; exit 0; }; sleep 2; done ) &
+  PID_RAM_GUARD=$!
+fi
+
 # Eager weight load (POST /v1/load with model awaits v0.7.0 async registration #1243;
-# punch-on-read reclaims backbone storage before RAM Engram download)
+# punch-on-read reclaims Wave 1 cuda0 storage in ~2.5s so ram+ram Engram streaming overlaps Wave 2!)
 LOAD_BODY=$(python3 -c 'import json, os; print(json.dumps({"model": os.environ["MODEL_ALIAS"]}))')
-curl -sf --max-time 900 -X POST -H "$(hdr)" -H "Content-Type: application/json" -d "$LOAD_BODY" \
-  "http://127.0.0.1:$PORT/v1/load" > "$R/load.json" 2>&1 && st "weights loaded" || {
+PID_ENG_EARLY=""
+if [ "$STAGE_MODE" = "ram+ram" ] && [ -n "${BASALT_PUNCH_FILE:-}" ] && [ "${BASALT_ENGRAM_LAZY_OPEN:-0}" != 1 ] \
+  && [[ "$ENGRAM_PATH" == /mnt/ram/* ]] && [ -s "$R/j_basalt_eng.json" ] && grep -q '"url"' "$R/j_basalt_eng.json"; then
+  curl -sf --max-time 900 -X POST -H "$(hdr)" -H "Content-Type: application/json" -d "$LOAD_BODY" \
+    "http://127.0.0.1:$PORT/v1/load" > "$R/load.json" 2>&1 &
+  PID_LOAD=$!
+  while kill -0 "$PID_LOAD" 2>/dev/null; do
+    MOD_BLKS=$(stat -c '%b' "$MODEL_PATH" 2>/dev/null || echo 999999999)
+    # 134217728 512-byte sectors == 64 GiB: reached right after Wave 1 (cuda0 ~84 GiB) is punched
+    if [ "${MOD_BLKS:-999999999}" -lt 134217728 ]; then
+      { python3 "$V/pfetch.py" "$R/j_basalt_eng.json" --workers "$WORKERS" --chunk-mb 64 --tag basalt-eng --log "$R/fetch.log" \
+        && st "engram done ($ENGRAM_PATH)" || st "engram FAILED"; } &
+      PID_ENG_EARLY=$!
+      break
+    fi
+    sleep 0.2
+  done
+  if wait "$PID_LOAD"; then
+    st "weights loaded"
+  else
+    [ -n "$PID_ENG_EARLY" ] && kill "$PID_ENG_EARLY" 2>/dev/null || true
     [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true
-    st "weights load FAILED ($(tail -5 "$R/server.log" 2>/dev/null | tr '\n' ' '))"; exit 1;
-  }
+    st "weights load FAILED ($(tail -5 "$R/server.log" 2>/dev/null | tr '\n' ' '))"; exit 1
+  fi
+else
+  curl -sf --max-time 900 -X POST -H "$(hdr)" -H "Content-Type: application/json" -d "$LOAD_BODY" \
+    "http://127.0.0.1:$PORT/v1/load" > "$R/load.json" 2>&1 && st "weights loaded" || {
+      [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true
+      st "weights load FAILED ($(tail -5 "$R/server.log" 2>/dev/null | tr '\n' ' '))"; exit 1;
+    }
+fi
 
 VRAM=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
 if [ "${VRAM:-0}" -lt 60000 ]; then
+  [ -n "$PID_ENG_EARLY" ] && kill "$PID_ENG_EARLY" 2>/dev/null || true
   [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true
   st "GUARD: VRAM ${VRAM} MiB after /load FAILED"; exit 1
 fi
@@ -365,13 +423,6 @@ if [ -n "${BASALT_PUNCH_FILE:-}" ]; then
   python3 "$V/basalt_jobs.py" --backbone-dest "$MODEL_PATH" --punch-sections dspark/gguf dense > "$R/punch.txt" 2>&1 || true
 fi
 st "pin: VRAM ${VRAM} MiB, model $(du -sh "$MODEL_PATH" | awk '{print $1}'), mode=$STAGE_MODE"
-
-# Stream RAM Engram (full in ram+ram, multi-window RAM + sparse SSD in hybrid modes)
-if [[ "$ENGRAM_PATH" == /mnt/ram/* ]]; then
-  ( for _ in $(seq 1 600); do [ -f "$R/READY" ] && exit 0; a=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
-      [ "$a" -lt 1200 ] && { for p in $(pgrep -f "[p]fetch(\.py|_c)"); do kill "$p" 2>/dev/null || true; done; st "GUARD: ${a} MiB RAM available, engram fetch stopped FAILED"; exit 0; }; sleep 2; done ) &
-  PID_RAM_GUARD=$!
-fi
 
 if [ "${BASALT_ENGRAM_LAZY_OPEN:-0}" = 1 ]; then
   MEM_AVAIL_GIB=$(awk '/MemAvailable/ {printf "%.2f", $2/1048576}' /proc/meminfo)
@@ -412,7 +463,9 @@ if [ "${BASALT_ENGRAM_LAZY_OPEN:-0}" = 1 ]; then
   fi
 else
   # Non-hybrid fast path (ram+ram stq-1.75 / ud-iq1_m, ram+ssd, ssd+ssd)
-  if [ -n "${ENGRAM_PATH:-}" ] && [ -s "$R/j_basalt_eng.json" ] && grep -q '"url"' "$R/j_basalt_eng.json"; then
+  if [ -n "$PID_ENG_EARLY" ]; then
+    wait "$PID_ENG_EARLY" || { [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true; st "engram FAILED"; exit 1; }
+  elif [ -n "${ENGRAM_PATH:-}" ] && [ -s "$R/j_basalt_eng.json" ] && grep -q '"url"' "$R/j_basalt_eng.json"; then
     if [ "$STAGE_MODE" != "ram+ssd" ] || [ "${PARALLEL_TAIL:-0}" = 0 ]; then
       ENG_WORKERS=$WORKERS
       ENG_CHUNK=64

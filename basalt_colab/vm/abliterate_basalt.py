@@ -244,6 +244,9 @@ def main():
     ap.add_argument('abliterate_bin', nargs='?', default=None)
     ap.add_argument('--scale', type=float, default=1.0, help='Multiplier on per-layer refusal removal strength (default 1.0)')
     ap.add_argument('--header-file', default=None, help='Override file containing the 64 KiB BASALTMF header (vfile head.bin)')
+    ap.add_argument('--meta-file', default=None, help='Override file containing the meta section JSON (compact vfile meta.bin)')
+    ap.add_argument('--meta-base-offset', type=int, default=None, help='Logical pack byte offset where --meta-file starts')
+    ap.add_argument('--overlay-manifest', default=None, help='JSON manifest mapping abliteration target tensors into a compact RAM file')
     ap.add_argument('--data-file', default=None, help='Override writable file containing gguf+meta sections (vfile tail.bin)')
     ap.add_argument('--data-base-offset', type=int, default=0, help='Logical pack byte offset where --data-file starts')
     ap.add_argument('--dry-run', action='store_true')
@@ -261,18 +264,45 @@ def main():
         hdr = f.read(HEADER_BYTES)
     _, secs = parse_basalt_header(hdr)
     moff, mbytes, _ = secs['meta']
-    if moff < base_off:
-        raise ValueError(f'meta section offset {moff} precedes --data-base-offset {base_off}')
-    with open(data_path, 'rb') as f:
-        f.seek(moff - base_off)
-        raw_meta = f.read(mbytes)
+    if args.meta_file:
+        mbase = moff if args.meta_base_offset is None else int(args.meta_base_offset)
+        if moff < mbase:
+            raise ValueError(f'meta section offset {moff} precedes --meta-base-offset {mbase}')
+        with open(args.meta_file, 'rb') as f:
+            f.seek(moff - mbase)
+            raw_meta = f.read(mbytes)
+    else:
+        if moff < base_off:
+            raise ValueError(f'meta section offset {moff} precedes --data-base-offset {base_off}')
+        with open(data_path, 'rb') as f:
+            f.seek(moff - base_off)
+            raw_meta = f.read(mbytes)
     if len(raw_meta) != mbytes:
         raise ValueError(f'short meta read: got {len(raw_meta)} bytes, expected {mbytes}')
     meta = json.loads(raw_meta)
 
-    dim, q0, q1, plan = build_plan_from_meta(
-        args.pack, secs, meta, args.npz, scale_mult=args.scale, data_file=data_path, data_base_offset=base_off
-    )
+    if args.overlay_manifest:
+        with open(args.overlay_manifest, encoding='utf-8') as mf:
+            ov = json.load(mf)
+        ov_file = os.path.realpath(str(ov['data_file']))
+        ov_map = {str(e['name']): (int(e['abs_off']), int(e['bytes']), int(e['file_off'])) for e in ov['entries']}
+        dim, q0, q1, raw_plan = build_plan_from_meta(
+            args.pack, secs, meta, args.npz, scale_mult=args.scale, data_file=ov_file, data_base_offset=0
+        )
+        plan = []
+        for _real, name, gt, ne0, ne1, abs_off, nb, scale in raw_plan:
+            if name not in ov_map:
+                raise KeyError(f'overlay manifest missing abliteration target tensor: {name}')
+            m_abs, m_nb, m_foff = ov_map[name]
+            if m_abs != abs_off or m_nb != nb:
+                raise ValueError(f'overlay manifest mismatch for {name}: {(m_abs, m_nb)} != {(abs_off, nb)}')
+            plan.append((ov_file, name, gt, ne0, ne1, m_foff, nb, scale))
+        target_desc = ov_file
+    else:
+        dim, q0, q1, plan = build_plan_from_meta(
+            args.pack, secs, meta, args.npz, scale_mult=args.scale, data_file=data_path, data_base_offset=base_off
+        )
+        target_desc = data_path
     if args.dry_run:
         total_mb = sum(x[6] for x in plan) / (1024 * 1024)
         print(f'DRY-RUN OK: dim={dim} targets={len(plan)} scale={args.scale:g} total={total_mb:.1f} MiB')
@@ -296,7 +326,7 @@ def main():
         if r.returncode != 0:
             sys.exit(r.returncode)
 
-    print(f'abliteration applied to {data_path} ({len(plan)} tensors, scale={args.scale:g})')
+    print(f'abliteration applied to {target_desc} ({len(plan)} tensors, scale={args.scale:g})')
 
 
 if __name__ == '__main__':

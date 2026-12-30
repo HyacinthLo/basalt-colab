@@ -162,6 +162,8 @@ static inline void ensure_syms(void) {
 // ---- Virtual file configuration & regions ----
 enum {
     MAX_REGIONS = 64,
+    MAX_OVERLAYS = 512,
+    MAX_OVERLAY_FILES = 16,
     MAX_VFDS = 8192,
     MAX_CURL_POOL = 64,
     MAX_PATH_LEN = 1024,
@@ -174,6 +176,19 @@ typedef enum {
 } RegionKind;
 
 typedef struct PrefetchState PrefetchState;
+
+typedef struct {
+    char path[MAX_PATH_LEN];
+    pthread_mutex_t mu;
+    _Atomic int fd;
+} OverlayFile;
+
+typedef struct {
+    uint64_t voff;
+    uint64_t len;
+    uint64_t foff;
+    int file_idx;
+} OverlayRange;
 
 typedef struct {
     RegionKind kind;
@@ -208,6 +223,10 @@ static uint64_t g_prefetch_min_bytes = 256ull << 20;
 static char g_auth_header[1024] = {0};
 static Region g_regions[MAX_REGIONS];
 static int g_n_regions = 0;
+static OverlayFile g_ov_files[MAX_OVERLAY_FILES];
+static int g_n_ov_files = 0;
+static OverlayRange g_overlays[MAX_OVERLAYS];
+static int g_n_overlays = 0;
 
 static pthread_mutex_t g_vfd_mu = PTHREAD_MUTEX_INITIALIZER;
 typedef struct {
@@ -311,7 +330,7 @@ static void init_config_once(void) {
             int pw = 0, pcm = 0, ps = 0;
             if (sscanf(line + 9, "%d %d %d", &pw, &pcm, &ps) == 3) {
                 if (pw < 1) pw = 1;
-                if (pw > 96) pw = 96;
+                if (pw > 128) pw = 128;
                 if (pcm < 1) pcm = 1;
                 if (pcm > 128) pcm = 128;
                 if (ps < 4) ps = 4;
@@ -350,14 +369,53 @@ static void init_config_once(void) {
                 pthread_mutex_init(&r->url_mu, NULL);
                 pthread_mutex_init(&r->pf_mu, NULL);
             }
+        } else if (strncmp(line, "OVERLAY ", 8) == 0 && g_n_overlays < MAX_OVERLAYS) {
+            uint64_t voff = 0, len = 0, foff = 0;
+            char path[MAX_PATH_LEN];
+            int cnt = sscanf(line + 8, "%" SCNu64 " %" SCNu64 " %" SCNu64 " %1023s", &voff, &len, &foff, path);
+            if (cnt == 4 && len > 0) {
+                int fidx = -1;
+                for (int i = 0; i < g_n_ov_files; ++i) {
+                    if (strcmp(g_ov_files[i].path, path) == 0) {
+                        fidx = i;
+                        break;
+                    }
+                }
+                if (fidx < 0 && g_n_ov_files < MAX_OVERLAY_FILES) {
+                    fidx = g_n_ov_files++;
+                    OverlayFile* of = &g_ov_files[fidx];
+                    memset(of, 0, sizeof(*of));
+                    snprintf(of->path, sizeof(of->path), "%s", path);
+                    pthread_mutex_init(&of->mu, NULL);
+                    atomic_init(&of->fd, -1);
+                }
+                if (fidx >= 0) {
+                    OverlayRange* ov = &g_overlays[g_n_overlays++];
+                    ov->voff = voff;
+                    ov->len = len;
+                    ov->foff = foff;
+                    ov->file_idx = fidx;
+                }
+            }
         }
     }
     free(raw);
 
+    // Insertion-sort overlays ascending by virtual offset for fast lookup in vfile_pread_impl.
+    for (int i = 1; i < g_n_overlays; ++i) {
+        OverlayRange key = g_overlays[i];
+        int j = i - 1;
+        while (j >= 0 && g_overlays[j].voff > key.voff) {
+            g_overlays[j + 1] = g_overlays[j];
+            --j;
+        }
+        g_overlays[j + 1] = key;
+    }
+
     if (g_vpath[0] != '\0' && g_total_size > 0 && g_n_regions > 0) {
         g_enabled = true;
-        vlog("enabled vpath=%s size=%" PRIu64 " regions=%d subconns=%d prefetch=%d(%dw,%dM,%ds)",
-             g_vpath, g_total_size, g_n_regions, g_subconns,
+        vlog("enabled vpath=%s size=%" PRIu64 " regions=%d overlays=%d subconns=%d prefetch=%d(%dw,%dM,%ds)",
+             g_vpath, g_total_size, g_n_regions, g_n_overlays, g_subconns,
              (int) (g_prefetch_env && g_prefetch_workers > 0),
              g_prefetch_workers, g_prefetch_chunk_mb, g_prefetch_slots);
     }
@@ -723,6 +781,7 @@ struct PrefetchState {
     uint64_t next_spec_blk;
     uint64_t use_seq;
     bool last_blk_touched;
+    _Atomic bool initial_pass_done;
 
     uint64_t* demand_q;
     int demand_cap;
@@ -834,12 +893,12 @@ static PrefetchSlot* pf_pick_evict_slot_locked(PrefetchState* pf, bool is_demand
     return p4;
 }
 
-static void pf_reap_idle_locked(PrefetchState* pf, double now_s) {
+static void pf_reap_idle_locked(PrefetchState* pf, double now_s, bool force) {
     if (pf->workers_paused || !pf->has_reader) return;
     if (pf->loading_cnt > 0 || pf->active_readers > 0 || pf->demand_len > 0) return;
     double idle_s = now_s - pf->last_read_mono;
     double threshold = pf->last_blk_touched ? 1.0 : 3.0;
-    if (idle_s < threshold) return;
+    if (!force && idle_s < threshold) return;
 
     int freed = 0;
     for (int i = 0; i < pf->n_slots; ++i) {
@@ -854,6 +913,9 @@ static void pf_reap_idle_locked(PrefetchState* pf, double now_s) {
         s->len = 0;
     }
     pf->workers_paused = true;
+    if (pf->last_blk_touched || force) {
+        atomic_store_explicit(&pf->initial_pass_done, true, memory_order_release);
+    }
     double dt = pf->last_read_mono - pf->first_read_mono;
     if (dt < 1e-3) dt = 1e-3;
     fprintf(
@@ -869,6 +931,21 @@ static void pf_reap_idle_locked(PrefetchState* pf, double now_s) {
         freed
     );
     pthread_cond_broadcast(&pf->cv_workers);
+}
+
+static void pf_reap_other_regions(Region* cur_reg) {
+    double now_s = vfile_now_mono();
+    for (int i = 0; i < g_n_regions; ++i) {
+        Region* r = &g_regions[i];
+        if (r == cur_reg || r->kind != REG_HTTP) continue;
+        pthread_mutex_lock(&r->pf_mu);
+        PrefetchState* other = r->pf;
+        pthread_mutex_unlock(&r->pf_mu);
+        if (!other || other->owner_pid != getpid()) continue;
+        pthread_mutex_lock(&other->mu);
+        pf_reap_idle_locked(other, now_s, true);
+        pthread_mutex_unlock(&other->mu);
+    }
 }
 
 static void* prefetch_worker_main(void* arg) {
@@ -938,7 +1015,7 @@ static void* prefetch_worker_main(void* arg) {
         }
 
         if (!have_work) {
-            pf_reap_idle_locked(pf, vfile_now_mono());
+            pf_reap_idle_locked(pf, vfile_now_mono(), false);
             if (pf->workers_paused) continue;
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
@@ -989,7 +1066,7 @@ static void* prefetch_worker_main(void* arg) {
     return NULL;
 }
 
-static PrefetchState* prefetch_ensure_started(Region* reg) {
+static PrefetchState* prefetch_ensure_started(Region* reg, size_t req_len) {
     if (!g_prefetch_env || g_prefetch_workers <= 0 || reg->len < g_prefetch_min_bytes) {
         return NULL;
     }
@@ -997,9 +1074,18 @@ static PrefetchState* prefetch_ensure_started(Region* reg) {
     PrefetchState* pf = reg->pf;
     if (pf) {
         pid_t cur_pid = getpid();
+        bool done = atomic_load_explicit(&pf->initial_pass_done, memory_order_acquire);
         pthread_mutex_unlock(&reg->pf_mu);
-        return (pf->owner_pid == cur_pid) ? pf : NULL;
+        if (pf->owner_pid != cur_pid || done) return NULL;
+        return pf;
     }
+    // Do not spin up 64-96 speculative workers for tiny metadata/fingerprint probes (< 256 KiB).
+    if (req_len < (256u << 10)) {
+        pthread_mutex_unlock(&reg->pf_mu);
+        return NULL;
+    }
+    // Free any previously finished HTTP region's mmap ring before allocating this region's ring.
+    pf_reap_other_regions(reg);
 
     pthread_once(&g_curl.once, init_curl_once);
     if (!g_curl.ok || !resolve_http_region(reg, 0)) {
@@ -1195,7 +1281,7 @@ static void* subrange_worker(void* arg) {
 }
 
 static bool http_fetch_region(Region* reg, uint64_t off, uint8_t* dst, size_t len) {
-    PrefetchState* pf = prefetch_ensure_started(reg);
+    PrefetchState* pf = prefetch_ensure_started(reg, len);
     if (pf) {
         return prefetch_read_region(pf, off, dst, len);
     }
@@ -1248,17 +1334,11 @@ static int ensure_map_fd(Region* reg) {
     return fd;
 }
 
-static bool map_read_region(Region* reg, uint64_t off, uint8_t* dst, size_t len) {
-    int fd = ensure_map_fd(reg);
-    if (fd < 0) {
-        errno = EIO;
-        return false;
-    }
-    uint64_t local_off = off - reg->off;
+static bool pread_fd_exact(int fd, uint64_t foff, uint8_t* dst, size_t len) {
     size_t done = 0;
     while (done < len) {
-        ssize_t r = real_pread64 ? real_pread64(fd, dst + done, len - done, (off64_t) (local_off + done))
-                                 : real_pread(fd, dst + done, len - done, (off_t) (local_off + done));
+        ssize_t r = real_pread64 ? real_pread64(fd, dst + done, len - done, (off64_t) (foff + done))
+                                 : real_pread(fd, dst + done, len - done, (off_t) (foff + done));
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) {
             errno = EIO;
@@ -1267,6 +1347,37 @@ static bool map_read_region(Region* reg, uint64_t off, uint8_t* dst, size_t len)
         done += (size_t) r;
     }
     return true;
+}
+
+static bool map_read_region(Region* reg, uint64_t off, uint8_t* dst, size_t len) {
+    int fd = ensure_map_fd(reg);
+    if (fd < 0) {
+        errno = EIO;
+        return false;
+    }
+    return pread_fd_exact(fd, off - reg->off, dst, len);
+}
+
+static int ensure_overlay_fd(OverlayFile* of) {
+    int fd = atomic_load_explicit(&of->fd, memory_order_acquire);
+    if (fd >= 0) return fd;
+    pthread_mutex_lock(&of->mu);
+    fd = atomic_load_explicit(&of->fd, memory_order_relaxed);
+    if (fd < 0) {
+        fd = real_open(of->path, O_RDONLY | O_CLOEXEC);
+        atomic_store_explicit(&of->fd, fd, memory_order_release);
+    }
+    pthread_mutex_unlock(&of->mu);
+    return fd;
+}
+
+static bool overlay_read_range(const OverlayRange* ov, uint64_t voff, uint8_t* dst, size_t len) {
+    int fd = ensure_overlay_fd(&g_ov_files[ov->file_idx]);
+    if (fd < 0) {
+        errno = EIO;
+        return false;
+    }
+    return pread_fd_exact(fd, ov->foff + (voff - ov->voff), dst, len);
 }
 
 static ssize_t vfile_pread_impl(uint64_t off, void* dst, size_t n) {
@@ -1278,6 +1389,31 @@ static ssize_t vfile_pread_impl(uint64_t off, void* dst, size_t n) {
     size_t done = 0;
     while (done < n) {
         uint64_t cur = off + done;
+        size_t take = n - done;
+
+        // Check sorted OVERLAY ranges first (e.g. compact RAM-abliterated target tensors).
+        if (g_n_overlays > 0) {
+            int lo = 0, hi = g_n_overlays;
+            while (lo < hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (g_overlays[mid].voff + g_overlays[mid].len <= cur) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo < g_n_overlays) {
+                const OverlayRange* ov = &g_overlays[lo];
+                if (cur >= ov->voff && cur < ov->voff + ov->len) {
+                    uint64_t ov_avail = (ov->voff + ov->len) - cur;
+                    if ((uint64_t) take > ov_avail) take = (size_t) ov_avail;
+                    if (!overlay_read_range(ov, cur, out + done, take)) return -1;
+                    done += take;
+                    continue;
+                }
+                if (ov->voff > cur && ov->voff - cur < (uint64_t) take) {
+                    take = (size_t) (ov->voff - cur);
+                }
+            }
+        }
+
         Region* hit = NULL;
         for (int i = 0; i < g_n_regions; ++i) {
             Region* r = &g_regions[i];
@@ -1292,7 +1428,6 @@ static ssize_t vfile_pread_impl(uint64_t off, void* dst, size_t n) {
             return -1;
         }
         uint64_t reg_avail = (hit->off + hit->len) - cur;
-        size_t take = n - done;
         if ((uint64_t) take > reg_avail) take = (size_t) reg_avail;
 
         bool ok = (hit->kind == REG_MAP) ? map_read_region(hit, cur, out + done, take)

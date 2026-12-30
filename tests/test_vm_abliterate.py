@@ -207,6 +207,42 @@ class VmAbliterateTests(unittest.TestCase):
                     for blk_off in range(0, len(chunk), 132):
                         self.assertNotIn(0xFF, chunk[blk_off:blk_off + 4])
                         self.assertFalse(any((b & 0x7F) == 0x7F for b in chunk[blk_off + 4:blk_off + 132]))
+
+                # Verify compact --meta-file + --overlay-manifest mode matches tail.bin bit-for-bit
+                meta_only_p = self.tmp / "m5_meta.bin"
+                meta_only_p.write_bytes(meta_bytes)
+                ov_p = self.tmp / "m5_overlay.bin"
+                ov_buf = bytearray()
+                ov_entries = []
+                for name, _tid, _, _ in t_defs:
+                    info = tensors_meta[name]
+                    off_i = int(info["offset"])  # type: ignore[arg-type]
+                    nb_i = int(info["bytes"])  # type: ignore[arg-type]
+                    foff = (len(ov_buf) + 63) & ~63
+                    ov_buf.extend(b"\x00" * (foff - len(ov_buf)))
+                    ov_buf.extend(gguf_buf[off_i:off_i + nb_i])
+                    ov_entries.append({"name": name, "abs_off": gguf_off + off_i, "bytes": nb_i, "file_off": foff})
+                ov_p.write_bytes(ov_buf)
+                ov_manifest_p = self.tmp / "m5_overlay_manifest.json"
+                ov_manifest_p.write_text(
+                    json.dumps({"data_file": str(ov_p), "entries": ov_entries}), encoding="utf-8"
+                )
+                r_ov = subprocess.run(
+                    [sys.executable, str(self.p.vm_dir / "abliterate_basalt.py"),
+                     str(self.tmp / "virtual.basalt"), str(npz_p), str(ab_bin),
+                     "--header-file", str(head_p), "--meta-file", str(meta_only_p),
+                     "--meta-base-offset", str(meta_off), "--overlay-manifest", str(ov_manifest_p),
+                     "--scale", "1.0"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(r_ov.returncode, 0, r_ov.stderr + r_ov.stdout)
+                self.assertIn("abliterate done: 5 tensors", r_ov.stdout)
+                ov_after = ov_p.read_bytes()
+                for e in ov_entries:
+                    off_i = int(e["abs_off"]) - gguf_off  # type: ignore[arg-type]
+                    nb_i = int(e["bytes"])  # type: ignore[arg-type]
+                    foff = int(e["file_off"])  # type: ignore[arg-type]
+                    self.assertEqual(ov_after[foff:foff + nb_i], tail_after[off_i:off_i + nb_i], f"overlay mismatch on {e['name']}")
         finally:
             sys.path.remove(str(self.p.vm_dir))
 

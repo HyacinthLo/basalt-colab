@@ -1219,6 +1219,17 @@ class VmStagingTests(unittest.TestCase):
         try:
             auth_f = self.tmp / "auth.txt"
             auth_f.write_text("Authorization: Bearer hf_vfile_secret\n", encoding="utf-8")
+            # Compact OVERLAY file patching two non-adjacent slices inside the HTTP region
+            ov_slice_a = bytes((i * 7 + 3) & 0xFF for i in range(128 * 1024))
+            ov_slice_b = bytes((i * 11 + 9) & 0xFF for i in range(64 * 1024))
+            ov_off_a = 1500 * 1024  # straddles 1 MiB / 2 MiB boundary + 384 KiB read chunks
+            ov_off_b = 5 * 1024 * 1024 + 12345
+            ov_file = self.tmp / "overlay.bin"
+            ov_file.write_bytes(ov_slice_a + ov_slice_b)
+            expected_http = bytearray(http_data)
+            expected_http[ov_off_a:ov_off_a + len(ov_slice_a)] = ov_slice_a
+            expected_http[ov_off_b:ov_off_b + len(ov_slice_b)] = ov_slice_b
+
             cfg_f = self.tmp / "vfile.conf"
             cfg_f.write_text(
                 "\n".join([
@@ -1229,11 +1240,13 @@ class VmStagingTests(unittest.TestCase):
                     f"MAP 0 {head_len} {head_file}",
                     f"HTTP {head_len} {http_len} http://127.0.0.1:{orig_port}/pack.basalt",
                     f"MAP {head_len + http_len} {tail_len} {tail_file}",
+                    f"OVERLAY {head_len + ov_off_b} {len(ov_slice_b)} {len(ov_slice_a)} {ov_file}",
+                    f"OVERLAY {head_len + ov_off_a} {len(ov_slice_a)} 0 {ov_file}",
                     f"AUTH_FILE {auth_f}",
                 ]) + "\n",
                 encoding="utf-8",
             )
-            want_http_sha = hashlib.sha256(http_data).hexdigest()
+            want_http_sha = hashlib.sha256(expected_http).hexdigest()
             want_tail_sha = hashlib.sha256(tail_data).hexdigest()
             probe = f"""
 import concurrent.futures, hashlib, os, time
@@ -1244,7 +1257,7 @@ tail_len = {tail_len}
 fd = os.open(vpath, os.O_RDONLY)
 assert os.pread(fd, 8, 0) == b"BASALTMF"
 
-# 1. Multi-threaded ascending reads with block-straddling sizes (384 KiB chunks)
+# 1. Multi-threaded ascending reads with block- & overlay-straddling sizes (384 KiB chunks)
 out = bytearray(http_len)
 step = 384 * 1024
 tasks = [(off, min(step, http_len - off)) for off in range(0, http_len, step)]
@@ -1256,7 +1269,7 @@ def rd(item):
 with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
     for fut in [ex.submit(rd, t) for t in tasks]:
         fut.result()
-assert hashlib.sha256(out).hexdigest() == {want_http_sha!r}, "sequential straddling mismatch"
+assert hashlib.sha256(out).hexdigest() == {want_http_sha!r}, "sequential straddling + overlay mismatch"
 
 # 2. Out-of-order demand-miss jump (back to block 0, then forward to last block)
 b0 = os.pread(fd, 4096, head_len)
@@ -1268,10 +1281,11 @@ assert blast == out[-8192:], "tail block mismatch"
 tbuf = os.pread(fd, tail_len, head_len + http_len)
 assert hashlib.sha256(tbuf).hexdigest() == {want_tail_sha!r}, "tail MAP mismatch"
 
-# 4. Wait >1.5s idle so reaper munmaps the prefetch ring, then verify lazy wake-up on a fresh pread
+# 4. Wait >1.5s idle so reaper munmaps the prefetch ring, then verify post-EOF direct read (no speculative re-prefetch!)
 time.sleep(2.2)
 wake = os.pread(fd, 16384, head_len + 2 * 1024 * 1024)
-assert wake == out[2 * 1024 * 1024:2 * 1024 * 1024 + 16384], "post-release wake mismatch"
+assert wake == out[2 * 1024 * 1024:2 * 1024 * 1024 + 16384], "post-release direct read mismatch"
+time.sleep(1.3)
 os.close(fd)
 print("PREFETCH_STRESS_OK")
 """
@@ -1286,7 +1300,7 @@ print("PREFETCH_STRESS_OK")
             self.assertEqual(r_pf.returncode, 0, r_pf.stdout + r_pf.stderr)
             self.assertIn("PREFETCH_STRESS_OK", r_pf.stdout)
             self.assertIn("[basalt_vfile] prefetch started:", r_pf.stderr)
-            self.assertIn("[basalt_vfile] prefetch released:", r_pf.stderr)
+            self.assertEqual(r_pf.stderr.count("[basalt_vfile] prefetch released:"), 1, r_pf.stderr)
             self.assertGreaterEqual(gen_counter[0], 2, "expected vfile prefetcher to refresh URL after 403")
             self.assertTrue(all(v is None for v in cdn_auth_seen), f"auth leaked to CDN: {cdn_auth_seen}")
         finally:
