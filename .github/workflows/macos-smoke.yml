@@ -28,6 +28,7 @@ jobs:
         shell: python
         run: |
           import pathlib, subprocess, sys, tempfile, zipfile
+          sys.path.insert(0, str(pathlib.Path.cwd()))
           from basalt_colab.colab import missing_vm_files, vm_files
 
           vm_dir = pathlib.Path("basalt_colab/vm")
