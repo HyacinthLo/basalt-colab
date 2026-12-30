@@ -30,12 +30,11 @@ from basalt_colab.colab import (
     Logger,
     colab_cmd,
     colab_env,
-    remove_file,
     run_cmd,
     split_cmd,
 )
 from basalt_colab.config import Config
-from basalt_colab.paths import IS_WIN, Paths
+from basalt_colab.paths import IS_WIN, Paths, atomic_write_bytes
 
 DEFAULT_MCP_URL = "https://colaboratory.googleapis.com/mcp"
 DEFAULT_CRM_URL = "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE"
@@ -95,19 +94,11 @@ def load_mcp_state(paths: Paths) -> dict[str, Any]:
 def save_mcp_state(paths: Paths, data: dict[str, Any]) -> None:
     paths.ensure_dirs()
     clean = {k: v for k, v in data.items() if k in ("quota_project", "updated_ts")}
-    tmp = paths.mcp_state_file.with_suffix(f".{os.getpid()}.tmp")
     payload = (json.dumps(clean, indent=2) + "\n").encode("utf-8")
     try:
-        fd = os.open(
-            str(tmp),
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0),
-            0o600,
-        )
-        with os.fdopen(fd, "wb") as f:
-            f.write(payload)
-        os.replace(tmp, paths.mcp_state_file)
+        atomic_write_bytes(paths.mcp_state_file, payload, mode=0o600)
     except OSError:
-        remove_file(tmp)
+        pass
 
 
 def _is_python_name(name: str) -> bool:

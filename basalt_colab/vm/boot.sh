@@ -200,8 +200,9 @@ EOF
   PID_BUILD=$!
   PID_ABLIT=""
   if [ "$NEED_ABLIT" = 1 ]; then
-    { curl -sfL --retry 5 ${HF_HDR:+-H @$HF_HDR} -o /content/patch/abliteration-edit.npz "$ABLIT_URL" \
-      && { [ -z "$ABLIT_SHA" ] || sha256sum /content/patch/abliteration-edit.npz | grep -q "^$ABLIT_SHA"; } \
+    { [ -n "${ABLIT_SHA:-}" ] \
+      && curl -sfL --retry 5 ${HF_HDR:+-H @$HF_HDR} -o /content/patch/abliteration-edit.npz "$ABLIT_URL" \
+      && sha256sum /content/patch/abliteration-edit.npz | grep -qiE "^${ABLIT_SHA}[[:space:]]" \
       && st "abliteration edit fetched" || st "abliteration edit FAILED"; } &
     PID_ABLIT=$!
   fi
@@ -397,8 +398,9 @@ fi
 PID_BUILD=$!
 PID_ABLIT=""
 if [ "$UNCENSOR" = 1 ]; then
-  { curl -sfL --retry 5 ${HF_HDR:+-H @$HF_HDR} -o /content/patch/abliteration-edit.npz "$ABLIT_URL" \
-    && sha256sum /content/patch/abliteration-edit.npz | grep -q "^$ABLIT_SHA" \
+  { [ -n "${ABLIT_SHA:-}" ] \
+    && curl -sfL --retry 5 ${HF_HDR:+-H @$HF_HDR} -o /content/patch/abliteration-edit.npz "$ABLIT_URL" \
+    && sha256sum /content/patch/abliteration-edit.npz | grep -qiE "^${ABLIT_SHA}[[:space:]]" \
     && st "abliteration edit fetched" || st "abliteration edit FAILED"; } &
   PID_ABLIT=$!
 fi

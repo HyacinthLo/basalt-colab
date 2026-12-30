@@ -1,13 +1,50 @@
-"""XDG config/state path resolution and one-time legacy state/ migration."""
+"""XDG config/state path resolution, atomic file writes, and one-time legacy state/ migration."""
 from __future__ import annotations
 
 import os
 import shutil
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 IS_WIN = os.name == "nt"
 PACKAGE_DIR = Path(__file__).resolve().parent
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
+    """Atomically writes bytes to `path` via a PID+TID temp file with cleanup and Windows replace retry."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        if mode is not None:
+            fd = os.open(
+                str(tmp),
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0),
+                mode,
+            )
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        else:
+            tmp.write_bytes(data)
+        for _ in range(30):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                time.sleep(0.05)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
+    """Atomically writes UTF-8 text to `path`."""
+    atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
 
 
 @dataclass(frozen=True, slots=True)

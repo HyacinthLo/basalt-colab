@@ -40,7 +40,7 @@ from basalt_colab.config import (
 from basalt_colab.console import render_console_html
 from basalt_colab.lifecycle import UPSTREAM_TIMEOUT, Manager, VmState
 from basalt_colab.manifest import Manifest
-from basalt_colab.paths import IS_WIN, Paths
+from basalt_colab.paths import IS_WIN, Paths, atomic_write_text
 from basalt_colab.usage import UsageLedger
 
 MAX_BODY = 64 << 20
@@ -56,7 +56,7 @@ def write_opencode_config(paths: Paths, cfg: Config, port: int | None = None) ->
     ep = ClientEndpoint.from_config(cfg, key, port=port or cfg.proxy.port, paths=paths)
     doc = opencode_config_dict(ep, key_mode="file")
     paths.ensure_dirs()
-    paths.opencode_file.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(paths.opencode_file, json.dumps(doc, indent=2) + "\n")
 
 
 # Official DeepSeek API compatibility aliases (api-docs.deepseek.com/api/create-message):
@@ -651,30 +651,93 @@ class Handler(BaseHTTPRequestHandler):
     def _ctrl_config(self, body: bytes | None) -> None:
         mgr, paths = self.server.mgr, self.server.paths
         if body is None:
-            disk_cfg = load_config(paths, apply_env=False)
+            with mgr.config_lock:
+                cur_rev = mgr.sync_config_rev()
+                meta = config_meta()
+                try:
+                    disk_cfg = load_config(paths, apply_env=False)
+                except (OSError, ConfigError) as e:
+                    raw_toml = ""
+                    try:
+                        if paths.config_file.is_file():
+                            raw_toml = paths.config_file.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        raw_toml = ""
+                    return self.send_json(400, {
+                        "error": error_obj(400, str(e), "config_error")["error"],
+                        "toml": raw_toml,
+                        "config_rev": cur_rev,
+                        "path": str(paths.config_file),
+                        "meta": meta,
+                    })
             return self.send_json(200, {
                 "config": disk_cfg.to_dict(),
                 "toml": dump_toml(disk_cfg),
+                "config_rev": cur_rev,
                 "path": str(paths.config_file),
-                "meta": config_meta(),
+                "meta": meta,
             })
         try:
-            prev_disk = load_config(paths, apply_env=False)
             payload = json.loads(body or b"{}")
-            if "toml" in payload:
-                new_cfg = parse_toml(str(payload["toml"]))
-            elif "config" in payload:
-                new_cfg = Config.from_dict(payload["config"])
-            else:
-                raise ConfigError("expected 'toml' or 'config' in request body")
-            save_config(new_cfg, paths)
-            hot, cold = mgr.reload_config(new_cfg, prev_cfg=prev_disk)
-            self._sync_lock_and_opencode()
+            if not isinstance(payload, dict):
+                raise ConfigError("request body must be a JSON object")
+            expected_rev = payload.get("expected_rev")
+            force_save = bool(payload.get("force", False))
+            conflict_resp: dict[str, Any] | None = None
+            with mgr.config_lock:
+                cur_rev = mgr.sync_config_rev()
+                prev_disk_err = False
+                try:
+                    prev_disk = load_config(paths, apply_env=False)
+                except (OSError, ConfigError):
+                    prev_disk = mgr.cfg
+                    prev_disk_err = True
+                if expected_rev is not None and not force_save:
+                    try:
+                        exp_int = int(expected_rev)
+                    except (TypeError, ValueError):
+                        exp_int = -1
+                    if exp_int != cur_rev:
+                        conflict_toml = dump_toml(prev_disk)
+                        if prev_disk_err and paths.config_file.is_file():
+                            try:
+                                conflict_toml = paths.config_file.read_text(encoding="utf-8", errors="replace")
+                            except OSError:
+                                pass
+                        conflict_resp = {
+                            "error": {
+                                "code": 409,
+                                "type": "conflict_error",
+                                "message": (
+                                    f"Config was updated on the server (current revision #{cur_rev}); "
+                                    "save rejected to avoid overwriting newer changes."
+                                ),
+                            },
+                            "config_rev": cur_rev,
+                            "config": prev_disk.to_dict(),
+                            "toml": conflict_toml,
+                        }
+                if conflict_resp is None:
+                    if "toml" in payload:
+                        new_cfg = parse_toml(str(payload["toml"]))
+                    elif "config" in payload:
+                        new_cfg = Config.from_dict(payload["config"])
+                    else:
+                        raise ConfigError("expected 'toml' or 'config' in request body")
+                    save_config(new_cfg, paths)
+                    hot, cold = mgr.reload_config(new_cfg, prev_cfg=prev_disk)
+                    self._sync_lock_and_opencode()
+                    new_rev = mgr.sync_config_rev(force_bump=True)
+                    with mgr.cond:
+                        applied = mgr.cfg.hot_snapshot()
+            if conflict_resp is not None:
+                return self.send_json(409, conflict_resp)
             mgr.logger.log(f"config saved: hot={hot} cold={cold}", echo=False)
             self.send_json(200, {
-                "applied": mgr.cfg.hot_snapshot(),
+                "applied": applied,
                 "toml": dump_toml(new_cfg),
                 "config": new_cfg.to_dict(),
+                "config_rev": new_rev,
                 "hot_changed": hot,
                 "cold_changed": cold,
                 "restart_required": bool(cold),
@@ -686,13 +749,18 @@ class Handler(BaseHTTPRequestHandler):
         mgr, paths = self.server.mgr, self.server.paths
         try:
             payload = json.loads(body or b"{}")
-            new_cfg = load_config(paths, apply_env=False)
-            if isinstance(payload, dict) and payload:
-                new_cfg = new_cfg.overlay_hot_dict(payload)
-            hot, cold = mgr.reload_config(new_cfg)
-            self._sync_lock_and_opencode()
+            with mgr.config_lock:
+                new_cfg = load_config(paths, apply_env=False)
+                if isinstance(payload, dict) and payload:
+                    new_cfg = new_cfg.overlay_hot_dict(payload)
+                hot, cold = mgr.reload_config(new_cfg)
+                self._sync_lock_and_opencode()
+                cur_rev = mgr.sync_config_rev()
+                with mgr.cond:
+                    applied = mgr.cfg.hot_snapshot()
             self.send_json(200, {
-                "applied": mgr.cfg.hot_snapshot(),
+                "applied": applied,
+                "config_rev": cur_rev,
                 "hot_changed": hot,
                 "cold_changed": cold,
                 "restart_required": bool(cold),
@@ -706,13 +774,21 @@ class Handler(BaseHTTPRequestHandler):
             opts = json.loads(body or b"{}")
         except ValueError:
             opts = {}
+        if not isinstance(opts, dict):
+            opts = {}
         self.start_chunked("text/plain; charset=utf-8")
 
         def say(text: str) -> None:
             self.chunk((text + "\n").encode())
 
+        held_restart = False
         try:
             if path == "/_control/restart":
+                if not mgr.try_begin_restart():
+                    say("ALREADY_RESTARTING")
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
+                held_restart = True
                 if mgr.state is not VmState.OFF or paths.session_file.exists():
                     mgr.pop_last_stopped()
                     mgr.request_stop("restart")
@@ -722,9 +798,11 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(b"0\r\n\r\n")
                         return
                 try:
-                    fresh_cfg = load_config(paths, apply_env=True)
-                    mgr.reload_config(fresh_cfg)
-                    self._sync_lock_and_opencode()
+                    with mgr.config_lock:
+                        fresh_cfg = load_config(paths, apply_env=True)
+                        mgr.reload_config(fresh_cfg)
+                        self._sync_lock_and_opencode()
+                        mgr.sync_config_rev()
                 except (OSError, ConfigError) as e:
                     say(f"FAILED config reload error: {e}")
                     self.wfile.write(b"0\r\n\r\n")
@@ -738,6 +816,7 @@ class Handler(BaseHTTPRequestHandler):
                     say(f"FAILED {e}")
                     self.wfile.write(b"0\r\n\r\n")
                     return
+                if_off = bool(opts.get("if_off")) and not held_restart
                 with mgr.cond:
                     joined = mgr.state is VmState.STARTING
                     t0, sent = (mgr.begun if joined else time.time()), [0 if joined else len(mgr.steps)]
@@ -754,12 +833,23 @@ class Handler(BaseHTTPRequestHandler):
                     emit_steps()
                     say(f"wait {n} {mgr.activity()}")
 
-                err = mgr.acquire(tick, every=1, explicit=True, overrides=overrides)
+                err = mgr.acquire(
+                    tick,
+                    every=1,
+                    explicit=True,
+                    overrides=overrides,
+                    if_off=if_off,
+                    from_restart=held_restart,
+                )
+                if err and (err == "ALREADY_RESTARTING" or err.startswith("ALREADY_ACTIVE ")):
+                    say(err)
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
                 if not err:
                     mgr.leave(served=0)
                     emit_steps()
                     self._sync_lock_and_opencode()
-                say(f"FAILED {err}" if err else f"READY {int(time.time() - t0)}")
+                say(f"FAILED {mgr.redact_text(err)}" if err else f"READY {int(time.time() - t0)}")
                 self.wfile.write(b"0\r\n\r\n")
                 return
 
@@ -774,6 +864,9 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
         except OSError:
             self.close_connection = True
+        finally:
+            if held_restart:
+                mgr.end_restart()
 
 
 def _interrupt(signum: int, frame: Any) -> None:

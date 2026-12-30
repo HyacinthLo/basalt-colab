@@ -13,7 +13,7 @@ basalt-colab console            # starts local proxy (0 CU) and opens /_console
 basalt-colab console --no-open  # starts local proxy without launching a browser
 ```
 
-- **Control Console (`http://127.0.0.1:18080/_console`)**: Auto-authenticates via `#key=` URL fragment (stored in `localStorage` and stripped from the address bar). Lets you start/stop/restart G4, copy live-synced client configs, edit and hot-reload `config.toml`, watch live `tok/s` & VRAM hit rate, and inspect 14-day CU spend (`usage.jsonl`).
+- **Control Console (`http://127.0.0.1:18080/_console`)**: Auto-authenticates via `#key=` URL fragment (stored in `localStorage` and stripped from the address bar). Lets you start/stop/restart G4 (with single-flight restart & duplicate-start protection), copy live-synced client configs, edit and hot-reload `config.toml` (with `config_rev` optimistic locking across multiple tabs/CLI edits, pending cold-change banner, and corrupt-TOML recovery), watch live `tok/s` & VRAM hit rate, inspect 14-day CU spend (`usage.jsonl`), and see structured allocation/boot error attribution with one-click recovery actions.
 - **Basalt Web UI (`http://127.0.0.1:18080/`)**: Proxies natively to Basalt's built-in chat and diagnostics UI once G4 is ready; automatically serves `/_console` while G4 is off or booting.
 
 ---

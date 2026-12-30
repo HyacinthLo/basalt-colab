@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from basalt_colab.paths import IS_WIN, PACKAGE_DIR, Paths, get_paths
+from basalt_colab.paths import IS_WIN, PACKAGE_DIR, Paths, atomic_write_text, get_paths
 
 NO_WINDOW, DETACHED, NEW_GROUP, BREAKAWAY = 0x08000000, 0x00000008, 0x00000200, 0x01000000
 CHILD_FLAGS = NO_WINDOW if IS_WIN else 0
@@ -327,11 +327,21 @@ def read_api_key(paths: Paths) -> str:
     return paths.key_file.read_text(encoding="utf-8").strip()
 
 
+_URL_CREDS_RE = re.compile(r"([a-z][a-z0-9+.-]*://)([^/\s@]+)@", re.I)
+_SENSITIVE_QUERY_RE = re.compile(r"([?&](?:token|access_token|secret|password|key|pbk|sid|spx)=)([^&\s#]+)", re.I)
+
+
+def _redact_url_creds(match: re.Match[str]) -> str:
+    scheme, userinfo = match.group(1), match.group(2)
+    return f"{scheme}***:***@" if ":" in userinfo else f"{scheme}***@"
+
+
 def redact(text: str, key: str = "") -> str:
-    text = re.sub(r"(Bearer\s+)\S+", r"\1***", text)
+    text = re.sub(r"(Bearer\s+)\S+", r"\1***", text, flags=re.I)
     if key:
         text = text.replace(key, "***")
-    return text
+    text = _URL_CREDS_RE.sub(_redact_url_creds, text)
+    return _SENSITIVE_QUERY_RE.sub(r"\1***", text)
 
 
 class Logger:
@@ -445,22 +455,6 @@ def read_lock(paths: Paths) -> dict[str, Any] | None:
         return {"pid": None, "busy": True} if young else {"pid": None}
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        for _ in range(30):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                time.sleep(0.05)
-        os.replace(tmp, path)
-    except OSError:
-        remove_file(tmp)
-        raise
-
-
 def take_lock(paths: Paths, info: dict[str, Any]) -> dict[str, Any] | None:
     """Acquires OS kernel lock on serve.lck and atomically writes metadata to serve.lock."""
     paths.ensure_dirs()
@@ -479,7 +473,7 @@ def take_lock(paths: Paths, info: dict[str, Any]) -> dict[str, Any] | None:
         _HELD_LOCKS[sentinel] = fd
     meta = dict(info, **me())
     try:
-        _atomic_write_text(paths.lock_file, json.dumps(meta))
+        atomic_write_text(paths.lock_file, json.dumps(meta))
     except OSError:
         release_lock(paths)
         raise
@@ -493,7 +487,7 @@ def update_lock(paths: Paths, updates: dict[str, Any]) -> None:
         return
     held.update(updates)
     try:
-        _atomic_write_text(paths.lock_file, json.dumps(held))
+        atomic_write_text(paths.lock_file, json.dumps(held))
     except OSError:
         pass
 
@@ -533,15 +527,7 @@ def load_session(paths: Paths) -> dict[str, Any] | None:
 
 def save_session(paths: Paths, s: dict[str, Any]) -> None:
     paths.ensure_dirs()
-    tmp = Path(f"{paths.session_file}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(s, indent=1), encoding="utf-8")
-    for _ in range(30):
-        try:
-            os.replace(tmp, paths.session_file)
-            return
-        except PermissionError:
-            time.sleep(0.1)
-    os.replace(tmp, paths.session_file)
+    atomic_write_text(paths.session_file, json.dumps(s, indent=1))
 
 
 def cleanup_local(paths: Paths, s: dict[str, Any]) -> None:

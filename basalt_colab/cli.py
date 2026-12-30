@@ -621,6 +621,10 @@ def cmd_up(
     conn, r = control_call(paths, want_cfg, held["port"], endpoint_path, ov.to_dict(), 120)
     kind, rest = follow(r, header)
     conn.close()
+    if kind == "ALREADY_RESTARTING":
+        sys.exit(f"A restart is already in progress; wait for it to finish or run: {cli_name()} status")
+    if kind == "ALREADY_ACTIVE":
+        sys.exit(f"The GPU is already {rest or 'active'}; run: {cli_name()} status (or {cli_name()} restart)")
     if kind != "READY":
         err_msg = rest or "the local endpoint closed the connection"
         ring_bell(do_notify)

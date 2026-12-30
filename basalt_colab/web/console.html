@@ -100,8 +100,21 @@
     </div>
   </header>
 
+  <div id="coldBanner" class="card hidden" style="margin-top:14px;border-color:#7c5b17;background:#241c0d;">
+    <div class="between">
+      <span class="warn" id="coldText"></span>
+      <button class="sm warn-btn" onclick="restartGpu()">Restart G4</button>
+    </div>
+  </div>
+
   <div id="errBanner" class="card hidden" style="margin-top:14px;border-color:#6e282e;background:#241216;">
-    <span class="err" id="errText"></span>
+    <div class="between">
+      <div>
+        <strong class="err" id="errTitle"></strong>
+        <div class="sub" id="errText" style="margin-top:3px;color:#f0c4c1;"></div>
+      </div>
+      <div class="row" id="errActions"></div>
+    </div>
   </div>
 
   <div class="grid">
@@ -199,7 +212,7 @@
           </select>
         </span>
         <span class="qgroup">Quant:
-          <select id="qQuant" onchange="setTomlField('quant', JSON.stringify(this.value))">
+          <select id="qQuant" onchange="onQuickQuantChange(this.value)">
             <option value="stq-1.75">stq-1.75 (1214 STQ)</option>
             <option value="ud-iq1_m">ud-iq1_m (1214)</option>
             <option value="ud-iq2_xxs">ud-iq2_xxs (1017)</option>
@@ -257,6 +270,9 @@ let activeClientId = "dsh";
 let activeClient = null;
 let envShell = "sh";
 let keyRevealed = false;
+let configRev = 0;
+let savedToml = "";
+let loadingConfig = false;
 
 function initAuth() {
   const hash = location.hash || "";
@@ -323,6 +339,8 @@ async function startEventStream() {
       }
     } catch (e) {
       if (ctrl.signal.aborted || e.message === "unauthorized") return;
+    }
+    if (!ctrl.signal.aborted) {
       await new Promise(res => setTimeout(res, 2000));
     }
   }
@@ -355,20 +373,45 @@ function renderStatus(st) {
     loadClients();
     loadUsage();
   }
+  if (typeof st.config_rev === "number" && configRev > 0 && st.config_rev > configRev && !loadingConfig) {
+    const ta = document.getElementById("cfgText");
+    if (ta && ta.value === savedToml) {
+      loadConfig().then(() => loadClients()).catch(() => {});
+    }
+  }
   const pill = document.getElementById("statePill");
   pill.className = "pill " + base;
   document.getElementById("stateText").textContent = st.state.toUpperCase();
   document.getElementById("modelMeta").textContent = st.model + " · " + (st.engine_summary || "") + " · effort " + st.effort;
-  document.getElementById("btnUp").disabled = (base === "ready" || base === "starting" || base === "stopping");
+  document.getElementById("btnUp").disabled = (base === "ready" || base === "starting" || base === "stopping" || !!st.restarting);
   document.getElementById("btnRestart").classList.toggle("hidden", base === "off");
-  document.getElementById("btnRestart").disabled = (base !== "ready");
+  document.getElementById("btnRestart").disabled = (base !== "ready" || !!st.restarting);
   document.getElementById("btnDown").disabled = (base === "off" || base === "stopping");
   document.getElementById("btnWebUi").classList.toggle("hidden", base !== "ready");
+
+  const coldB = document.getElementById("coldBanner");
+  if (st.config_restart_required && Array.isArray(st.pending_cold_fields) && st.pending_cold_fields.length) {
+    coldB.classList.remove("hidden");
+    document.getElementById("coldText").textContent =
+      "Saved config has pending cold engine changes (" + st.pending_cold_fields.join(", ") + ") — restart G4 to apply.";
+  } else {
+    coldB.classList.add("hidden");
+  }
 
   const errB = document.getElementById("errBanner");
   if (st.last_error && base === "off") {
     errB.classList.remove("hidden");
-    document.getElementById("errText").textContent = "Last error: " + st.last_error;
+    const formatted = formatDiagError(st.last_error, st.last_error_info || null);
+    document.getElementById("errTitle").textContent = formatted.title;
+    document.getElementById("errText").textContent = formatted.detail;
+    const actEl = document.getElementById("errActions");
+    if (formatted.recovery === "retry_with_wait") {
+      actEl.innerHTML = `<button class="sm primary" onclick="retryWithWaitGpu()">Retry with --wait-gpu</button>`;
+    } else if (formatted.recovery === "switch_alloc_auto") {
+      actEl.innerHTML = `<button class="sm primary" onclick="switchAllocAuto()">Switch alloc_backend to auto</button>`;
+    } else {
+      actEl.innerHTML = "";
+    }
   } else {
     errB.classList.add("hidden");
   }
@@ -398,12 +441,83 @@ function renderStatus(st) {
   const bootCard = document.getElementById("bootCard");
   if (base === "starting" || (st.steps && st.steps.length && base !== "off")) {
     bootCard.classList.remove("hidden");
-    document.getElementById("bootStage").textContent = base === "starting" ? ("· " + (st.stage || "")) : "· Ready";
+    let stageTxt = base === "starting" ? ("· " + (st.stage || "")) : "· Ready";
+    if (base === "starting" && st.alloc_diag && st.alloc_diag.attempts_failed > 0 && st.alloc_diag.last_kind) {
+      stageTxt += " [" + st.alloc_diag.last_kind.replace(/_/g, " ") + "]";
+    }
+    document.getElementById("bootStage").textContent = stageTxt;
     document.getElementById("bootSteps").innerHTML = (st.steps || []).map(x =>
       `<li><span class="dim">${mmss(x.elapsed_s)}</span><span class="ok">✓</span><span>${esc(x.label)}</span></li>`
     ).join("");
   } else {
     bootCard.classList.add("hidden");
+  }
+}
+
+function formatDiagError(raw, info) {
+  if (!info || !info.kind || info.kind === "unknown") {
+    return { title: "Last start failed", detail: raw, recovery: "" };
+  }
+  const ch = info.channel === "mcp" ? "Colab MCP" : (info.channel === "cli" ? "Colab CLI" : "Colab");
+  const att = info.attempts ? ` (${info.attempts} attempts${info.avg_attempt_s != null ? ", avg " + info.avg_attempt_s + "s" : ""})` : "";
+  const titles = {
+    regional_stockout: `Regional G4 capacity full via ${ch}${att} (0 CU)`,
+    concurrency_conflict: `Active Colab session(s) blocking G4 concurrency (0 CU)`,
+    precondition_fast_reject: `Colab rejected allocation immediately via ${ch} (0 CU)`,
+    rate_limit: `Colab allocation rate-limited (429 / RESOURCE_EXHAUSTED · 0 CU)`,
+    deadline: `Colab MCP request timed out (DEADLINE_EXCEEDED · verified no orphan)`,
+    auth: `Colab authentication expired or unauthorized`,
+    low_balance: `Colab CU balance below min_balance`,
+    mcp_unavailable: `Colab Remote MCP unavailable (0 CU)`,
+    cli_takeover_failed: `Colab CLI takeover failed after MCP allocation (cleaned up)`,
+    orphan_runtime: `Unmanaged orphan Colab runtime detected — start aborted`,
+    vm_boot_failed: `VM boot failed${info.vm_subkind ? " (" + info.vm_subkind.replace(/_/g, " ") + ")" : ""}`,
+    boot_timeout: `G4 boot timed out before Basalt became ready`,
+    tunnel_lost: `SSH tunnel failed or Colab VM disappeared`,
+    cancelled: `Last start was cancelled`,
+  };
+  let detail = info.raw || raw;
+  if (info.kind === "concurrency_conflict" && Array.isArray(info.active_sessions) && info.active_sessions.length) {
+    detail = "Active sessions: " + info.active_sessions.join(", ") + ". Stop unused sessions in Colab and retry.";
+  }
+  return {
+    title: titles[info.kind] || "Last start failed",
+    detail,
+    recovery: info.recovery_action || "",
+  };
+}
+
+async function retryWithWaitGpu() {
+  document.getElementById("waitGpuChk").checked = true;
+  await startGpu();
+}
+
+async function switchAllocAuto() {
+  const toast = document.getElementById("cfgToast");
+  try {
+    const r = await api("/_control/config");
+    const d = await r.json();
+    if (!r.ok || !d.config) {
+      toast.textContent = "Cannot switch alloc_backend: " + (d.error?.message || ("HTTP " + r.status));
+      toast.className = "toast err";
+      return;
+    }
+    d.config.colab.alloc_backend = "auto";
+    const body = { config: d.config };
+    if (typeof d.config_rev === "number") body.expected_rev = d.config_rev;
+    const r2 = await api("/_control/config", { method: "POST", body: JSON.stringify(body) });
+    const d2 = await r2.json();
+    if (r2.ok) {
+      await Promise.all([loadConfig(), loadClients()]);
+      toast.textContent = "Switched alloc_backend to auto.";
+      toast.className = "toast ok";
+    } else {
+      toast.textContent = "Failed to switch alloc_backend: " + (d2.error?.message || ("HTTP " + r2.status));
+      toast.className = "toast err";
+    }
+  } catch (e) {
+    toast.textContent = "Failed to switch alloc_backend: " + e.message;
+    toast.className = "toast err";
   }
 }
 
@@ -425,7 +539,10 @@ async function _streamControl(path, body) {
       const idx = s.indexOf(" ");
       const k = idx >= 0 ? s.slice(0, idx) : s;
       const v = idx >= 0 ? s.slice(idx + 1) : "";
-      if (k === "READY" || k === "FAILED" || k === "STOPPED" || k === "STILL") { kind = k; rest = v; }
+      if (
+        k === "READY" || k === "FAILED" || k === "STOPPED" || k === "STILL" ||
+        k === "ALREADY_ACTIVE" || k === "ALREADY_RESTARTING"
+      ) { kind = k; rest = v; }
     }
   }
   return { ok: (kind === "READY" || kind === "STOPPED"), kind, rest };
@@ -435,7 +552,15 @@ async function startGpu() {
   const wait_gpu = document.getElementById("waitGpuChk").checked;
   document.getElementById("btnUp").disabled = true;
   try {
-    return await _streamControl("/_control/up", { wait_gpu });
+    const res = await _streamControl("/_control/up", { wait_gpu, if_off: true });
+    if (res.kind === "ALREADY_ACTIVE" || res.kind === "ALREADY_RESTARTING") {
+      const toast = document.getElementById("cfgToast");
+      toast.textContent = res.kind === "ALREADY_RESTARTING"
+        ? "G4 restart is already in progress."
+        : ("G4 is already active (" + (res.rest || "running") + ").");
+      toast.className = "toast warn";
+    }
+    return res;
   } finally {
     await Promise.all([loadClients(), loadUsage(), loadLogs()]);
   }
@@ -446,7 +571,13 @@ async function restartGpu() {
   document.getElementById("btnRestart").disabled = true;
   document.getElementById("btnUp").disabled = true;
   try {
-    return await _streamControl("/_control/restart", { wait_gpu });
+    const res = await _streamControl("/_control/restart", { wait_gpu });
+    if (res.kind === "ALREADY_RESTARTING") {
+      const toast = document.getElementById("cfgToast");
+      toast.textContent = "Another G4 restart is already in progress.";
+      toast.className = "toast warn";
+    }
+    return res;
   } finally {
     await Promise.all([loadClients(), loadUsage(), loadLogs()]);
   }
@@ -512,17 +643,30 @@ function _syncQuantOptions(model) {
   }
 }
 
+function onQuickQuantChange(quant) {
+  const curPack = _readTomlField(document.getElementById("cfgText").value || "", "pack_url");
+  setTomlField("quant", JSON.stringify(quant));
+  if (quant !== "custom" && curPack) {
+    setTomlField("pack_url", '""');
+  }
+}
+
 function onQuickModelChange(model) {
   const ta = document.getElementById("cfgText");
   const curTxt = ta.value || "";
+  const curModel = _readTomlField(curTxt, "model") || "deepseek41";
   const curQ = _readTomlField(curTxt, "quant");
+  const curPack = _readTomlField(curTxt, "pack_url");
   const curKv = _readTomlField(curTxt, "kv").toLowerCase();
   const curSpec = _readTomlField(curTxt, "spec");
   const curKvr = _readTomlField(curTxt, "kv_resident").toLowerCase();
   const validQ = _quantsForModel(model);
   setTomlField("model", JSON.stringify(model));
-  if (!validQ.includes(curQ)) {
+  if (!validQ.includes(curQ) || (curModel !== model && curQ === "custom")) {
     setTomlField("quant", JSON.stringify(model === "mistral5-flash" ? "mxfp4" : "stq-1.75"));
+  }
+  if (curModel !== model && curPack) {
+    setTomlField("pack_url", '""');
   }
   if (model === "mistral5-flash") {
     if (curSpec === "6") setTomlField("spec", "4");
@@ -564,37 +708,75 @@ function syncQuickBarFromToml() {
 }
 
 async function loadConfig() {
-  const r = await api("/_control/config");
-  const d = await r.json();
-  if (d.meta) {
-    configMeta = d.meta;
-    if (Array.isArray(d.meta.models) && d.meta.models.length) {
-      const mSel = document.getElementById("qModel");
-      if (mSel) mSel.innerHTML = d.meta.models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+  loadingConfig = true;
+  try {
+    const r = await api("/_control/config");
+    const d = await r.json();
+    if (d.meta) {
+      configMeta = d.meta;
+      if (Array.isArray(d.meta.models) && d.meta.models.length) {
+        const mSel = document.getElementById("qModel");
+        if (mSel) mSel.innerHTML = d.meta.models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+      }
     }
+    const tomlTxt = d.toml || "";
+    document.getElementById("cfgText").value = tomlTxt;
+    savedToml = tomlTxt;
+    if (typeof d.config_rev === "number") configRev = d.config_rev;
+    if (d.config && d.config.colab) document.getElementById("waitGpuChk").checked = !!d.config.colab.wait_gpu;
+    syncQuickBarFromToml();
+    const toast = document.getElementById("cfgToast");
+    if (!r.ok) {
+      toast.textContent = "Config error (fix and Save): " + (d.error?.message || ("HTTP " + r.status));
+      toast.className = "toast err";
+    } else {
+      toast.textContent = d.path || "";
+      toast.className = "toast dim";
+    }
+  } finally {
+    loadingConfig = false;
   }
-  document.getElementById("cfgText").value = d.toml || "";
-  if (d.config && d.config.colab) document.getElementById("waitGpuChk").checked = !!d.config.colab.wait_gpu;
-  syncQuickBarFromToml();
-  const toast = document.getElementById("cfgToast");
-  toast.textContent = d.path || "";
-  toast.className = "toast dim";
 }
 
-async function saveConfig(doRestart) {
+async function saveConfig(doRestart, force = false) {
   const toast = document.getElementById("cfgToast");
   try {
-    const r = await api("/_control/config", { method: "POST", body: JSON.stringify({ toml: document.getElementById("cfgText").value }) });
+    const payload = { toml: document.getElementById("cfgText").value };
+    if (configRev > 0) payload.expected_rev = configRev;
+    if (force) payload.force = true;
+    const r = await api("/_control/config", { method: "POST", body: JSON.stringify(payload) });
     const d = await r.json();
+    if (r.status === 409) {
+      toast.textContent = d.error?.message || "Config changed on server (409 conflict).";
+      toast.className = "toast warn";
+      const ok = window.confirm(
+        "Config was updated elsewhere (server rev #" + (d.config_rev ?? "?") + " vs your rev #" + configRev + ").\n\n"
+        + "Click OK to overwrite with your edits, or Cancel to reload the latest config."
+      );
+      if (ok) return await saveConfig(doRestart, true);
+      await loadConfig();
+      toast.textContent = "Reloaded latest config (rev #" + configRev + ").";
+      toast.className = "toast warn";
+      return;
+    }
     if (!r.ok) { toast.textContent = "Error: " + (d.error?.message || r.status); toast.className = "toast err"; return; }
-    if (d.toml) { document.getElementById("cfgText").value = d.toml; syncQuickBarFromToml(); }
+    if (typeof d.config_rev === "number") configRev = d.config_rev;
+    const nextToml = d.toml || document.getElementById("cfgText").value;
+    savedToml = nextToml;
+    document.getElementById("cfgText").value = nextToml;
+    syncQuickBarFromToml();
     await loadClients();
     if (doRestart) {
       toast.textContent = "Saved. Restarting G4...";
       toast.className = "toast warn";
       const res = await restartGpu();
-      toast.textContent = res.ok ? ("Saved and G4 ready (" + mmss(Number(res.rest || 0)) + ").") : ("Saved, but G4 restart failed: " + (res.rest || res.kind));
-      toast.className = res.ok ? "toast ok" : "toast err";
+      if (res.kind === "ALREADY_RESTARTING") {
+        toast.textContent = "Saved. Another G4 restart is already in progress.";
+        toast.className = "toast warn";
+      } else {
+        toast.textContent = res.ok ? ("Saved and G4 ready (" + mmss(Number(res.rest || 0)) + ").") : ("Saved, but G4 restart failed: " + (res.rest || res.kind));
+        toast.className = res.ok ? "toast ok" : "toast err";
+      }
       return;
     }
     const msg = d.restart_required

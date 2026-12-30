@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import unittest.mock
 import zipfile
 from pathlib import Path
 
@@ -1781,6 +1782,91 @@ class ConfigAndUnitTests(unittest.TestCase):
                         srv.server_close()
         finally:
             sys.path.remove(str(self.p.vm_dir))
+
+    def test_reconcile_model_switch_and_stale_pack_url(self) -> None:
+        m = manifest.load_manifest(self.p.vm_dir)
+        # 1. Switching away from custom clears stale pack_url across set_config_value / env / BootOverrides
+        base = config.Config()
+        base.basalt.quant = "custom"
+        base.basalt.pack_url = "https://example.test/ds41.basalt"
+        c1, _, _ = config.set_config_value(base, "quant", "stq-1.75")
+        self.assertEqual((c1.basalt.quant, c1.basalt.pack_url), ("stq-1.75", ""))
+
+        # 2. Switching model while quant == "custom" WITHOUT a new pack_url resets quant & clears cross-model pack_url
+        c2, _, _ = config.set_config_value(base, "model", "mistral5-flash")
+        self.assertEqual((c2.basalt.model, c2.basalt.quant, c2.basalt.pack_url), ("mistral5-flash", "mxfp4", ""))
+
+        # 3. BootOverrides switching model without explicit pack_url also clears old model's custom pack_url
+        c3 = config.BootOverrides(model="mistral5-flash").apply_to(base, manifest=m)
+        self.assertEqual((c3.basalt.model, c3.basalt.quant, c3.basalt.pack_url), ("mistral5-flash", "mxfp4", ""))
+
+        # 4. BootOverrides switching model WITH an explicit pack_url keeps custom + new URL
+        c4 = config.BootOverrides(model="mistral5-flash", pack_url="https://example.test/m5f.basalt").apply_to(
+            base, manifest=m
+        )
+        self.assertEqual(
+            (c4.basalt.model, c4.basalt.quant, c4.basalt.pack_url),
+            ("mistral5-flash", "custom", "https://example.test/m5f.basalt"),
+        )
+
+        # 5. Env override switching model clears stale custom pack_url unless BASALT_COLAB_PACK_URL is also set
+        old_env = {k: os.environ.get(k) for k in ("BASALT_COLAB_MODEL", "BASALT_COLAB_QUANT", "BASALT_COLAB_PACK_URL")}
+        try:
+            os.environ["BASALT_COLAB_MODEL"] = "mistral5-flash"
+            os.environ.pop("BASALT_COLAB_QUANT", None)
+            os.environ.pop("BASALT_COLAB_PACK_URL", None)
+            c5 = config.apply_env_overrides(base)
+            self.assertEqual((c5.basalt.model, c5.basalt.quant, c5.basalt.pack_url), ("mistral5-flash", "mxfp4", ""))
+
+            os.environ["BASALT_COLAB_PACK_URL"] = "https://example.test/m5f-env.basalt"
+            c6 = config.apply_env_overrides(base)
+            self.assertEqual(
+                (c6.basalt.model, c6.basalt.quant, c6.basalt.pack_url),
+                ("mistral5-flash", "custom", "https://example.test/m5f-env.basalt"),
+            )
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_atomic_writes_and_extended_redaction(self) -> None:
+        target = self.tmp / "nested" / "secret.txt"
+        paths.atomic_write_text(target, "v1\n", mode=0o600)
+        self.assertEqual(target.read_text(encoding="utf-8"), "v1\n")
+        if not paths.IS_WIN:
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        paths.atomic_write_bytes(target, b"v2\n", mode=0o600)
+        self.assertEqual(target.read_bytes(), b"v2\n")
+
+        # Failed replace must unlink temp file and leave existing target untouched
+        with unittest.mock.patch("basalt_colab.paths.os.replace", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                paths.atomic_write_text(target, "corrupt\n")
+        self.assertEqual(target.read_bytes(), b"v2\n")
+        leftover_tmps = [f for f in target.parent.iterdir() if f.name.endswith(".tmp")]
+        self.assertEqual(leftover_tmps, [])
+
+        # Extended redaction: api key, Bearer (case-insensitive), URL credentials, sensitive query params
+        raw = (
+            "key=bs_secret_123 bearer tok_abc "
+            "https://alice:hunter2@proxy.example.com:8443/p?token=xyz&access_token=aaa&pbk=111&sid=222&spx=333&days=14"
+        )
+        red = colab.redact(raw, "bs_secret_123")
+        for secret in ("bs_secret_123", "tok_abc", "alice", "hunter2", "xyz", "aaa", "111", "222", "333"):
+            self.assertNotIn(secret, red)
+        self.assertIn("https://***:***@proxy.example.com:8443/p", red)
+        self.assertIn("days=14", red)
+
+    def test_boot_sh_strict_abliteration_sha_both_models(self) -> None:
+        boot_sh = (self.p.vm_dir / "boot.sh").read_text(encoding="utf-8")
+        matches = re.findall(
+            r'\[\s*-n\s*"\$\{ABLIT_SHA:-\}"\s*\].*?sha256sum\s+/content/patch/abliteration-edit\.npz\s*\|\s*grep\s+-qiE\s+"\^\$\{ABLIT_SHA\}\[\[:space:\]\]"',
+            boot_sh,
+            re.S,
+        )
+        self.assertEqual(len(matches), 2, "expected strict SHA-256 boundary checks on both Mistral 5 and DeepSeek branches")
 
 
 if __name__ == "__main__":

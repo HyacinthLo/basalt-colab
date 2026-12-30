@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from basalt_colab.manifest import Manifest
-from basalt_colab.paths import Paths
+from basalt_colab.paths import Paths, atomic_write_text
 
 CONTEXT_ALIASES = {
     "32k": 32768,
@@ -671,6 +671,40 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("basalt.workers must be 4..128")
 
 
+def _reconcile_model_switch(
+    b: BasaltConfig,
+    prev_model: str,
+    *,
+    explicit_quant: bool,
+    explicit_pack_url: bool,
+    explicit_kv: bool = False,
+    explicit_kv_resident: bool = False,
+    adjust_spec: bool = False,
+) -> None:
+    """Reconciles quant, pack_url, KV format, KV residency, and spec when switching model families."""
+    m = b.model
+    model_changed = m != prev_model
+    if not explicit_quant:
+        valid = MISTRAL5_QUANTS if m == "mistral5-flash" else DEEPSEEK_QUANTS
+        default_q = "mxfp4" if m == "mistral5-flash" else DEFAULT_QUANT
+        if b.quant not in valid or (model_changed and b.quant == "custom" and not explicit_pack_url):
+            b.quant = default_q
+            if not explicit_pack_url:
+                b.pack_url = ""
+    if model_changed and not explicit_pack_url:
+        b.pack_url = ""
+    if not explicit_kv:
+        if (m == "mistral5-flash" and b.kv == "fp16") or (m == "deepseek41" and b.kv == "int8"):
+            b.kv = "fp8"
+    if not explicit_kv_resident and m == "deepseek41" and b.kv_resident == "host":
+        b.kv_resident = "auto"
+    if adjust_spec:
+        if m == "mistral5-flash" and b.spec == 6:
+            b.spec = 4
+        elif m == "deepseek41" and b.spec == 4:
+            b.spec = 6
+
+
 def apply_env_overrides(cfg: Config) -> Config:
     """Applies BASALT_COLAB_* environment variable overrides on top of config.toml."""
     c = cfg.clone()
@@ -704,27 +738,29 @@ def apply_env_overrides(cfg: Config) -> Config:
         c.proxy.port = int(env["BASALT_COLAB_PORT"])
     if env.get("BASALT_COLAB_STRICT_MODEL"):
         c.proxy.strict_model = _parse_bool(env["BASALT_COLAB_STRICT_MODEL"])
+    has_env_pack_url = bool(env.get("BASALT_COLAB_PACK_URL"))
     if env.get("BASALT_COLAB_MODEL"):
         m = model_value(env["BASALT_COLAB_MODEL"])
         if m is None:
             raise ConfigError(f"invalid BASALT_COLAB_MODEL: {env['BASALT_COLAB_MODEL']!r}")
+        prev_m = c.basalt.model
         c.basalt.model = m
-        if not env.get("BASALT_COLAB_QUANT"):
-            if m == "mistral5-flash" and c.basalt.quant not in MISTRAL5_QUANTS:
-                c.basalt.quant = "mxfp4"
-            elif m == "deepseek41" and c.basalt.quant not in DEEPSEEK_QUANTS:
-                c.basalt.quant = DEFAULT_QUANT
-        if not env.get("BASALT_COLAB_KV"):
-            if (m == "mistral5-flash" and c.basalt.kv == "fp16") or (m == "deepseek41" and c.basalt.kv == "int8"):
-                c.basalt.kv = "fp8"
-        if not env.get("BASALT_COLAB_KV_RESIDENT") and m == "deepseek41" and c.basalt.kv_resident == "host":
-            c.basalt.kv_resident = "auto"
+        _reconcile_model_switch(
+            c.basalt,
+            prev_m,
+            explicit_quant=bool(env.get("BASALT_COLAB_QUANT")),
+            explicit_pack_url=has_env_pack_url,
+            explicit_kv=bool(env.get("BASALT_COLAB_KV")),
+            explicit_kv_resident=bool(env.get("BASALT_COLAB_KV_RESIDENT")),
+        )
     if env.get("BASALT_COLAB_QUANT"):
         q = quant_value(env["BASALT_COLAB_QUANT"])
         if q is None:
             raise ConfigError(f"invalid BASALT_COLAB_QUANT: {env['BASALT_COLAB_QUANT']!r}")
         c.basalt.quant = q
-    if env.get("BASALT_COLAB_PACK_URL"):
+        if q != "custom" and not has_env_pack_url:
+            c.basalt.pack_url = ""
+    if has_env_pack_url:
         c.basalt.pack_url = env["BASALT_COLAB_PACK_URL"].strip()
     if env.get("BASALT_COLAB_REF"):
         c.basalt.ref = env["BASALT_COLAB_REF"].strip()
@@ -869,9 +905,7 @@ def load_config(paths: Paths, apply_env: bool = True) -> Config:
 def save_config(cfg: Config, paths: Paths) -> None:
     validate_config(cfg)
     paths.ensure_dirs()
-    tmp = paths.config_file.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(dump_toml(cfg), encoding="utf-8")
-    os.replace(tmp, paths.config_file)
+    atomic_write_text(paths.config_file, dump_toml(cfg))
 
 
 def _flatten(d: dict[str, Any], prefix: str = "") -> dict[str, Any]:
@@ -924,25 +958,28 @@ def set_config_value(cfg: Config, key: str, raw_value: str) -> tuple[Config, str
     else:
         sec, field_name = parts[0], parts[1]
         data[sec][field_name] = "" if (field_name in ("pack_url", "ref", "model_alias", "mcp_quota_project") and val_str in ("-", "none", "auto")) else val_str
-        if sec == "basalt" and field_name == "model":
+        if canonical == "basalt.quant":
+            q = quant_value(data["basalt"]["quant"])
+            if q and q != "custom":
+                data["basalt"]["pack_url"] = ""
+        elif canonical == "basalt.model":
             norm_m = model_value(val_str)
-            cur_q = quant_value(data["basalt"].get("quant", DEFAULT_QUANT))
-            if norm_m == "mistral5-flash":
-                if cur_q not in MISTRAL5_QUANTS:
-                    data["basalt"]["quant"] = "mxfp4"
-                if int(data["basalt"].get("spec", 6)) == 6:
-                    data["basalt"]["spec"] = 4
-                if str(data["basalt"].get("kv", "fp8")).strip().lower() == "fp16":
-                    data["basalt"]["kv"] = "fp8"
-            elif norm_m == "deepseek41":
-                if cur_q not in DEEPSEEK_QUANTS:
-                    data["basalt"]["quant"] = DEFAULT_QUANT
-                if int(data["basalt"].get("spec", 4)) == 4:
-                    data["basalt"]["spec"] = 6
-                if str(data["basalt"].get("kv", "fp8")).strip().lower() == "int8":
-                    data["basalt"]["kv"] = "fp8"
-                if str(data["basalt"].get("kv_resident", "auto")).strip().lower() == "host":
-                    data["basalt"]["kv_resident"] = "auto"
+            if norm_m:
+                tmp_b = cfg.clone().basalt
+                prev_m = tmp_b.model
+                tmp_b.model = norm_m
+                _reconcile_model_switch(
+                    tmp_b,
+                    prev_m,
+                    explicit_quant=False,
+                    explicit_pack_url=False,
+                    adjust_spec=True,
+                )
+                data["basalt"]["quant"] = tmp_b.quant
+                data["basalt"]["pack_url"] = tmp_b.pack_url
+                data["basalt"]["spec"] = tmp_b.spec
+                data["basalt"]["kv"] = tmp_b.kv
+                data["basalt"]["kv_resident"] = tmp_b.kv_resident
     updated = Config.from_dict(data)
     return updated, canonical, _flatten(updated.to_dict())[canonical]
 
@@ -1026,21 +1063,22 @@ class BootOverrides:
             m = model_value(self.model)
             if not m:
                 raise ConfigError(f"invalid --model {self.model!r} (expected {', '.join(VALID_MODELS)})")
+            prev_m = want.basalt.model
             want.basalt.model = m
-            if self.quant is None:
-                if m == "mistral5-flash" and want.basalt.quant not in MISTRAL5_QUANTS:
-                    want.basalt.quant = "mxfp4"
-                elif m == "deepseek41" and want.basalt.quant not in DEEPSEEK_QUANTS:
-                    want.basalt.quant = DEFAULT_QUANT
-            if (m == "mistral5-flash" and want.basalt.kv == "fp16") or (m == "deepseek41" and want.basalt.kv == "int8"):
-                want.basalt.kv = "fp8"
-            if self.kv_resident is None and m == "deepseek41" and want.basalt.kv_resident == "host":
-                want.basalt.kv_resident = "auto"
+            _reconcile_model_switch(
+                want.basalt,
+                prev_m,
+                explicit_quant=self.quant is not None,
+                explicit_pack_url=self.pack_url is not None,
+                explicit_kv_resident=self.kv_resident is not None,
+            )
         if self.quant is not None:
             q = quant_value(self.quant)
             if not q:
                 raise ConfigError(f"invalid --quant {self.quant!r} (expected {', '.join(VALID_QUANTS)})")
             want.basalt.quant = q
+            if q != "custom" and self.pack_url is None:
+                want.basalt.pack_url = ""
         if self.pack_url is not None:
             want.basalt.pack_url = self.pack_url.strip()
         if self.kv_resident is not None:
