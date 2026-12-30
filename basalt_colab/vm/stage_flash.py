@@ -727,7 +727,7 @@ def main() -> int:
         f"VPATH {vpath}",
         f"SIZE {total_bytes}",
         f"SUBCONNS {args.subconns}",
-        "PREFETCH 64 64 68",
+        "PREFETCH 64 32 128",
         *region_lines,
     ]
     if ov_path is not None:

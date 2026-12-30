@@ -1435,6 +1435,126 @@ print("MULTI_REGION_RESUME_OK")
             srv.shutdown()
             srv.server_close()
 
+    def test_vfile_tail_hedging_beats_slow_chunk(self) -> None:
+        if not (sys.platform.startswith("linux") and shutil.which("gcc")):
+            return
+        import ctypes
+        import hashlib
+        import http.server
+        import threading
+        import time
+
+        try:
+            ctypes.CDLL("libcurl.so.4")
+        except OSError:
+            return
+
+        so_path = self.tmp / "libbasalt_vfile_hedge.so"
+        r_cc = subprocess.run(
+            ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+             str(self.p.vm_dir / "basalt_vfile.c"), "-o", str(so_path), "-ldl", "-lpthread"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r_cc.returncode, 0, r_cc.stderr)
+
+        head_len = 65536
+        http_len = 4 * 1024 * 1024
+        total_len = head_len + http_len
+        head_data = b"BASALTMF" + bytes((i * 5) & 0xFF for i in range(head_len - 8))
+        http_data = bytes((i * 13 + 7) & 0xFF for i in range(http_len))
+        full_blob = head_data + http_data
+        head_file = self.tmp / "h_head.bin"
+        head_file.write_bytes(head_data)
+        vpath = self.tmp / "h_virtual.basalt"
+        vpath.touch()
+
+        slow_start = head_len + 1024 * 1024
+        slow_seen = [0]
+        seen_mu = threading.Lock()
+
+        class _SlowFirstHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_HEAD(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Length", str(total_len))
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                m_rng = re.match(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+                if not m_rng:
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                a, b = int(m_rng.group(1)), int(m_rng.group(2))
+                should_stall = False
+                if a == slow_start:
+                    with seen_mu:
+                        slow_seen[0] += 1
+                        if slow_seen[0] == 1:
+                            should_stall = True
+                if should_stall:
+                    time.sleep(1.5)
+                chunk = full_blob[a:b + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {a}-{b}/{total_len}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowFirstHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            cfg_f = self.tmp / "h_vfile.conf"
+            cfg_f.write_text(
+                "\n".join([
+                    f"VPATH {vpath}",
+                    f"SIZE {total_len}",
+                    "SUBCONNS 1",
+                    "PREFETCH 2 1 4",
+                    f"MAP 0 {head_len} {head_file}",
+                    f"HTTP {head_len} {http_len} http://127.0.0.1:{port}/pack.basalt",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            want_sha = hashlib.sha256(http_data).hexdigest()
+            probe = f"""
+import hashlib, os, time
+fd = os.open({str(vpath)!r}, os.O_RDONLY)
+t0 = time.monotonic()
+parts = [os.pread(fd, 1024 * 1024, {head_len} + off) for off in range(0, {http_len}, 1024 * 1024)]
+dt = time.monotonic() - t0
+assert hashlib.sha256(b"".join(parts)).hexdigest() == {want_sha!r}, "hedged read mismatch"
+assert dt < 0.9, f"hedge did not beat 1.5s stall: dt={{dt:.3f}}s"
+# Wait past slow primary completion (1.5s) + 1.0s idle reap so release line flushes cleanly
+time.sleep(2.8)
+os.close(fd)
+print(f"HEDGE_OK dt={{dt:.3f}}s")
+"""
+            env = dict(
+                os.environ,
+                LD_PRELOAD=str(so_path),
+                BASALT_VFILE_CONFIG=str(cfg_f),
+                BASALT_VFILE_PREFETCH="1",
+                BASALT_VFILE_PREFETCH_MIN_BYTES="1",
+                BASALT_VFILE_HEDGE_MS="150",
+            )
+            r = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("HEDGE_OK", r.stdout)
+            self.assertIn("hedged=1/1", r.stderr)
+            self.assertIn("max_stall=", r.stderr)
+            self.assertIn("complete=1", r.stderr)
+            self.assertGreaterEqual(slow_seen[0], 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

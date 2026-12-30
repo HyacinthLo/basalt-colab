@@ -220,6 +220,7 @@ static int g_prefetch_workers = 0;
 static int g_prefetch_chunk_mb = 32;
 static int g_prefetch_slots = 96;
 static uint64_t g_prefetch_min_bytes = 256ull << 20;
+static double g_hedge_after_s = 2.0;
 static char g_auth_header[1024] = {0};
 static Region g_regions[MAX_REGIONS];
 static int g_n_regions = 0;
@@ -287,6 +288,17 @@ static void init_config_once(void) {
     const char* pf_min = getenv("BASALT_VFILE_PREFETCH_MIN_BYTES");
     if (pf_min && pf_min[0]) {
         g_prefetch_min_bytes = strtoull(pf_min, NULL, 10);
+    }
+    const char* hedge_env = getenv("BASALT_VFILE_HEDGE_MS");
+    if (hedge_env && hedge_env[0]) {
+        long hms = strtol(hedge_env, NULL, 10);
+        if (hms <= 0) {
+            g_hedge_after_s = 0.0;
+        } else {
+            if (hms < 50) hms = 50;
+            if (hms > 30000) hms = 30000;
+            g_hedge_after_s = (double) hms / 1000.0;
+        }
     }
 
     const char* cfg_path = getenv("BASALT_VFILE_CONFIG");
@@ -751,12 +763,16 @@ typedef enum {
 
 typedef struct {
     uint64_t blk;
+    uint64_t gen;
     size_t len;
     size_t consumed;
     uint64_t last_use;
     int readers;
+    bool primary_busy;
+    bool hedged;
     SlotState state;
     uint8_t* buf;
+    uint8_t* hedge_win_buf;
 } PrefetchSlot;
 
 struct PrefetchState {
@@ -774,12 +790,14 @@ struct PrefetchState {
     PrefetchSlot* slots;
     _Atomic bool workers_paused;
     int loading_cnt;
+    int active_hedges;
     int active_readers;
 
     bool has_reader;
     uint64_t max_reader_blk;
     uint64_t next_spec_blk;
     uint64_t use_seq;
+    uint64_t slot_gen;
     bool last_blk_touched;
     _Atomic bool initial_pass_done;
 
@@ -790,10 +808,15 @@ struct PrefetchState {
 
     double first_read_mono;
     double last_read_mono;
+    double last_progress_mono;
+    uint64_t last_progress_bytes;
+    double max_stall_s;
     uint64_t total_bytes_fetched;
     uint64_t total_bytes_served;
     uint64_t hits;
     uint64_t misses;
+    uint64_t hedged_count;
+    uint64_t hedged_wins;
 };
 
 static PrefetchSlot* pf_find_slot_locked(PrefetchState* pf, uint64_t blk) {
@@ -843,7 +866,7 @@ static PrefetchSlot* pf_pick_evict_slot_locked(PrefetchState* pf, bool is_demand
     PrefetchSlot* p1_unmapped = NULL;
     for (int i = 0; i < pf->n_slots; ++i) {
         PrefetchSlot* s = &pf->slots[i];
-        if (s->readers == 0 && (s->state == SLOT_EMPTY || s->state == SLOT_FAILED)) {
+        if (!s->primary_busy && s->readers == 0 && (s->state == SLOT_EMPTY || s->state == SLOT_FAILED)) {
             if (s->buf) {
                 p1_mapped = s;
                 break;
@@ -854,11 +877,11 @@ static PrefetchSlot* pf_pick_evict_slot_locked(PrefetchState* pf, bool is_demand
     if (p1_mapped) return p1_mapped;
     if (p1_unmapped) return p1_unmapped;
 
-    // Priority 2: READY && readers == 0 && fully consumed (pick lowest blk / oldest use).
+    // Priority 2: READY && !primary_busy && readers == 0 && fully consumed (pick lowest blk / oldest use).
     PrefetchSlot* p2 = NULL;
     for (int i = 0; i < pf->n_slots; ++i) {
         PrefetchSlot* s = &pf->slots[i];
-        if (s->state == SLOT_READY && s->readers == 0 && s->consumed >= s->len) {
+        if (!s->primary_busy && s->state == SLOT_READY && s->readers == 0 && s->consumed >= s->len) {
             if (!p2 || s->blk < p2->blk || (s->blk == p2->blk && s->last_use < p2->last_use)) {
                 p2 = s;
             }
@@ -866,23 +889,23 @@ static PrefetchSlot* pf_pick_evict_slot_locked(PrefetchState* pf, bool is_demand
     }
     if (p2) return p2;
 
-    // Priority 3: READY && readers == 0 && behind active reader frontier (handles skipped alignment gaps).
+    // Priority 3: READY && !primary_busy && readers == 0 && behind active reader frontier.
     PrefetchSlot* p3 = NULL;
     for (int i = 0; i < pf->n_slots; ++i) {
         PrefetchSlot* s = &pf->slots[i];
-        if (s->state == SLOT_READY && s->readers == 0 && pf->has_reader && s->blk + 4 < pf->max_reader_blk) {
+        if (!s->primary_busy && s->state == SLOT_READY && s->readers == 0 && pf->has_reader && s->blk + 4 < pf->max_reader_blk) {
             if (!p3 || s->blk < p3->blk) p3 = s;
         }
     }
     if (p3) return p3;
 
-    // Priority 4 (demand misses only): evict READY && readers == 0 furthest from target_blk.
+    // Priority 4 (demand misses only): evict READY && !primary_busy && readers == 0 furthest from target_blk.
     if (!is_demand) return NULL;
     PrefetchSlot* p4 = NULL;
     uint64_t best_dist = 0;
     for (int i = 0; i < pf->n_slots; ++i) {
         PrefetchSlot* s = &pf->slots[i];
-        if (s->state == SLOT_READY && s->readers == 0) {
+        if (!s->primary_busy && s->state == SLOT_READY && s->readers == 0) {
             uint64_t dist = (s->blk > target_blk) ? (s->blk - target_blk) : (target_blk - s->blk);
             if (!p4 || dist > best_dist || (dist == best_dist && s->last_use < p4->last_use)) {
                 p4 = s;
@@ -895,7 +918,7 @@ static PrefetchSlot* pf_pick_evict_slot_locked(PrefetchState* pf, bool is_demand
 
 static void pf_reap_idle_locked(PrefetchState* pf, double now_s, bool force) {
     if (atomic_load_explicit(&pf->workers_paused, memory_order_relaxed) || !pf->has_reader) return;
-    if (pf->loading_cnt > 0 || pf->active_readers > 0 || pf->demand_len > 0) return;
+    if (pf->loading_cnt > 0 || pf->active_hedges > 0 || pf->active_readers > 0 || pf->demand_len > 0) return;
     double idle_s = now_s - pf->last_read_mono;
     bool pass_complete = (pf->last_blk_touched && pf->total_bytes_served >= (pf->reg->len * 3ull) / 4ull)
                          || (pf->total_bytes_served >= (pf->reg->len * 85ull) / 100ull);
@@ -910,6 +933,13 @@ static void pf_reap_idle_locked(PrefetchState* pf, double now_s, bool force) {
             s->buf = NULL;
             freed++;
         }
+        if (s->hedge_win_buf) {
+            munmap(s->hedge_win_buf, pf->chunk_bytes);
+            s->hedge_win_buf = NULL;
+            freed++;
+        }
+        s->hedged = false;
+        s->primary_busy = false;
         s->state = SLOT_EMPTY;
         s->consumed = 0;
         s->len = 0;
@@ -923,13 +953,17 @@ static void pf_reap_idle_locked(PrefetchState* pf, double now_s, bool force) {
     fprintf(
         stderr,
         "[basalt_vfile] prefetch released: %.2f GiB fetched, %.2f GiB served in %.1fs "
-        "(%.0f MB/s, hits=%" PRIu64 ", misses=%" PRIu64 ", freed=%d slots, complete=%d)\n",
+        "(%.0f MB/s, hits=%" PRIu64 ", misses=%" PRIu64 ", hedged=%" PRIu64 "/%" PRIu64
+        ", max_stall=%.0fms, freed=%d slots, complete=%d)\n",
         (double) pf->total_bytes_fetched / 1073741824.0,
         (double) pf->total_bytes_served / 1073741824.0,
         dt,
         (double) pf->total_bytes_fetched / 1e6 / dt,
         pf->hits,
         pf->misses,
+        pf->hedged_wins,
+        pf->hedged_count,
+        pf->max_stall_s * 1000.0,
         freed,
         (int) pass_complete
     );
@@ -1031,13 +1065,22 @@ static void* prefetch_worker_main(void* arg) {
         uint64_t rem = pf->reg->len - blk_rel_off;
         size_t blk_len = (rem < (uint64_t) pf->chunk_bytes) ? (size_t) rem : pf->chunk_bytes;
         uint8_t* buf = slot->buf;
+        uint8_t* stale_win = slot->hedge_win_buf;
+        uint64_t my_gen = ++pf->slot_gen;
         slot->blk = blk;
+        slot->gen = my_gen;
         slot->len = blk_len;
         slot->consumed = 0;
+        slot->hedged = false;
+        slot->hedge_win_buf = NULL;
+        slot->primary_busy = true;
         slot->state = SLOT_LOADING;
         pf->loading_cnt++;
         pthread_mutex_unlock(&pf->mu);
 
+        if (stale_win) {
+            munmap(stale_win, pf->chunk_bytes);
+        }
         bool ok = true;
         if (!buf) {
             void* p = real_mmap(NULL, pf->chunk_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1053,16 +1096,19 @@ static void* prefetch_worker_main(void* arg) {
 
         pthread_mutex_lock(&pf->mu);
         slot->buf = buf;
-        slot->last_use = ++pf->use_seq;
+        slot->primary_busy = false;
         pf->loading_cnt--;
-        if (ok) {
-            slot->state = SLOT_READY;
-            pf->total_bytes_fetched += blk_len;
-        } else {
-            slot->state = SLOT_FAILED;
+        if (slot->state == SLOT_LOADING && slot->gen == my_gen) {
+            slot->last_use = ++pf->use_seq;
+            if (ok) {
+                slot->state = SLOT_READY;
+                pf->total_bytes_fetched += blk_len;
+            } else {
+                slot->state = SLOT_FAILED;
+            }
+            pthread_cond_broadcast(&pf->cv_readers);
         }
-        pthread_cond_broadcast(&pf->cv_readers);
-        if (pf->loading_cnt == 0) {
+        if (pf->loading_cnt == 0 && pf->active_hedges == 0) {
             pthread_cond_broadcast(&pf->cv_workers);
         }
     }
@@ -1180,6 +1226,84 @@ static PrefetchState* prefetch_ensure_started(Region* reg, size_t req_len) {
     return pf;
 }
 
+typedef struct {
+    PrefetchState* pf;
+    PrefetchSlot* slot;
+    uint64_t blk;
+    uint64_t gen;
+    uint64_t blk_rel_off;
+    size_t blk_len;
+    uint8_t* buf;
+} HedgeCtx;
+
+static void* hedge_worker_main(void* arg) {
+    HedgeCtx* ctx = (HedgeCtx*) arg;
+    PrefetchState* pf = ctx->pf;
+    PrefetchSlot* slot = ctx->slot;
+
+    bool ok = http_fetch_single(pf->reg, pf->reg->off + ctx->blk_rel_off, ctx->buf, ctx->blk_len);
+    uint8_t* discard = ctx->buf;
+
+    pthread_mutex_lock(&pf->mu);
+    if (ok && slot->state == SLOT_LOADING && slot->blk == ctx->blk && slot->gen == ctx->gen) {
+        slot->hedge_win_buf = ctx->buf;
+        slot->last_use = ++pf->use_seq;
+        slot->state = SLOT_READY;
+        pf->total_bytes_fetched += ctx->blk_len;
+        pf->hedged_wins++;
+        discard = NULL;
+        pthread_cond_broadcast(&pf->cv_readers);
+    }
+    pf->active_hedges--;
+    if (pf->loading_cnt == 0 && pf->active_hedges == 0) {
+        pthread_cond_broadcast(&pf->cv_workers);
+    }
+    pthread_mutex_unlock(&pf->mu);
+
+    if (discard) {
+        munmap(discard, pf->chunk_bytes);
+    }
+    free(ctx);
+    return NULL;
+}
+
+static bool pf_maybe_launch_hedge_locked(PrefetchState* pf, PrefetchSlot* slot, uint64_t blk, uint64_t blk_rel_off, size_t blk_len) {
+    if (g_hedge_after_s <= 0.0 || slot->hedged || slot->gen == 0 || pf->active_hedges >= 4) {
+        return false;
+    }
+    void* p = real_mmap(NULL, pf->chunk_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        return false;
+    }
+    HedgeCtx* ctx = (HedgeCtx*) malloc(sizeof(HedgeCtx));
+    if (!ctx) {
+        munmap(p, pf->chunk_bytes);
+        return false;
+    }
+    ctx->pf = pf;
+    ctx->slot = slot;
+    ctx->blk = blk;
+    ctx->gen = slot->gen;
+    ctx->blk_rel_off = blk_rel_off;
+    ctx->blk_len = blk_len;
+    ctx->buf = (uint8_t*) p;
+
+    slot->hedged = true;
+    pf->active_hedges++;
+    pf->hedged_count++;
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, hedge_worker_main, ctx) != 0) {
+        slot->hedged = false;
+        pf->active_hedges--;
+        pf->hedged_count--;
+        munmap(p, pf->chunk_bytes);
+        free(ctx);
+        return false;
+    }
+    pthread_detach(tid);
+    return true;
+}
+
 static bool prefetch_read_region(PrefetchState* pf, uint64_t abs_off, uint8_t* dst, size_t len) {
     uint64_t cur_rel = abs_off - pf->reg->off;
     size_t rem = len;
@@ -1195,6 +1319,7 @@ static bool prefetch_read_region(PrefetchState* pf, uint64_t abs_off, uint8_t* d
         if (copy_n > rem) copy_n = rem;
 
         bool waited = false;
+        double wait_start = 0.0;
         pthread_mutex_lock(&pf->mu);
         double now_s = vfile_now_mono();
         pf->last_read_mono = now_s;
@@ -1202,6 +1327,8 @@ static bool prefetch_read_region(PrefetchState* pf, uint64_t abs_off, uint8_t* d
         if (!pf->has_reader) {
             pf->has_reader = true;
             pf->first_read_mono = now_s;
+            pf->last_progress_mono = now_s;
+            pf->last_progress_bytes = pf->total_bytes_fetched;
             pf->max_reader_blk = blk;
             pf->next_spec_blk = blk;
             wake_workers = true;
@@ -1218,6 +1345,8 @@ static bool prefetch_read_region(PrefetchState* pf, uint64_t abs_off, uint8_t* d
         if (atomic_load_explicit(&pf->workers_paused, memory_order_relaxed)) {
             atomic_store_explicit(&pf->workers_paused, false, memory_order_release);
             pf->first_read_mono = now_s;
+            pf->last_progress_mono = now_s;
+            pf->last_progress_bytes = pf->total_bytes_fetched;
             pf->next_spec_blk = blk;
             pf->max_reader_blk = blk;
             pf->last_blk_touched = false;
@@ -1240,12 +1369,41 @@ static bool prefetch_read_region(PrefetchState* pf, uint64_t abs_off, uint8_t* d
                 slot->readers++;
                 pf->active_readers++;
                 slot->last_use = ++pf->use_seq;
-                if (waited) pf->misses++;
-                else pf->hits++;
+                if (waited) {
+                    pf->misses++;
+                    double stall_s = vfile_now_mono() - wait_start;
+                    if (stall_s > pf->max_stall_s) pf->max_stall_s = stall_s;
+                } else {
+                    pf->hits++;
+                }
                 break;
             }
             if (slot && slot->state == SLOT_LOADING) {
-                waited = true;
+                if (!waited) {
+                    waited = true;
+                    wait_start = vfile_now_mono();
+                }
+                double waited_s = vfile_now_mono() - wait_start;
+                if (g_hedge_after_s > 0.0 && !slot->hedged && waited_s >= g_hedge_after_s) {
+                    pf_maybe_launch_hedge_locked(pf, slot, blk, blk_rel_off, blk_len);
+                    pthread_cond_wait(&pf->cv_readers, &pf->mu);
+                    continue;
+                }
+                if (g_hedge_after_s > 0.0 && !slot->hedged) {
+                    double left_s = g_hedge_after_s - waited_s;
+                    if (left_s > 0.5) left_s = 0.5;
+                    struct timespec ts;
+                    clock_gettime(CLOCK_REALTIME, &ts);
+                    long add_ns = (long) (left_s * 1e9);
+                    ts.tv_sec += add_ns / 1000000000L;
+                    ts.tv_nsec += add_ns % 1000000000L;
+                    if (ts.tv_nsec >= 1000000000L) {
+                        ts.tv_sec += 1;
+                        ts.tv_nsec -= 1000000000L;
+                    }
+                    pthread_cond_timedwait(&pf->cv_readers, &pf->mu, &ts);
+                    continue;
+                }
                 pthread_cond_wait(&pf->cv_readers, &pf->mu);
                 continue;
             }
@@ -1255,11 +1413,14 @@ static bool prefetch_read_region(PrefetchState* pf, uint64_t abs_off, uint8_t* d
                     errno = EIO;
                     return false;
                 }
-                if (slot->readers == 0) {
+                if (!slot->primary_busy && slot->readers == 0) {
                     slot->state = SLOT_EMPTY;
                 }
             }
-            waited = true;
+            if (!waited) {
+                waited = true;
+                wait_start = vfile_now_mono();
+            }
             if (!pf_demand_push_locked(pf, blk)) {
                 pthread_mutex_unlock(&pf->mu);
                 errno = ENOMEM;
@@ -1268,7 +1429,7 @@ static bool prefetch_read_region(PrefetchState* pf, uint64_t abs_off, uint8_t* d
             pthread_cond_broadcast(&pf->cv_workers);
             pthread_cond_wait(&pf->cv_readers, &pf->mu);
         }
-        const uint8_t* src = slot->buf + in_blk;
+        const uint8_t* src = (slot->hedge_win_buf ? slot->hedge_win_buf : slot->buf) + in_blk;
         pthread_mutex_unlock(&pf->mu);
 
         memcpy(out, src, copy_n);
@@ -1279,7 +1440,27 @@ static bool prefetch_read_region(PrefetchState* pf, uint64_t abs_off, uint8_t* d
         slot->consumed += copy_n;
         if (slot->consumed > slot->len) slot->consumed = slot->len;
         pf->total_bytes_served += copy_n;
-        pf->last_read_mono = vfile_now_mono();
+        double done_s = vfile_now_mono();
+        pf->last_read_mono = done_s;
+        if (done_s - pf->last_progress_mono >= 10.0) {
+            double dt = done_s - pf->last_progress_mono;
+            uint64_t db = pf->total_bytes_fetched - pf->last_progress_bytes;
+            fprintf(
+                stderr,
+                "[basalt_vfile] prefetch progress: %.2f/%.2f GiB (%.0f MB/s, hits=%" PRIu64
+                ", misses=%" PRIu64 ", hedged=%" PRIu64 "/%" PRIu64 ", max_stall=%.0fms)\n",
+                (double) pf->total_bytes_served / 1073741824.0,
+                (double) pf->reg->len / 1073741824.0,
+                (double) db / 1e6 / (dt > 1e-3 ? dt : 1e-3),
+                pf->hits,
+                pf->misses,
+                pf->hedged_wins,
+                pf->hedged_count,
+                pf->max_stall_s * 1000.0
+            );
+            pf->last_progress_mono = done_s;
+            pf->last_progress_bytes = pf->total_bytes_fetched;
+        }
         if (blk == pf->total_blks - 1) {
             pf->last_blk_touched = true;
         }
