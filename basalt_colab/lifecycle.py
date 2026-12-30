@@ -140,12 +140,12 @@ def alloc_retry_delay(
 STEPS = (
     ("stage0", r"stage0: ", "fast local NVMe scratch detected"),
     ("plan", r"storage plan mode=", "storage layout planned"),
-    ("patch", r"abliteration edit fetched", "abliteration edit downloaded (43 KB)"),
+    ("patch", r"abliteration edit fetched", "abliteration edit downloaded"),
     ("engram_tail", r"engram tail done", "Engram SSD tail downloaded (parallel)"),
     ("model", r"backbone fetched \([^)]+\)", "model backbone downloaded"),
-    ("flash_stage", r"flash staged \(", "Mistral 5 Flash staged (zero-patch vfile)"),
+    ("flash_stage", r"flash staged \(", "Mistral 5 Flash staged (vfile/NVMe)"),
     ("build", r"basalt built", "Basalt built / ready"),
-    ("abliterate", r"abliteration applied", "abliteration baked into weights"),
+    ("abliterate", r"abliteration (?:applied|already applied)", "abliteration baked into weights"),
     ("wave1", r"wave fetch wave1 done", "Wave 1 VRAM experts streamed"),
     ("loaded", r"weights loaded", "model loaded onto GPU + RAM"),
     ("pinned", r"pin: ", "backbone storage punched & reclaimed"),
@@ -544,9 +544,16 @@ class Manager:
             return self.alloc_note or "allocating a G4 GPU"
         if "uploaded" not in done:
             return "uploading the boot files"
-        todo = [w for k, w in (("model", "downloading the model"), ("build", "preparing Basalt")) if k not in done]
-        rest = [w for k, w in LATER if k not in done]
-        todo = [] if len(rest) < len(LATER) else todo
+        is_m5 = self.cfg.basalt.is_mistral5 or ("flash_stage" in done)
+        model_done = ("model" in done) or ("flash_stage" in done)
+        todo: list[str] = []
+        if not model_done:
+            todo.append("staging Mistral 5 Flash" if is_m5 else "downloading the model")
+        if "build" not in done:
+            todo.append("preparing Basalt")
+        later = [item for item in LATER if not (is_m5 and item[0] == "engram")]
+        rest = [w for k, w in later if k not in done]
+        todo = [] if len(rest) < len(later) else todo
         return " and ".join(todo) if todo else rest[0] if rest else "opening the endpoint"
 
     def _start(self, new: bool) -> bool:
@@ -1228,9 +1235,12 @@ class Manager:
                 "stage": self.activity() if self.state is VmState.STARTING else "",
                 "steps": steps_view,
                 "session": self.cfg.colab.session,
+                "model_family": self.cfg.basalt.model,
                 "model": self.cfg.basalt.effective_model_alias,
                 "quant": self.cfg.basalt.quant,
                 "max_context": self.cfg.basalt.max_context,
+                "kv": self.cfg.basalt.kv,
+                "kv_resident": self.cfg.basalt.effective_kv_resident,
                 "vision": self.cfg.basalt.vision,
                 "max_running": self.cfg.basalt.max_running,
                 "routing_mode": self.cfg.basalt.routing_mode,

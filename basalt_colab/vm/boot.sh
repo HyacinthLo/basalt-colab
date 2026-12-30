@@ -1,19 +1,15 @@
 #!/bin/bash
-# Cold start on Colab G4 using Basalt v0.10.0 (DeepSeek-V4.1-Flash):
+# Cold start on Colab G4 using Basalt v0.12.0 (DeepSeek-V4.1-Flash & Mistral 5 Flash):
 #   0. Stage 0: probe for fast local NVMe scratch (>600 MiB/s synced write, >=120 GiB free); fallback /content
-#   1. Inspect 64 KiB .basalt header (+ meta for hybrid) -> auto-plan storage tier:
-#        - ram+ram     (UD-IQ1_M):   100% RAM backbone + 100% RAM Engram
-#        - ram+hybrid  (UD-IQ2_XXS): RAM backbone + lazy multi-window RAM (~83-86 GiB) + sparse SSD tail (~17-20 GiB, parallel at t=2s)
-#   2. Parallel: fetch/build patched Basalt + fetch sparse backbone + fetch 43 KB abliteration edit
-#                (+ parallel sparse SSD Engram tail download when PARALLEL_TAIL=1)
-#   3. In-place abliteration via standalone abliterate (~1.5-3s, 80/80 tensors on 1214 or 62/62 on 1017, tunable UNCENSOR_SCALE)
-#   4. Start basalt serve + POST /v1/load (awaits v0.7.0+ async registration; punch-on-read; hybrid allocates 4 GiB RowCache & defers Engram open)
-#   5. Finalize RAM Engram windows from real post-/load MemAvailable (--finalize-engram) & join SSD tail
-#   6. Warmup (triggers lazy multi-window mmap) + open gate.py on :18080 + arm VM-side hard-cap backstop
+#   1. DeepSeek-V4.1-Flash: inspect 64 KiB .basalt header -> plan ram+ram / ram+hybrid, parallel fetch/build/abliteration,
+#      punch-on-read /v1/load, finalize RAM Engram windows, warmup, gate.py
+#   2. Mistral 5 Flash: adaptive nvme-direct / ld_preload vfile staging (~21.2 GiB local cache + HTTPS Range experts)
+#      in parallel with unified Basalt build + abliteration edit fetch, in-place MXFP8+BF16 abliteration on GGUF target,
+#      Basalt serve with default Host RAM KV (--kv-resident host), /v1/load, warmup, gate.py
 set -uo pipefail
 : "${CTX:?}"
 export PORT=18081 UNCENSOR=${UNCENSOR:-1} UNCENSOR_SCALE=${UNCENSOR_SCALE:-1.0} WORKERS=${WORKERS:-64}
-export MAX_RUNNING=${MAX_RUNNING:-0} KV_TYPE=${KV_TYPE:-fp8} VISION_MODE=${VISION_MODE:-dynamic}
+export MAX_RUNNING=${MAX_RUNNING:-0} KV_TYPE=${KV_TYPE:-fp8} KV_RESIDENT=${KV_RESIDENT:-auto} VISION_MODE=${VISION_MODE:-dynamic}
 export SPEC_MAX=${SPEC_MAX:-6} DRAFT_EXPERTS=${DRAFT_EXPERTS:-32}
 export VRAM_RESERVE=${VRAM_RESERVE:-450} RAM_BUDGET=${RAM_BUDGET:-0}
 export ROUTING_MODE=${ROUTING_MODE:-exact} POOL_WORKERS=${POOL_WORKERS:-0} ENGRAM_CACHE_MIB=${ENGRAM_CACHE_MIB:-4096}
@@ -47,10 +43,10 @@ packs = m.get("packs") or {}
 pack_info = packs.get(q) or {}
 if ms:
     pack_url = ms.get("pack_url", "")
-    ablit_url = ""
-    ablit_sha = ""
-    prebuilt_url = ms.get("prebuilt_url", "")
-    prebuilt_sha = ms.get("prebuilt_sha256", "")
+    ablit_url = os.environ.get("ABLIT_URL") or ms.get("abliteration_url", "")
+    ablit_sha = os.environ.get("ABLIT_SHA") or ms.get("abliteration_sha256", "")
+    prebuilt_url = ms["prebuilt_url"] if "prebuilt_url" in ms else m.get("prebuilt_url", "")
+    prebuilt_sha = ms["prebuilt_sha256"] if "prebuilt_sha256" in ms else m.get("prebuilt_sha256", "")
 else:
     pack_url = pack_info.get("url") or (m.get("pack_url", "") if q in ("ud-iq1_m", "iq1_m") else "")
     ablit_url = os.environ.get("ABLIT_URL") or pack_info.get("abliteration_url") or ""
@@ -83,7 +79,7 @@ if [ -z "$MODEL_URL" ]; then
   exit 1
 fi
 
-st "boot start engine=basalt family=$MODEL_FAMILY quant=$MODEL_QUANT model=$MODEL_ALIAS ref=${BASALT_REF:-pinned} ctx=$CTX max_running=$MAX_RUNNING kv=$KV_TYPE vision=$VISION_MODE route=$ROUTING_MODE vram_res=$VRAM_RESERVE uncensored=$UNCENSOR scale=$UNCENSOR_SCALE"
+st "boot start engine=basalt family=$MODEL_FAMILY quant=$MODEL_QUANT model=$MODEL_ALIAS ref=${BASALT_REF:-pinned} ctx=$CTX max_running=$MAX_RUNNING kv=$KV_TYPE kv_resident=$KV_RESIDENT vision=$VISION_MODE route=$ROUTING_MODE vram_res=$VRAM_RESERVE uncensored=$UNCENSOR scale=$UNCENSOR_SCALE"
 
 # Stage 0: Probe for fast local NVMe scratch mount (>600 MiB/s synced write, >=120 GiB free); fallback to /content
 SSD_DIR=/content
@@ -139,12 +135,78 @@ fi
 export SSD_DIR
 export CONV_CACHE_DIR="${CONV_CACHE_DIR:-$SSD_DIR/conv_cache}"
 
-# Experimental zero-patch Mistral 5 Flash 422B path (adaptive NVMe / LD_PRELOAD vfile staging)
+# Mainline Mistral 5 Flash 422B path (adaptive NVMe / LD_PRELOAD vfile staging + in-place abliteration + Host RAM KV)
 if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
   STAGE_WORK="$SSD_DIR/stage_flash"
   mkdir -p "$STAGE_WORK"
+  ABLIT_MARKER="$STAGE_WORK/.abliterated"
+  ABLIT_INPROG="$STAGE_WORK/.abliterating"
+  SKIP_STAGE_SHA=0
+  NEED_ABLIT=0
+  if [ "$UNCENSOR" = 1 ] && [ -n "${ABLIT_URL:-}" ]; then
+    NEED_ABLIT=1
+  fi
+  # Reconcile prior in-place abliteration state on warm re-runs (never double-abliterate or reuse dirty weights)
+  eval "$(python3 - "$ABLIT_INPROG" "$ABLIT_MARKER" "$NEED_ABLIT" "$UNCENSOR_SCALE" "$ABLIT_SHA" "$MODEL_URL" <<'EOF'
+import json, os, shlex, sys
+inprog_p, marker_p, need_s, scale_s, sha_s, url_s = sys.argv[1:7]
+need = need_s == "1"
+skip_sha = 0
+still_need = 1 if need else 0
+
+def unlink_quiet(p):
+    if p and os.path.exists(p):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+if os.path.exists(inprog_p):
+    try:
+        dirty = open(inprog_p, encoding="utf-8").read().strip()
+    except OSError:
+        dirty = ""
+    unlink_quiet(dirty)
+    unlink_quiet(inprog_p)
+    unlink_quiet(marker_p)
+
+if os.path.exists(marker_p):
+    try:
+        rec = json.loads(open(marker_p, encoding="utf-8").read())
+    except Exception:
+        rec = {}
+    target = str(rec.get("target") or "")
+    same = (
+        need
+        and target
+        and os.path.isfile(target)
+        and str(rec.get("scale", "")) == scale_s
+        and str(rec.get("ablit_sha", "")) == sha_s
+        and str(rec.get("model_url", "")) == url_s
+    )
+    if same:
+        skip_sha = 1
+        still_need = 0
+    else:
+        unlink_quiet(target)
+        unlink_quiet(marker_p)
+
+print(f"SKIP_STAGE_SHA={skip_sha}")
+print(f"NEED_ABLIT={still_need}")
+EOF
+  )"
+
   { bash $V/build.sh > $R/basalt_build.log 2>&1 && st "basalt built" || st "basalt build FAILED ($(tail -1 $R/build.txt 2>/dev/null))"; } &
   PID_BUILD=$!
+  PID_ABLIT=""
+  if [ "$NEED_ABLIT" = 1 ]; then
+    { curl -sfL --retry 5 ${HF_HDR:+-H @$HF_HDR} -o /content/patch/abliteration-edit.npz "$ABLIT_URL" \
+      && { [ -z "$ABLIT_SHA" ] || sha256sum /content/patch/abliteration-edit.npz | grep -q "^$ABLIT_SHA"; } \
+      && st "abliteration edit fetched" || st "abliteration edit FAILED"; } &
+    PID_ABLIT=$!
+  fi
+  STAGE_SHA_ARGS=()
+  [ "$SKIP_STAGE_SHA" = 1 ] && STAGE_SHA_ARGS=(--skip-sha256)
   { python3 $V/stage_flash.py \
       --url "$MODEL_URL" \
       --work-dir "$STAGE_WORK" \
@@ -153,17 +215,42 @@ if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
       --subconns 4 \
       --conns 16 \
       ${HF_HDR:+--auth-file "$HF_HDR"} \
+      "${STAGE_SHA_ARGS[@]}" \
       --vfile-src "$V/basalt_vfile.c" \
       > $R/fetch.log 2>&1 \
     && st "flash staged ($STAGE_WORK)" || st "flash stage FAILED ($(tail -3 $R/fetch.log 2>/dev/null | tr '\n' ' '))"; } &
   PID_STAGE=$!
-  wait $PID_BUILD $PID_STAGE
+  wait $PID_BUILD $PID_STAGE ${PID_ABLIT:+$PID_ABLIT}
   seen FAILED && { st "mistral5-flash fetch/build FAILED, stopping"; exit 1; }
   # shellcheck source=/dev/null
   source "$STAGE_WORK/stage_env.sh"
   export MODEL_PATH="$FLASH_PACK_PATH"
   export FLASH_LD_PRELOAD FLASH_VFILE_CONFIG
-  st "storage plan mode=${FLASH_STAGE_TIER:-ld_preload} family=mistral5-flash ssd_dir=$SSD_DIR"
+  st "storage plan mode=${FLASH_STAGE_TIER:-ld_preload} family=mistral5-flash kv_resident=$KV_RESIDENT ssd_dir=$SSD_DIR"
+
+  if [ "$NEED_ABLIT" = 1 ]; then
+    printf '%s\n' "$FLASH_GGUF_TARGET_PATH" > "$ABLIT_INPROG"
+    if python3 -I $V/abliterate_basalt.py "$FLASH_PACK_PATH" /content/patch/abliteration-edit.npz "$D/abliterate" \
+        --header-file "$FLASH_HEADER_PATH" \
+        --data-file "$FLASH_GGUF_TARGET_PATH" \
+        --data-base-offset "${FLASH_GGUF_BASE_OFFSET:-0}" \
+        --scale "$UNCENSOR_SCALE" > $R/patch.log 2>&1; then
+      python3 - "$ABLIT_MARKER" "$FLASH_GGUF_TARGET_PATH" "$UNCENSOR_SCALE" "$ABLIT_SHA" "$MODEL_URL" "${FLASH_STAGE_TIER:-ld_preload}" <<'EOF'
+import json, sys
+out, target, scale, sha, url, tier = sys.argv[1:7]
+with open(out, "w", encoding="utf-8") as f:
+    json.dump({"target": target, "scale": scale, "ablit_sha": sha, "model_url": url, "tier": tier}, f)
+EOF
+      rm -f "$ABLIT_INPROG"
+      st "abliteration applied (scale=$UNCENSOR_SCALE)"
+    else
+      rm -f "$FLASH_GGUF_TARGET_PATH" "$ABLIT_INPROG" "$ABLIT_MARKER"
+      st "abliteration FAILED ($(tail -1 $R/patch.log 2>/dev/null))"
+      exit 1
+    fi
+  elif [ "$UNCENSOR" = 1 ] && [ "$SKIP_STAGE_SHA" = 1 ]; then
+    st "abliteration already applied (scale=$UNCENSOR_SCALE)"
+  fi
 
   bash $V/serve.sh
   st "server started"

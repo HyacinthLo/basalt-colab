@@ -1,6 +1,6 @@
 # AGENT_START_HERE (`basalt-colab`)
 
-`basalt-colab` is a zero-dependency Python 3.11+ package (`dependencies = []`, Linux/macOS/Windows) that runs uncensored **DeepSeek-V4.1-Flash (`1214 UD-IQ1_M` [default] / `1017 UD-IQ2_XXS` / `1017-ud-iq1_m` / `custom` via `--pack-url`)** on a single Google Colab G4 (RTX PRO 6000 Blackwell 96 GB) via **Basalt v0.8.0**, behind a local OpenAI + Anthropic + Unified Control Console gateway.
+`basalt-colab` is a zero-dependency Python 3.11+ package (`dependencies = []`, Linux/macOS/Windows) that runs uncensored **DeepSeek-V4.1-Flash (`1214 UD-IQ1_M` [default] / `1017 UD-IQ2_XXS` / `1017-ud-iq1_m` / `custom`)** and **Mistral 5 Flash 422B (`mxfp4` [default Host RAM KV + in-place abliteration] / `custom`)** on a single Google Colab G4 (RTX PRO 6000 Blackwell 96 GB) via unified **Basalt v0.12.0**, behind a local OpenAI + Anthropic + Unified Control Console gateway.
 
 ```text
 clients / browser --HTTP--> basalt-colab :18080 (/_console, /_control/*, /v1/*, /)
@@ -14,7 +14,7 @@ clients / browser --HTTP--> basalt-colab :18080 (/_console, /_control/*, /v1/*, 
 | `basalt-colab doctor` | verifies Python 3.11+, OpenSSH, Colab CLI, OAuth balance, Colab MCP, `config.toml`, VM payload & port | no |
 | `basalt-colab setup` | installs Colab CLI, runs Google OAuth, generates keys & `config.toml`, migrates legacy `./state/` | no |
 | `basalt-colab console [--no-open]` | starts local proxy (no GPU) and opens `/_console#key=...` | no |
-| `basalt-colab up [--profile exact\|solo\|balanced] [--quant Q] [--alloc-backend auto\|mcp\|cli] [--wait-gpu [MIN]]` | allocates G4 (MCP-first + `colab` CLI takeover, CLI fallback), boots Basalt (~1.5–2 min, default lossless `exact` routing & `effort=high`), prints endpoints | **yes (~12.35 CU/hr)** |
+| `basalt-colab up [--model deepseek41\|mistral5-flash] [--quant Q] [--kv-resident auto\|host\|0] [--profile exact\|solo\|balanced] [--alloc-backend auto\|mcp\|cli] [--wait-gpu [MIN]]` | allocates G4 (MCP-first + `colab` CLI takeover, CLI fallback), boots unified Basalt `v0.12.0` (~1.5–2 min DS4.1 / ~10–15 min M5F), prints endpoints | **yes (~12.35 CU/hr)** |
 | `basalt-colab restart [up opts]` | stops current G4, reloads `config.toml`, and boots fresh (keeps local proxy running) | **yes (~12.35 CU/hr)** |
 | `basalt-colab status` / `watch` | endpoints, Basalt live telemetry (SSE push in `watch`), CU billing ledger, Colab balance | no |
 | `basalt-colab config [show\|path\|wizard\|get\|set\|profile]` | inspect or edit `config.toml` (hot-reloads `HOT_FIELDS` live via `/_control/reload`) | no |
@@ -34,17 +34,17 @@ clients / browser --HTTP--> basalt-colab :18080 (/_console, /_control/*, /v1/*, 
 ## Package Map
 
 - [`basalt_colab/paths.py`](basalt_colab/paths.py): XDG config/state resolution (`BASALT_COLAB_HOME`), cross-platform OS kernel lock (`serve.lck`), atomic writes, and legacy `state/` migration.
-- [`basalt_colab/manifest.py`](basalt_colab/manifest.py) + [`basalt_colab/vm/manifest.json`](basalt_colab/vm/manifest.json): pinned Basalt tag/commit, prebuilt release archive URL/SHA-256, quant pack catalog, abliteration edit URL/SHA-256, G4 CU/hr rate (`12.35`).
-- [`basalt_colab/config.py`](basalt_colab/config.py): typed `config.toml` (`tomllib` + TOML writer), `BootOverrides`, `HOT_FIELDS` single source of truth, profiles (`exact`, `solo`, opt-in lossy `balanced`), validation, and `config_meta()`.
+- [`basalt_colab/manifest.py`](basalt_colab/manifest.py) + [`basalt_colab/vm/manifest.json`](basalt_colab/vm/manifest.json): pinned unified Basalt `v0.12.0` (`deepseek41,mistral5`) ref/commit, prebuilt release archive URL/SHA-256, quant & model catalog, per-checkpoint/per-model abliteration edit URL/SHA-256, G4 CU/hr rate (`12.35`).
+- [`basalt_colab/config.py`](basalt_colab/config.py): typed `config.toml` (`tomllib` + TOML writer), `BootOverrides` (including `model`, `quant`, `kv_resident`), `HOT_FIELDS` single source of truth, profiles (`exact`, `solo`, opt-in lossy `balanced`), validation, and `config_meta()`.
 - [`basalt_colab/clients.py`](basalt_colab/clients.py): live-synced config & env generator for `dsh`, `claude`, `codex`, `opencode`, and `openai`.
 - [`basalt_colab/usage.py`](basalt_colab/usage.py): append-only `usage.jsonl` CU billing ledger & daily/monthly aggregation.
 - [`basalt_colab/colab.py`](basalt_colab/colab.py) + [`basalt_colab/keyring_shim/basalt_colab_keyring.py`](basalt_colab/keyring_shim/basalt_colab_keyring.py): Colab CLI wrapper, Linux headless `0600` keyring fallback, `vmx()`, `vm_logs()`, SSH builder, lockfile, LF-normalized tarball bundler, redacting logger.
 - [`basalt_colab/mcp.py`](basalt_colab/mcp.py): zero-dependency Colab Remote MCP (`https://colaboratory.googleapis.com/mcp`) JSON-RPC client, cross-env `google-colab-cli` OAuth & `SessionState` handover bridge, GCP quota project auto-discovery/caching, proxy token refresh, and dual teardown verification.
 - [`basalt_colab/lifecycle.py`](basalt_colab/lifecycle.py): `VmState` (`StrEnum`) & `Manager` (MCP-first G4 allocation + native `colab` CLI takeover with automatic `colab new` fallback, idempotent `requestId` on `DEADLINE_EXCEEDED`, single-layer paced retries, orphan-boot cancel, tunnel repair with MCP token refresh, SSE event pub/sub, cached Basalt telemetry, dual-verified watchdog/teardown).
-- [`basalt_colab/proxy.py`](basalt_colab/proxy.py) + [`basalt_colab/console.py`](basalt_colab/console.py) + [`basalt_colab/web/console.html`](basalt_colab/web/console.html): HTTP proxy, CORS, `rewrite_request`, zero-polling `selectors` client-disconnect cancel, SSE `/_control/events`, `/_control/*`, and static Control Console asset.
+- [`basalt_colab/proxy.py`](basalt_colab/proxy.py) + [`basalt_colab/console.py`](basalt_colab/console.py) + [`basalt_colab/web/console.html`](basalt_colab/web/console.html): HTTP proxy, CORS, `rewrite_request`, zero-polling `selectors` client-disconnect cancel, SSE `/_control/events`, `/_control/*`, and static Control Console asset (with model/quant switcher).
 - [`basalt_colab/term.py`](basalt_colab/term.py) + [`basalt_colab/cli.py`](basalt_colab/cli.py): terminal UI helpers and strict `argparse` CLI entrypoint (`basalt-colab` / `python3 -m basalt_colab`).
-- [`basalt_colab/vm/`](basalt_colab/vm/): packaged VM scripts (`boot.sh` with Stage 0 NVMe probe, `build.sh`, `serve.sh`, `patch_basalt.py` with punch-on-read + multi-window lazy Engram + `RowCache` filter + `INFLIGHT=256`, `basalt_jobs.py`, `abliterate_basalt.py`, `abliterate.c`, `pfetch.py`, `gate.py`).
-- [`docs/`](docs/): English user & engineering docs ([`guide.md`](docs/guide.md) for console/clients/config/troubleshooting, [`architecture.md`](docs/architecture.md) for storage tiers, Engram optimization, Basalt patches & dev verification).
+- [`basalt_colab/vm/`](basalt_colab/vm/): packaged VM scripts (`boot.sh` with Stage 0 NVMe probe + DS4.1 & Mistral 5 Flash pipelines, `build.sh`, `serve.sh` with `--kv-resident host`, `patch_basalt.py` adapted for `v0.12.0`, `basalt_jobs.py`, `stage_flash.py` + `basalt_vfile.c`, `abliterate_basalt.py`, `abliterate.c` with `Q8_0`/`Q5_K`/`Q6_K`/`BF16`/`MXFP8`, `pfetch.py`, `gate.py`).
+- [`docs/`](docs/): English user & engineering docs ([`guide.md`](docs/guide.md) for console/clients/config/troubleshooting, [`architecture.md`](docs/architecture.md) for storage tiers, Mistral 5 Flash staging/abliteration, Basalt `v0.12.0` patches & dev verification).
 
 ## Upstream Version Governance
 

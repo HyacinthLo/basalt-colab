@@ -1,7 +1,7 @@
 #!/bin/bash
-# Starts basalt serve detached on $PORT (18081) with native Basalt v0.10.0 v2 schema:
+# Starts basalt serve detached on $PORT (18081) with native Basalt v0.12.0 v2 schema:
 #   - native shared KV pool (max-running defaults to 1 in v0.7.2+; set 2..64 for concurrent slots; CTX up to 1,048,576)
-#   - elastic FP8/FP16 KV, Dynamic Vision, 32 GiB Disk Conversation Cache, optional sampling defaults
+#   - elastic FP8/FP16/INT8 KV, default Host RAM KV on Mistral 5 Flash, Dynamic Vision, 32 GiB Disk Conversation Cache
 set -uo pipefail
 S=/content/src/basalt
 R=/content/res
@@ -12,6 +12,7 @@ export PORT=${PORT:-18081}
 export CTX=${CTX:-262144}
 export MAX_RUNNING=${MAX_RUNNING:-0}
 export KV_TYPE=${KV_TYPE:-fp8}
+export KV_RESIDENT=${KV_RESIDENT:-auto}
 export VISION_MODE=${VISION_MODE:-dynamic}
 export SPEC_MAX=${SPEC_MAX:-6}
 export DRAFT_EXPERTS=${DRAFT_EXPERTS:-32}
@@ -37,6 +38,7 @@ is_m5 = fam == "mistral5-flash"
 ar = os.environ["ANSWER_ROOM"]
 spec = int(os.environ["SPEC_MAX"])
 max_running = int(os.environ.get("MAX_RUNNING", "0"))
+kvr = os.environ.get("KV_RESIDENT", "auto").strip().lower()
 model = {
     "model": os.environ["MODEL_PATH"],
     "alias": os.environ["MODEL_ALIAS"],
@@ -48,7 +50,10 @@ model = {
     "answer-room": int(ar) if ar.isdigit() else ar,
     "idle-unload": 0,
 }
-if not is_m5:
+if is_m5:
+    if kvr in ("", "auto", "host", "ram"):
+        model["kv-resident"] = "host"
+else:
     model["draft-experts"] = int(os.environ["DRAFT_EXPERTS"]) if spec > 0 else 0
 if max_running > 0:
     model["max-running"] = max_running

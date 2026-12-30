@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Surgical Colab G4 patches for jesdga95/basalt v0.10.0 (BASALT_COLAB_PATCH).
+"""Surgical Colab G4 patches for Basalt v0.12.0+ (BASALT_COLAB_PATCH).
+
+Applies cleanly to both upstream jesdga95/basalt v0.12.0 and the unified
+HyacinthLo/basalt fork/mistral5-flash branch (v0.12.0 + Mistral 5 Flash 422B).
+All patches except parallel cudaHostRegister are inert unless gated by their
+BASALT_* environment variables, so a single `-DBASALT_MODELS=deepseek41,mistral5`
+binary serves both DeepSeek-V4.1-Flash and Mistral 5 Flash cleanly.
 
 Note: Basalt v0.6.0 upstreamed O_DIRECT->EINVAL tmpfs fallback (#835) and alloc_ram
-MADV_HUGEPAGE (#834). Remaining patches enable zero-SSD-expert ~95s boot and
+MADV_HUGEPAGE (#834). Remaining patches enable zero-SSD-expert ~90s boot and
 multi-window lazy Engram on Colab G4:
   1. src/models/deepseek41/model.cpp (BASALT_COLAB_ENGRAM_ENV):
      BASALT_ENGRAM_FILE separate path at offset 0, BASALT_ENGRAM_CACHE_MIB (0..4096 MiB),
      and BASALT_ENGRAM_INFLIGHT (1..1024, default 256).
-  2. src/platform/direct_file.cpp (BASALT_COLAB_ENGRAM_SPLIT):
+  2. src/platform/direct_file_posix.cpp (BASALT_COLAB_ENGRAM_SPLIT):
      Legacy split head+tail file support when BASALT_ENGRAM_TAIL_FILE is set.
   3a. src/core/expert_tier.cpp (BASALT_COLAB_PUNCH_ON_READ):
-     Credits punchable tmpfs backbone blocks (st_blocks*512 minus 2 GiB) into avail.
+     Credits punchable tmpfs backbone blocks (st_blocks*512 minus 2 GiB) into HostMemory
+     in read_usable() and fails fast if experts spill to file while BASALT_PUNCH_FILE is active.
   3b. src/core/loader.cpp (BASALT_COLAB_PUNCH_ON_READ + BASALT_COLAB_WAVE_FETCH):
      Two-wave barriered execution + inward-4K FALLOC_FL_PUNCH_HOLE on BASALT_PUNCH_FILE.
      When BASALT_WAVE_FETCH_CMD + BASALT_EXPERTS_RANGE are opted in (dormant by default),
@@ -63,10 +70,6 @@ def main():
         'BASALT_COLAB_ENGRAM_ENV',
         [
             (
-                '#include <cstdio>',
-                '#include <cstdio>\n#include <cstdlib>',
-            ),
-            (
                 '''    if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
         const EngramInfo& e = pack_.engram;
@@ -76,8 +79,15 @@ def main():
             if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
-        } else if (!engram_->open(e.path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
-            return false;
+        } else {
+            const auto cache_rows = (uint32_t) tiers_.ple_row_cache;
+            bool known = false;
+            const uint64_t budget = platform::ram_budget(&known, /*pinned=*/false);
+            if (known && ngram::PleReader::cache_index_bytes(cache_rows) > budget) {
+                err = "not enough RAM for --ple-row-cache";
+                return false;
+            }
+            if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes)) return false;
         }
     }''',
                 '''    if (pack_.engram.present) {
@@ -93,7 +103,7 @@ def main():
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
         } else {
-            uint64_t cache_rows = 1ull << 20;
+            uint64_t cache_rows = (uint32_t) tiers_.ple_row_cache;
             if (const char* cm = std::getenv("BASALT_ENGRAM_CACHE_MIB"); cm && *cm) {
                 char* endp = nullptr;
                 const long long mib = std::strtoll(cm, &endp, 10);
@@ -103,9 +113,15 @@ def main():
                     } else {
                         const uint64_t clamped_mib = std::min<uint64_t>((uint64_t) mib, 4096ull);
                         const uint64_t rb = std::max<uint32_t>(e.row_bytes, 1u);
-                        cache_rows = std::min<uint64_t>(e.rows, (clamped_mib << 20) / rb) & ~7ull;
+                        cache_rows = std::min<uint64_t>(std::min<uint64_t>(e.rows, UINT32_MAX), (clamped_mib << 20) / rb) & ~7ull;
                     }
                 }
+            }
+            bool known = false;
+            const uint64_t budget = platform::ram_budget(&known, /*pinned=*/false);
+            if (known && cache_rows > 0 && ngram::PleReader::cache_index_bytes((uint32_t) cache_rows) > budget) {
+                err = "not enough RAM for --ple-row-cache";
+                return false;
             }
             uint32_t inflight = 256u;
             if (const char* inf = std::getenv("BASALT_ENGRAM_INFLIGHT"); inf && *inf) {
@@ -121,23 +137,26 @@ def main():
     )
 
     # 2. DirectFile legacy split Engram tail support (BASALT_COLAB_ENGRAM_SPLIT)
-    #    (O_DIRECT -> EINVAL tmpfs fallback is native in Basalt v0.6.0 via #835)
+    #    (O_DIRECT -> EINVAL tmpfs fallback is native in Basalt v0.6.0 via #835;
+    #     POSIX backend moved to src/platform/direct_file_posix.cpp in v0.12.0)
     patch_file(
         src,
-        'src/platform/direct_file.cpp',
+        'src/platform/direct_file_posix.cpp',
         'BASALT_COLAB_ENGRAM_SPLIT',
         [
             (
                 '''struct DirectFile::Impl {
     int fd = -1;
     bool no_buffering = false;
-    uint64_t size = 0;''',
+    bool writable = false;
+    std::atomic<uint64_t> size{0};''',
                 '''struct DirectFile::Impl {
     int fd = -1;
     int fd2 = -1; // BASALT_COLAB_ENGRAM_SPLIT: optional legacy tail file for split Engram
     uint64_t split_bytes = 0;
     bool no_buffering = false;
-    uint64_t size = 0;''',
+    bool writable = false;
+    std::atomic<uint64_t> size{0};''',
             ),
             (
                 '''                const ssize_t got = pread(fd, dst + total, p.length - total, (off_t) (p.offset + total));''',
@@ -175,19 +194,20 @@ def main():
             ),
             (
                 '''    if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
-    impl_->size = (uint64_t) st.st_size;
+    impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
 #if defined(BASALT_HAS_IO_URING)
     if (impl_->uring.init(512)) return true;
 #endif''',
                 '''    if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
-    impl_->size = (uint64_t) st.st_size;
+    uint64_t total_sz = (uint64_t) st.st_size;
     if (impl_->fd2 >= 0) {
         struct stat st2{};
         if (fstat(impl_->fd2, &st2) != 0) { err = "DirectFile: cannot size split tail"; close(); return false; }
-        if (impl_->size % alignment() != 0) { err = "DirectFile: split head size must be page-aligned"; close(); return false; }
-        impl_->split_bytes = impl_->size;
-        impl_->size += (uint64_t) st2.st_size;
+        if (total_sz % alignment() != 0) { err = "DirectFile: split head size must be page-aligned"; close(); return false; }
+        impl_->split_bytes = total_sz;
+        total_sz += (uint64_t) st2.st_size;
     }
+    impl_->size.store(total_sz, std::memory_order_release);
 #if defined(BASALT_HAS_IO_URING)
     if (impl_->fd2 < 0 && impl_->uring.init(512)) return true;
 #endif''',
@@ -196,19 +216,21 @@ def main():
                 '''    if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
     impl_->no_buffering = false;
-    impl_->size = 0;''',
+    impl_->writable = false;
+    impl_->size.store(0, std::memory_order_release);''',
                 '''    if (impl_->fd >= 0) ::close(impl_->fd);
     if (impl_->fd2 >= 0) ::close(impl_->fd2);
     impl_->fd = -1;
     impl_->fd2 = -1;
     impl_->split_bytes = 0;
     impl_->no_buffering = false;
-    impl_->size = 0;''',
+    impl_->writable = false;
+    impl_->size.store(0, std::memory_order_release);''',
             ),
         ],
     )
 
-    # 3a. ExpertTier: credit punchable tmpfs backbone bytes into avail when BASALT_PUNCH_FILE is active,
+    # 3a. ExpertTier: credit punchable tmpfs backbone bytes into HostMemory when BASALT_PUNCH_FILE is active,
     #     and fail fast if any experts spill to file while BASALT_PUNCH_FILE is active (would read punched zeros).
     patch_file(
         src,
@@ -220,28 +242,42 @@ def main():
                 '#include <cstring>\n#ifdef __linux__\n#include <sys/stat.h>\n#endif',
             ),
             (
-                '''    host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
-    uint64_t avail = available();
-    if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {''',
-                '''    host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
-    uint64_t avail = available();
-    // BASALT_COLAB_PUNCH_ON_READ: credit tmpfs backbone blocks that Loader::run will punch before RAM reads
+                '''    auto read_usable = [&] {
+        const bool ok = platform::host_available_memory(hm);
+        free_raw = ok ? hm.pinnable : 0;''',
+                '''    auto read_usable = [&] {
+        const bool ok = platform::host_available_memory(hm);
+        // BASALT_COLAB_PUNCH_ON_READ: credit tmpfs backbone blocks that Loader::run will punch before RAM reads
 #ifdef __linux__
-    uint64_t punch_credit = 0;
-    if (const char* pf = std::getenv("BASALT_PUNCH_FILE"); pf && *pf) {
-        struct stat st{};
-        if (::stat(pf, &st) == 0 && st.st_blocks > 0) {
-            const uint64_t phys = (uint64_t) st.st_blocks * 512ull;
-            constexpr uint64_t kKeepBytes = 2ull << 30;
-            if (phys > kKeepBytes) punch_credit = phys - kKeepBytes;
+        if (ok) {
+            if (const char* pf = std::getenv("BASALT_PUNCH_FILE"); pf && *pf) {
+                struct stat st{};
+                if (::stat(pf, &st) == 0 && st.st_blocks > 0) {
+                    const uint64_t phys = (uint64_t) st.st_blocks * 512ull;
+                    constexpr uint64_t kKeepBytes = 2ull << 30;
+                    if (phys > kKeepBytes) {
+                        const uint64_t credit = phys - kKeepBytes;
+                        const uint64_t total_ram = platform::total_physical_memory();
+                        const uint64_t host_cap = total_ram > host_bytes_ ? total_ram - host_bytes_ : total_ram;
+                        const uint64_t phys_cap = std::min(host_cap, hm.cgroup_limit);
+                        auto add_cap = [&](uint64_t v, uint64_t cap) -> uint64_t {
+                            if (v == ~uint64_t{0}) return v;
+                            const uint64_t sum = (v > ~uint64_t{0} - credit) ? ~uint64_t{0} : v + credit;
+                            return std::min(sum, cap);
+                        };
+                        hm.available = add_cap(hm.available, phys_cap);
+                        hm.pinnable = add_cap(hm.pinnable, phys_cap);
+                        if (hm.host_available > 0) hm.host_available = add_cap(hm.host_available, host_cap);
+                        if (hm.host_pinnable > 0) hm.host_pinnable = add_cap(hm.host_pinnable, host_cap);
+                        if (hm.cgroup_available != ~uint64_t{0}) hm.cgroup_available = add_cap(hm.cgroup_available, hm.cgroup_limit);
+                        if (hm.ancestor_available != ~uint64_t{0}) hm.ancestor_available = add_cap(hm.ancestor_available, hm.ancestor_limit);
+                        if (hm.physical_available > 0) hm.physical_available = add_cap(hm.physical_available, phys_cap);
+                    }
+                }
+            }
         }
-    }
-    const uint64_t phys_cap = std::min(platform::total_physical_memory(), hm.cgroup_limit);
-    if (punch_credit > 0) {
-        avail = std::min(avail + punch_credit, phys_cap > host_bytes_ ? phys_cap - host_bytes_ : avail);
-    }
 #endif
-    if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {''',
+        free_raw = ok ? hm.pinnable : 0;''',
             ),
             (
                 '''    // the CPU side: the file view, the per-layer formats, the pool
@@ -704,7 +740,7 @@ def main():
         }
         const std::string backing = !layout_path.empty() ? ssd_path : open_path;
         if (!backing.empty()) {
-            if (!file.open(backing, err, 0, /*mapped_elsewhere=*/true)) return false;
+            if (!file.open(backing, err, 0, platform::FileCache::BypassOnLinux)) return false;
             const uint64_t fsize = file.size();
             if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
                 err = "PleReader: the table extends past the end of " + backing;
@@ -751,7 +787,7 @@ def main():
         if (lazy_pending || !file.is_open() || keep_us <= 0 || !error.empty() || last_issue_us <= 0 || now - last_issue_us > keep_window_us) return -1;''',
             ),
             (
-                '''    if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
+                '''    if (!impl_->file.open(path, err, 0, platform::FileCache::BypassOnLinux, backing_fd)) return false;
     impl_->row_bytes = row_bytes;
     const uint64_t fsize = impl_->file.size();
     if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
@@ -770,7 +806,7 @@ def main():
         if (layout_env && *layout_env) impl_->layout_path = layout_env;
         impl_->lazy_pending = true;
     } else {
-        if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
+        if (!impl_->file.open(path, err, 0, platform::FileCache::BypassOnLinux, backing_fd)) return false;
         const uint64_t fsize = impl_->file.size();
         if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
             err = "PleReader: the table extends past the end of " + path;
@@ -868,7 +904,7 @@ def main():
         if (m.error.empty()) m.error = "PleReader: row missed RAM windows with no SSD backing";
         m.tickets[id].pending = 0;
         lk.unlock();
-        m.cv_done.notify_all();
+        m.signal_done();
         return Ticket{id};
     }
     // the ticket is known before its reads are planned; it completes once every page it counts is read

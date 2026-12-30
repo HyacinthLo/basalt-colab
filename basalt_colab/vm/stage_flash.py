@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Adaptive 3-tier zero-patch staging for large .basalt packs (e.g. Mistral 5 Flash 227.62 GiB).
+"""Adaptive 3-tier staging for large .basalt packs (e.g. Mistral 5 Flash 227.62 GiB).
 
 Tiers (selected automatically unless --tier overrides):
   1. nvme-direct : If a writable local disk has >= (pack_size + 12 GiB) free, download full .basalt directly.
   2. fuse        : Reserved for optional FUSE3 mount when explicitly built.
   3. ld_preload  : Compile zero-dependency libbasalt_vfile.so (dlopen libcurl.so.4) backed by local head+tail
                    cache (~21.2 GiB) + parallel HTTPS Range streaming for `experts` (0 tmpfs used,
-                   0 Basalt C++ source patches, sparse-VA mmap overlay for GGUF header/tail).
+                   sparse-VA mmap overlay for GGUF header/tail).
 
 Writes <work_dir>/stage_env.sh exporting:
-  FLASH_STAGE_TIER, FLASH_PACK_PATH, FLASH_LD_PRELOAD, FLASH_VFILE_CONFIG
+  FLASH_STAGE_TIER, FLASH_PACK_PATH, FLASH_LD_PRELOAD, FLASH_VFILE_CONFIG,
+  FLASH_HEADER_PATH, FLASH_GGUF_TARGET_PATH, FLASH_GGUF_BASE_OFFSET
 """
 from __future__ import annotations
 
@@ -365,6 +366,9 @@ def main() -> int:
             f"export FLASH_PACK_PATH={shlex.quote(str(pack_path))}\n"
             f"export FLASH_LD_PRELOAD=''\n"
             f"export FLASH_VFILE_CONFIG=''\n"
+            f"export FLASH_HEADER_PATH={shlex.quote(str(pack_path))}\n"
+            f"export FLASH_GGUF_TARGET_PATH={shlex.quote(str(pack_path))}\n"
+            f"export FLASH_GGUF_BASE_OFFSET=0\n"
         )
         env_path.write_text(env_text, encoding="utf-8")
         print(f"[stage] ready (nvme-direct): {pack_path}", flush=True)
@@ -425,6 +429,9 @@ def main() -> int:
         f"export FLASH_PACK_PATH={shlex.quote(str(vpath))}\n"
         f"export FLASH_LD_PRELOAD={shlex.quote(str(so_path))}\n"
         f"export FLASH_VFILE_CONFIG={shlex.quote(str(cfg_path))}\n"
+        f"export FLASH_HEADER_PATH={shlex.quote(str(head_path))}\n"
+        f"export FLASH_GGUF_TARGET_PATH={shlex.quote(str(tail_path))}\n"
+        f"export FLASH_GGUF_BASE_OFFSET={exp_end}\n"
     )
     env_path.write_text(env_text, encoding="utf-8")
     print(f"[stage] ready (ld_preload): {vpath} (local cache {(exp_off + tail_len) / GIB:.2f} GiB, HTTP stream {exp_len / GIB:.2f} GiB)", flush=True)

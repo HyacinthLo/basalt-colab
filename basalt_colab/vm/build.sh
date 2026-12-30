@@ -14,26 +14,16 @@ import json, shlex, sys
 m = json.load(open(sys.argv[1]))
 fam = sys.argv[2].strip().lower()
 ms = (m.get("models") or {}).get(fam) if fam != "deepseek41" else None
-if ms:
-    vals = {
-        "BASALT_REPO": ms.get("basalt_repo") or m.get("basalt_repo", ""),
-        "PIN_TAG": ms.get("basalt_ref", ""),
-        "PIN_COMMIT": ms.get("basalt_commit", ""),
-        "BASALT_MODELS": ms.get("basalt_models") or "mistral5",
-        "ZERO_PATCH": "1" if ms.get("zero_patch") else "0",
-        "MANIFEST_PREBUILT_URL": ms.get("prebuilt_url", ""),
-        "MANIFEST_PREBUILT_SHA": ms.get("prebuilt_sha256", ""),
-    }
-else:
-    vals = {
-        "BASALT_REPO": m.get("basalt_repo", ""),
-        "PIN_TAG": m.get("basalt_tag", ""),
-        "PIN_COMMIT": m.get("basalt_commit", ""),
-        "BASALT_MODELS": "deepseek41",
-        "ZERO_PATCH": "0",
-        "MANIFEST_PREBUILT_URL": m.get("prebuilt_url", ""),
-        "MANIFEST_PREBUILT_SHA": m.get("prebuilt_sha256", ""),
-    }
+ms = ms or {}
+vals = {
+    "BASALT_REPO": ms.get("basalt_repo") or m.get("basalt_repo", ""),
+    "PIN_TAG": ms.get("basalt_ref") or m.get("basalt_ref") or m.get("basalt_tag", ""),
+    "PIN_COMMIT": ms.get("basalt_commit") or m.get("basalt_commit", ""),
+    "BASALT_MODELS": ms.get("basalt_models") or m.get("basalt_models") or "deepseek41,mistral5",
+    "ZERO_PATCH": "1" if ms.get("zero_patch") else "0",
+    "MANIFEST_PREBUILT_URL": ms["prebuilt_url"] if "prebuilt_url" in ms else m.get("prebuilt_url", ""),
+    "MANIFEST_PREBUILT_SHA": ms["prebuilt_sha256"] if "prebuilt_sha256" in ms else m.get("prebuilt_sha256", ""),
+}
 for env_k, val in vals.items():
     print(f"{env_k}={shlex.quote(str(val))}")
 EOF
@@ -207,7 +197,7 @@ if [ -s "$MISSING_REQ" ]; then
   fi
 fi
 
-if [ "$ZERO_PATCH" != "1" ] && [ ! -x "$D/abliterate" ] && [ -f "$V/abliterate.c" ]; then
+if [ -f "$V/abliterate.c" ] && { [ ! -x "$D/abliterate" ] || { command -v gcc >/dev/null 2>&1 && [ "$V/abliterate.c" -nt "$D/abliterate" ]; }; }; then
   gcc -O3 -fopenmp -DABLITERATE_STANDALONE "$V/abliterate.c" -lm -o "$D/abliterate" \
     >> $R/build.txt 2>&1 || { st "standalone abliterate build FAILED"; exit 1; }
 fi

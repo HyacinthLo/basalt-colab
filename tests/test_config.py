@@ -34,7 +34,8 @@ class ConfigAndUnitTests(unittest.TestCase):
 
     def test_manifest_and_vm_files_in_sync(self) -> None:
         m = manifest.load_manifest(self.p.vm_dir)
-        self.assertEqual(m.basalt_tag, "v0.10.0")
+        self.assertEqual(m.basalt_tag, "v0.12.0")
+        self.assertEqual(m.basalt_models, "deepseek41,mistral5")
         self.assertEqual(m.pack_model_id, config.DEFAULT_MODEL_ALIAS)
         self.assertEqual(m.pack_model_id, "DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
         self.assertIsNotNone(m.pack("ud-iq1_m"))
@@ -43,15 +44,18 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertIsNone(m.pack("ud-q2_k_xl"))
         self.assertIn("1214-UD-IQ1_M.basalt", m.pack("ud-iq1_m").url)
         self.assertIn("UD-IQ2_XXS.basalt", m.pack("ud-iq2_xxs").url)
-        # Per-pack abliteration: 1214 uses 1214 edit, 1017 packs use 1017 edit, custom detects 1017 vs 1214
+        # Per-pack and per-model abliteration lookup
         u1214, s1214 = m.abliteration_for("ud-iq1_m")
         u1017_xxs, s1017_xxs = m.abliteration_for("ud-iq2_xxs")
         u1017_iq1, s1017_iq1 = m.abliteration_for("1017-ud-iq1_m")
         u_cust_1017, s_cust_1017 = m.abliteration_for("custom", "https://example.test/DeepSeek-V4.1-Flash-1017-X.basalt")
         u_cust_1214, s_cust_1214 = m.abliteration_for("custom", "https://example.test/DeepSeek-V4.1-Flash-1214-X.basalt")
+        u_m5, s_m5 = m.abliteration_for("mxfp4", model="mistral5-flash")
         self.assertIn("1214-abliterated", u1214)
         self.assertRegex(s1214, r"^[0-9a-f]{64}$")
         self.assertIn("1017-abliterated", u1017_xxs)
+        self.assertIn("NemoChonk-Flash-422B-A24B-Preview-abliterated", u_m5)
+        self.assertEqual(s_m5, "c57797460a8a8229e6cb97138a71fc9e827e0146d67c134e0183dd3a32b9e9a7")
         self.assertEqual((u1017_xxs, s1017_xxs), (u1017_iq1, s1017_iq1))
         self.assertEqual((u_cust_1017, s_cust_1017), (u1017_iq1, s1017_iq1))
         self.assertEqual((u_cust_1214, s_cust_1214), (u1214, s1214))
@@ -298,9 +302,23 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(subprocess.run([sys.executable, "-c", m.group(1), str(cfg_path)], env=env_solo).returncode, 0)
         doc_s = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertNotIn("parallel", doc_s["models"][0])
+        self.assertNotIn("kv-resident", doc_s["models"][0])
         self.assertEqual((doc_s["models"][0]["max-running"], doc_s["engine"]["vram-reserve-mib"]), (1, 400))
         self.assertNotIn("route-prior", doc_s["engine"])
         self.assertNotIn("route-tail-skip", doc_s["engine"])
+
+        # Mistral 5 Flash defaults KV_RESIDENT=auto -> kv-resident="host" (Host RAM KV) and omits draft-experts
+        env_m5_auto = dict(env, MODEL_FAMILY="mistral5-flash", MODEL_ALIAS="Mistral-5-Flash-Preview-MXFP4", SPEC_MAX="4", KV_RESIDENT="auto")
+        self.assertEqual(subprocess.run([sys.executable, "-c", m.group(1), str(cfg_path)], env=env_m5_auto).returncode, 0)
+        doc_m5 = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(doc_m5["models"][0]["kv-resident"], "host")
+        self.assertNotIn("draft-experts", doc_m5["models"][0])
+
+        # Mistral 5 Flash KV_RESIDENT=0 omits kv-resident (VRAM KV)
+        env_m5_vram = dict(env_m5_auto, KV_RESIDENT="0")
+        self.assertEqual(subprocess.run([sys.executable, "-c", m.group(1), str(cfg_path)], env=env_m5_vram).returncode, 0)
+        doc_m5_v = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertNotIn("kv-resident", doc_m5_v["models"][0])
 
         # Synthetic BASALTMF v2 pack + punch_sections + abliterate_basalt
         sys.path.insert(0, str(self.p.vm_dir))
@@ -1136,67 +1154,88 @@ class ConfigAndUnitTests(unittest.TestCase):
         finally:
             sys.path.remove(str(self.p.vm_dir))
 
-    def test_experimental_mistral5_flash_model_support(self) -> None:
+    def test_mistral5_flash_mainline_model_support(self) -> None:
         from unittest import mock
 
-        from basalt_colab import cli, clients, proxy
+        from basalt_colab import cli, clients, console, lifecycle, proxy
 
         m = manifest.load_manifest(self.p.vm_dir)
         m5 = m.model("mistral5-flash")
         self.assertIsNotNone(m5)
         assert m5 is not None
-        self.assertTrue(m5.experimental)
-        self.assertTrue(m5.zero_patch)
-        self.assertEqual(m5.basalt_models, "mistral5")
+        self.assertFalse(m5.experimental)
+        self.assertFalse(m5.zero_patch)
+        self.assertEqual(m5.basalt_models, "deepseek41,mistral5")
+        self.assertEqual(m5.default_kv_resident, "host")
+        self.assertIn("NemoChonk-Flash-422B-A24B-Preview-abliterated", m5.abliteration_url)
+        self.assertRegex(m5.abliteration_sha256, r"^[0-9a-f]{64}$")
         self.assertIn("Mistral-5-Flash-Preview-MXFP4.basalt", m5.pack_url)
 
         # Default config remains deepseek41 / ud-iq1_m untouched
         base = config.Config()
         self.assertEqual(base.basalt.model, "deepseek41")
         self.assertEqual(base.basalt.quant, "ud-iq1_m")
+        self.assertEqual(base.basalt.effective_kv_resident, "0")
         self.assertEqual(base.basalt.effective_model_alias, "DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
 
-        # BootOverrides --model mistral5-flash seamlessly resolves mxfp4, spec=4, vision=dynamic, uncensor=0
+        # BootOverrides --model mistral5-flash resolves mxfp4, spec=4, Host RAM KV, vision=dynamic, uncensor=1
         ov = config.BootOverrides(model="m5f")
         m5_cfg = ov.apply_to(base, manifest=m)
         self.assertEqual(m5_cfg.basalt.model, "mistral5-flash")
         self.assertEqual(m5_cfg.basalt.quant, "mxfp4")
         self.assertEqual(m5_cfg.basalt.effective_spec, 4)
+        self.assertEqual(m5_cfg.basalt.effective_kv_resident, "host")
         self.assertEqual(m5_cfg.basalt.vision, "dynamic")
         self.assertEqual(m5_cfg.basalt.effective_model_alias, "Mistral-5-Flash-Preview-MXFP4")
-        self.assertEqual(m5_cfg.describe_uncensor(), "original")
-        self.assertIn("mistral5-flash (experimental)", m5_cfg.describe_engine())
+        self.assertEqual(m5_cfg.describe_uncensor(), "uncensored")
+        self.assertIn("mistral5-flash ·", m5_cfg.describe_engine())
+        self.assertIn("Host RAM KV", m5_cfg.describe_engine())
+        self.assertNotIn("experimental", m5_cfg.describe_engine().lower())
 
         bv = m5_cfg.boot_vars(manifest=m)
         self.assertEqual(bv["MODEL_FAMILY"], "mistral5-flash")
         self.assertEqual(bv["MODEL_QUANT"], "mxfp4")
         self.assertEqual(bv["MODEL_ALIAS"], "Mistral-5-Flash-Preview-MXFP4")
         self.assertEqual(bv["SPEC_MAX"], "4")
+        self.assertEqual(bv["KV_RESIDENT"], "host")
         self.assertEqual(bv["VISION_MODE"], "dynamic")
-        self.assertEqual(bv["UNCENSOR"], "0")
+        self.assertEqual(bv["UNCENSOR"], "1")
+        self.assertEqual(bv["UNCENSOR_SCALE"], "1")
         self.assertEqual(bv["DRAFT_EXPERTS"], "0")
         self.assertEqual(bv["ENGRAM_CACHE_MIB"], "0")
         self.assertEqual(bv["MODEL_URL"], m5.pack_url)
 
-        # Cross-model quant mismatches fail validation cleanly
+        # Opt-out of Host RAM KV and abliteration via BootOverrides
+        m5_vram_orig = config.BootOverrides(model="mistral5-flash", kv_resident="0", uncensor_scale=0.0).apply_to(base, manifest=m)
+        self.assertEqual(m5_vram_orig.basalt.effective_kv_resident, "0")
+        self.assertIn("VRAM KV", m5_vram_orig.describe_engine())
+        self.assertEqual(m5_vram_orig.describe_uncensor(), "original")
+        bv_vo = m5_vram_orig.boot_vars(manifest=m)
+        self.assertEqual((bv_vo["KV_RESIDENT"], bv_vo["UNCENSOR"], bv_vo["UNCENSOR_SCALE"]), ("0", "0", "0"))
+        self.assertNotEqual(m5_cfg.cold_signature(), m5_vram_orig.cold_signature())
+
+        # Cross-model quant and kv_resident mismatches fail validation cleanly
         with self.assertRaises(config.ConfigError):
             config.BootOverrides(model="mistral5-flash", quant="ud-iq2_xxs").apply_to(base, manifest=m)
         with self.assertRaises(config.ConfigError):
             config.BootOverrides(quant="mxfp4").apply_to(base, manifest=m)
+        with self.assertRaises(config.ConfigError):
+            config.BootOverrides(kv_resident="host").apply_to(base, manifest=m)
 
-        # Round-trip TOML + set_config_value model switching
+        # Round-trip TOML + set_config_value model & kv_resident switching
         sw, key, val = config.set_config_value(base, "model", "mistral5-flash")
         self.assertEqual((key, val, sw.basalt.quant, sw.basalt.spec), ("basalt.model", "mistral5-flash", "mxfp4", 4))
-        reparsed = config.parse_toml(config.dump_toml(sw))
-        self.assertEqual(reparsed.basalt.model, "mistral5-flash")
-        self.assertEqual(reparsed.basalt.quant, "mxfp4")
-        back, _, _ = config.set_config_value(sw, "model", "deepseek41")
-        self.assertEqual((back.basalt.model, back.basalt.quant, back.basalt.spec), ("deepseek41", "ud-iq1_m", 6))
+        sw_host, _, _ = config.set_config_value(sw, "kv_resident", "ram")
+        self.assertEqual(sw_host.basalt.kv_resident, "host")
+        reparsed = config.parse_toml(config.dump_toml(sw_host))
+        self.assertEqual((reparsed.basalt.model, reparsed.basalt.quant, reparsed.basalt.kv_resident), ("mistral5-flash", "mxfp4", "host"))
+        back, _, _ = config.set_config_value(sw_host, "model", "deepseek41")
+        self.assertEqual((back.basalt.model, back.basalt.quant, back.basalt.spec, back.basalt.kv_resident), ("deepseek41", "ud-iq1_m", 6, "auto"))
 
-        # Env override BASALT_COLAB_MODEL switches model + default quant
-        with mock.patch.dict(os.environ, {"BASALT_COLAB_MODEL": "mistral5-flash"}, clear=False):
+        # Env overrides BASALT_COLAB_MODEL & BASALT_COLAB_KV_RESIDENT
+        with mock.patch.dict(os.environ, {"BASALT_COLAB_MODEL": "mistral5-flash", "BASALT_COLAB_KV_RESIDENT": "vram"}, clear=False):
             env_cfg = config.apply_env_overrides(base)
-        self.assertEqual((env_cfg.basalt.model, env_cfg.basalt.quant), ("mistral5-flash", "mxfp4"))
+        self.assertEqual((env_cfg.basalt.model, env_cfg.basalt.quant, env_cfg.basalt.kv_resident), ("mistral5-flash", "mxfp4", "0"))
 
         # Per-model KV format validation: mistral5-flash allows fp8/int8 (rejects fp16); deepseek41 allows fp8/fp16 (rejects int8)
         m5_int8, _, _ = config.set_config_value(sw, "kv", "int8")
@@ -1218,15 +1257,171 @@ class ConfigAndUnitTests(unittest.TestCase):
             rewritten = json.loads(proxy.rewrite_request(raw_req, m5_cfg, "/v1/chat/completions"))
             self.assertEqual(rewritten["reasoning_effort"], expected)
 
-        # Client config names reflect Mistral 5 Flash
+        # Client config names & notes reflect Mistral 5 Flash (no hardcoded DeepSeek-V4.1)
         ep = clients.ClientEndpoint.from_config(m5_cfg, "sk-test", port=18080, paths=self.p)
         oc = clients.opencode_config_dict(ep)
         self.assertIn("Mistral-5-Flash", oc["provider"]["basalt"]["name"])
+        self.assertIn("Mistral-5-Flash", clients.codex_config_toml(ep))
+        oa = clients.client_bundle(ep, "openai")
+        self.assertIn("Mistral-5-Flash-Preview-MXFP4", oa["notes"])
+        self.assertNotIn("DeepSeek", oa["notes"])
 
-        # CLI parser accepts --model on up and restart
-        ns = cli.build_parser().parse_args(["up", "-d", "--model", "mistral5-flash"])
-        self.assertEqual(ns.model, "mistral5-flash")
-        self.assertIn("mistral5-flash", config.config_meta()["models"])
+        # Manager.activity() handles Mistral 5 Flash flash_stage and skips Engram step cleanly
+        mgr = lifecycle.Manager(self.p, m5_cfg, m, usage.UsageLedger(self.p.usage_file), colab.Logger(self.p, echo=False))
+        mgr.steps = [("allocated", 1.0, "G4"), ("uploaded", 2.0, "up")]
+        self.assertEqual(mgr.activity(), "staging Mistral 5 Flash and preparing Basalt")
+        mgr.steps.append(("flash_stage", 3.0, "staged"))
+        mgr.steps.append(("build", 4.0, "built"))
+        self.assertEqual(mgr.activity(), "loading the model onto GPU + RAM")
+        mgr.steps.append(("loaded", 5.0, "loaded"))
+        mgr.steps.append(("pinned", 6.0, "pinned"))
+        self.assertEqual(mgr.activity(), "warming up")
+
+        # CLI parser accepts --model and --kv-resident on up/restart; Console HTML exposes model switcher
+        ns = cli.build_parser().parse_args(["up", "-d", "--model", "mistral5-flash", "--kv-resident", "0"])
+        self.assertEqual((ns.model, ns.kv_resident), ("mistral5-flash", "0"))
+        meta = config.config_meta()
+        self.assertIn("mistral5-flash", meta["models"])
+        self.assertEqual(meta["model_quants"]["mistral5-flash"], list(config.MISTRAL5_QUANTS))
+        self.assertEqual(meta["model_kvs"]["mistral5-flash"], ["fp8", "int8"])
+        self.assertEqual(meta["kv_residents"], list(config.VALID_KV_RESIDENTS))
+        html = console.render_console_html()
+        self.assertIn(b'id="qModel"', html)
+        self.assertIn(b"onQuickModelChange", html)
+
+    def test_mistral5_abliteration_bf16_mxfp8_and_split_vfile(self) -> None:
+        import math
+        import random
+
+        sys.path.insert(0, str(self.p.vm_dir))
+        try:
+            ab = importlib.import_module("abliterate_basalt")
+            # Real 92-sublayer Mistral 5 Flash pattern groups into exactly 52 decoder blocks
+            real_pattern = "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
+            self.assertEqual(len(real_pattern), 92)
+            blocks = ab.parse_mistral5_blocks(real_pattern)
+            self.assertEqual(len(blocks), 52)
+            self.assertEqual(blocks[0], {"mix_sub": 0, "mix_ch": "M", "ffn_sub": 1, "ffn_ch": "-"})
+            self.assertEqual(blocks[2], {"mix_sub": 4, "mix_ch": "M", "ffn_sub": None, "ffn_ch": None})
+            self.assertEqual(blocks[3], {"mix_sub": 5, "mix_ch": "*", "ffn_sub": 5, "ffn_ch": "E"})
+
+            # stage_flash.py exports FLASH_HEADER_PATH / FLASH_GGUF_TARGET_PATH / FLASH_GGUF_BASE_OFFSET
+            stage_src = (self.p.vm_dir / "stage_flash.py").read_text(encoding="utf-8")
+            for var in ("FLASH_HEADER_PATH", "FLASH_GGUF_TARGET_PATH", "FLASH_GGUF_BASE_OFFSET"):
+                self.assertIn(var, stage_src)
+
+            # Synthetic split head.bin + tail.bin (BASALTMF v2) with BF16 (type_id=30) & Basalt block_mxfp8 (type_id=46)
+            def make_npy(arr_bytes: bytes, descr: str, shape: tuple[int, ...]) -> bytes:
+                hdr = f"{{'descr': {descr!r}, 'fortran_order': False, 'shape': {shape!r}, }}".encode("latin1")
+                pad = (16 - (10 + len(hdr) + 1) % 16) % 16
+                hdr = hdr + b" " * pad + b"\n"
+                return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr)) + hdr + arr_bytes
+
+            dim, ne0_mx, ne0_bf = 128, 256, 64
+            rng = random.Random(1337)
+            # Build valid Basalt block_mxfp8 rows: 132 B per 128 elems = d[4] + qs[128]
+            mx_buf = bytearray()
+            for _ in range(dim):
+                for _ in range(ne0_mx // 128):
+                    mx_buf.extend(bytes([120, 120, 120, 120]))
+                    mx_buf.extend(bytes(rng.choice([0, 0x80]) | rng.randint(16, 90) for _ in range(128)))
+            bf_vals = []
+            for _ in range(dim * ne0_bf):
+                u32 = struct.unpack("<I", struct.pack("<f", rng.gauss(0.0, 0.05)))[0]
+                bf_vals.append((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16)
+            bf_buf = struct.pack(f"<{len(bf_vals)}H", *bf_vals)
+
+            exp_off, exp_len = 65536, 1048576
+            gguf_off = exp_off + exp_len
+            t_defs = [
+                ("blk.0.gdp_out", 46, [ne0_mx, dim], bytes(mx_buf)),
+                ("blk.1.ffn_down", 46, [ne0_mx, dim], bytes(mx_buf)),
+                ("blk.2.attn_out", 46, [ne0_mx, dim], bytes(mx_buf)),
+                ("blk.2.shexp_down", 46, [ne0_mx, dim], bytes(mx_buf)),
+                ("blk.2.moe_lat_up", 30, [ne0_bf, dim], bf_buf),
+            ]
+            gguf_buf = bytearray()
+            tensors_meta: dict[str, dict[str, object]] = {}
+            for name, tid, shape, data in t_defs:
+                off = len(gguf_buf)
+                gguf_buf.extend(data)
+                tensors_meta[name] = {"section": "gguf", "offset": off, "bytes": len(data), "type_id": tid, "shape": shape}
+
+            meta = {"gguf_kv": {"mistral5.layer_pattern": "M-*E"}, "tensors": tensors_meta}
+            meta_bytes = json.dumps(meta).encode("utf-8")
+            meta_off = gguf_off + len(gguf_buf)
+            total_size = meta_off + len(meta_bytes)
+
+            hdr = bytearray(65536)
+            struct.pack_into("<8sIIQBB", hdr, 0, b"BASALTMF", 2, 3, total_size, 0, 0)
+            for idx, (sname, soff, sbytes) in enumerate([
+                ("experts", exp_off, exp_len),
+                ("gguf", gguf_off, len(gguf_buf)),
+                ("meta", meta_off, len(meta_bytes)),
+            ]):
+                struct.pack_into("<64sQQ", hdr, 64 + idx * 128, sname.encode().ljust(64, b"\x00"), soff, sbytes)
+
+            head_p = self.tmp / "m5_head.bin"
+            tail_p = self.tmp / "m5_tail.bin"
+            head_p.write_bytes(hdr)
+            tail_p.write_bytes(bytes(gguf_buf) + meta_bytes)
+
+            q_raw = [rng.gauss(0.0, 1.0) for _ in range(dim)]
+            q_norm = math.sqrt(sum(x * x for x in q_raw))
+            q_unit = [x / q_norm for x in q_raw]
+            npz_p = self.tmp / "m5_edit.npz"
+            with zipfile.ZipFile(npz_p, "w") as zf:
+                zf.writestr("Q.npy", make_npy(struct.pack(f"<{dim}f", *q_unit), "<f4", (dim, 1)))
+                zf.writestr("blocks.npy", make_npy(struct.pack("<4q", 0, 0, 1, 1), "<i8", (4,)))
+                kinds_raw = b"".join(s.encode("utf-32-le").ljust(12, b"\x00") for s in ("mix", "ffn", "mix", "ffn"))
+                zf.writestr("kinds.npy", make_npy(kinds_raw, "<U3", (4,)))
+                zf.writestr("scales.npy", make_npy(struct.pack("<4f", 0.77, 1.0, 1.25, 1.86), "<f4", (4,)))
+
+            # Plan builder maps 4 block/kind entries -> 5 tensors with tail-relative offsets
+            _, secs = ab.parse_basalt_header(bytes(hdr))
+            d_dim, _, q1, plan = ab.build_plan_from_meta(
+                str(self.tmp / "virtual.basalt"), secs, meta, str(npz_p),
+                scale_mult=1.0, data_file=str(tail_p), data_base_offset=gguf_off,
+            )
+            self.assertEqual(d_dim, dim)
+            self.assertTrue(all(v == 0.0 for v in q1))
+            self.assertEqual([p[1] for p in plan], [t[0] for t in t_defs])
+            self.assertEqual(plan[0][5], 0)  # physical offset in tail.bin
+
+            # On Linux with gcc, compile standalone abliterate.c and verify end-to-end execution
+            if sys.platform.startswith("linux") and shutil.which("gcc"):
+                ab_bin = self.tmp / "abliterate"
+                rc = subprocess.run(
+                    ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-fopenmp", "-DABLITERATE_STANDALONE",
+                     str(self.p.vm_dir / "abliterate.c"), "-lm", "-o", str(ab_bin)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(rc.returncode, 0, rc.stderr)
+                r = subprocess.run(
+                    [sys.executable, str(self.p.vm_dir / "abliterate_basalt.py"),
+                     str(self.tmp / "virtual.basalt"), str(npz_p), str(ab_bin),
+                     "--header-file", str(head_p), "--data-file", str(tail_p),
+                     "--data-base-offset", str(gguf_off), "--scale", "1.0"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+                self.assertIn("abliterate done: 5 tensors", r.stdout)
+                tail_after = tail_p.read_bytes()
+                # Meta section untouched
+                self.assertEqual(tail_after[len(gguf_buf):], meta_bytes)
+                # Zero NaN E4M3 codes (0x7F/0xFF) and zero invalid UE8M0 scales (0xFF) across all MXFP8 blocks
+                for name, tid, _, _ in t_defs:
+                    if tid != 46:
+                        continue
+                    info = tensors_meta[name]
+                    off_i = int(info["offset"])  # type: ignore[arg-type]
+                    nb_i = int(info["bytes"])  # type: ignore[arg-type]
+                    chunk = tail_after[off_i:off_i + nb_i]
+                    for blk_off in range(0, len(chunk), 132):
+                        self.assertNotIn(0xFF, chunk[blk_off:blk_off + 4])
+                        self.assertFalse(any((b & 0x7F) == 0x7F for b in chunk[blk_off + 4:blk_off + 132]))
+        finally:
+            sys.path.remove(str(self.p.vm_dir))
 
 
 if __name__ == "__main__":

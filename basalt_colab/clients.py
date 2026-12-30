@@ -213,13 +213,14 @@ def claude_settings_dict(ep: ClientEndpoint) -> dict[str, Any]:
 
 
 def codex_config_toml(ep: ClientEndpoint) -> str:
+    display_family = "Mistral-5-Flash-Preview" if "mistral" in ep.model.lower() else "DeepSeek-V4.1-Flash"
     return (
         "# Add to ~/.codex/config.toml (export OPENAI_API_KEY from `basalt-colab env`)\n"
         'model_provider = "basalt-colab"\n'
         f"model = {json.dumps(ep.model)}\n"
         "\n"
         "[model_providers.basalt-colab]\n"
-        'name = "Basalt Colab (DeepSeek-V4.1-Flash)"\n'
+        f'name = "Basalt Colab ({display_family})"\n'
         f"base_url = {json.dumps(ep.openai_base_url)}\n"
         'env_key = "OPENAI_API_KEY"\n'
         'wire_api = "responses"\n'
@@ -340,7 +341,7 @@ def client_bundle(ep: ClientEndpoint, client: str) -> dict[str, Any]:
         "env_sh": format_env_lines(env_pairs, powershell=False),
         "env_ps": format_env_lines(env_pairs, powershell=True),
         "run_hint": 'eval "$(basalt-colab env)"',
-        "notes": "Non-strict model routing is enabled by default, so any model name sent to /v1 routes to the active DeepSeek-V4.1-Flash pack.",
+        "notes": f"Non-strict model routing is enabled by default, so any model name sent to /v1 routes to the active model ({ep.model}).",
     }
 
 

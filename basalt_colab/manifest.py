@@ -35,6 +35,9 @@ class ModelSpec:
     model_alias: str = ""
     default_quant: str = ""
     default_spec: int = 4
+    default_kv_resident: str = ""
+    abliteration_url: str = ""
+    abliteration_sha256: str = ""
     size_gb: int = 0
     estimated_speed_tok_s: float = 0.0
     description: str = ""
@@ -57,6 +60,8 @@ class Manifest:
     packs: dict[str, PackSpec] = field(default_factory=dict)
     models: dict[str, ModelSpec] = field(default_factory=dict)
     colab_cli_supported: tuple[str, ...] = ("0.7.5", "0.7.6", "0.8.0", "0.8.1")
+    basalt_ref: str = ""
+    basalt_models: str = "deepseek41,mistral5"
 
     def pack(self, quant: str) -> PackSpec | None:
         return self.packs.get(quant.strip().lower())
@@ -64,7 +69,12 @@ class Manifest:
     def model(self, name: str) -> ModelSpec | None:
         return self.models.get(name.strip().lower())
 
-    def abliteration_for(self, quant: str, pack_url: str = "") -> tuple[str, str]:
+    def abliteration_for(self, quant: str, pack_url: str = "", model: str = "deepseek41") -> tuple[str, str]:
+        mname = model.strip().lower()
+        if mname and mname != "deepseek41":
+            ms = self.model(mname)
+            if ms and ms.abliteration_url:
+                return ms.abliteration_url, ms.abliteration_sha256
         p = self.pack(quant)
         if p and p.abliteration_url:
             return p.abliteration_url, p.abliteration_sha256
@@ -86,6 +96,13 @@ class Manifest:
 def load_manifest(vm_dir: Path) -> Manifest:
     path = vm_dir / "manifest.json"
     raw = json.loads(path.read_text(encoding="utf-8"))
+    top_repo = str(raw["basalt_repo"])
+    top_tag = str(raw["basalt_tag"])
+    top_ref = str(raw.get("basalt_ref") or top_tag)
+    top_commit = str(raw["basalt_commit"])
+    top_models = str(raw.get("basalt_models") or "deepseek41,mistral5")
+    top_prebuilt_url = str(raw.get("prebuilt_url", ""))
+    top_prebuilt_sha = str(raw.get("prebuilt_sha256", ""))
     packs: dict[str, PackSpec] = {}
     for q, info in (raw.get("packs") or {}).items():
         packs[q.lower()] = PackSpec(
@@ -105,17 +122,20 @@ def load_manifest(vm_dir: Path) -> Manifest:
         models[mname.lower()] = ModelSpec(
             name=mname.lower(),
             experimental=bool(info.get("experimental", False)),
-            basalt_repo=str(info.get("basalt_repo", raw.get("basalt_repo", ""))),
-            basalt_ref=str(info.get("basalt_ref", "")),
-            basalt_commit=str(info.get("basalt_commit", "")),
-            basalt_models=str(info.get("basalt_models", "")),
+            basalt_repo=str(info.get("basalt_repo") or top_repo),
+            basalt_ref=str(info.get("basalt_ref") or top_ref),
+            basalt_commit=str(info.get("basalt_commit") or top_commit),
+            basalt_models=str(info.get("basalt_models") or top_models),
             zero_patch=bool(info.get("zero_patch", False)),
-            prebuilt_url=str(info.get("prebuilt_url", "")),
-            prebuilt_sha256=str(info.get("prebuilt_sha256", "")),
+            prebuilt_url=str(info["prebuilt_url"]) if "prebuilt_url" in info else top_prebuilt_url,
+            prebuilt_sha256=str(info["prebuilt_sha256"]) if "prebuilt_sha256" in info else top_prebuilt_sha,
             pack_url=str(info.get("pack_url", "")),
             model_alias=str(info.get("model_alias", "")),
             default_quant=str(info.get("default_quant", "")),
             default_spec=int(info.get("default_spec", 4)),
+            default_kv_resident=str(info.get("default_kv_resident", "")),
+            abliteration_url=str(info.get("abliteration_url", "")),
+            abliteration_sha256=str(info.get("abliteration_sha256", "")),
             size_gb=int(info.get("size_gb", 0)),
             estimated_speed_tok_s=float(info.get("estimated_speed_tok_s", 0.0)),
             description=str(info.get("description", "")),
@@ -128,11 +148,11 @@ def load_manifest(vm_dir: Path) -> Manifest:
         _, sep, pinned = str(colab_cli).partition("==")
         supported = (pinned.strip(),) if sep and pinned.strip() else ()
     return Manifest(
-        basalt_repo=raw["basalt_repo"],
-        basalt_tag=raw["basalt_tag"],
-        basalt_commit=raw["basalt_commit"],
-        prebuilt_url=raw.get("prebuilt_url", ""),
-        prebuilt_sha256=raw.get("prebuilt_sha256", ""),
+        basalt_repo=top_repo,
+        basalt_tag=top_tag,
+        basalt_commit=top_commit,
+        prebuilt_url=top_prebuilt_url,
+        prebuilt_sha256=top_prebuilt_sha,
         pack_url=raw["pack_url"],
         pack_model_id=raw["pack_model_id"],
         abliteration_url=raw["abliteration_url"],
@@ -143,4 +163,6 @@ def load_manifest(vm_dir: Path) -> Manifest:
         packs=packs,
         models=models,
         colab_cli_supported=supported,
+        basalt_ref=top_ref,
+        basalt_models=top_models,
     )

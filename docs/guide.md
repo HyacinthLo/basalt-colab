@@ -88,7 +88,7 @@ basalt-colab restart                      # apply cold engine changes cleanly
 ### Hot Reload vs Cold Restart
 
 - **Hot (applied live, 0 downtime via `/_control/reload`):** `colab.idle_min`, `colab.max_hours`, `colab.wait_gpu`, `colab.wait_gpu_min`, `colab.orphan_boot_s`, `colab.alloc_backend`, `colab.mcp_quota_project`, `proxy.strict_model`, `basalt.effort`.
-- **Cold (applied on next `up` / `restart`):** All engine-level `basalt.*` fields (`quant`, `pack_url`, `ref`, `max_context`, `max_running`, `kv`, `vision`, `spec`, `draft_experts`, `routing_mode`, `engram_cache_mib`, `conv_cache_mib`, `vram_reserve_mib`, `resident_budget_gib`, `answer_room`, `uncensor*`, `workers`, `sampling.*`).
+- **Cold (applied on next `up` / `restart`):** All engine-level `basalt.*` fields (`model`, `quant`, `pack_url`, `ref`, `max_context`, `max_running`, `kv`, `kv_resident`, `vision`, `spec`, `draft_experts`, `routing_mode`, `engram_cache_mib`, `conv_cache_mib`, `vram_reserve_mib`, `resident_budget_gib`, `answer_room`, `uncensor*`, `workers`, `sampling.*`).
 
 ### Performance Profiles
 
@@ -96,14 +96,16 @@ basalt-colab restart                      # apply cold engine changes cleanly
 | --- | :---: | :---: | :---: | --- |
 | **`exact`** *(default)* | `0` *(engine default: `1` in `v0.7.2+`; set `2..64` for concurrency)* | `exact` *(lossless)* | `450` | Daily coding & maximum VRAM expert residency (raise `max_running` for concurrent agents) |
 | **`solo`** | `1` | `exact` *(lossless)* | `400` | Single-user max VRAM resident experts (`400 MiB` reserve), 100% lossless |
-| **`balanced`** *(opt-in lossy)* | `0` *(engine default: `1` in `v0.7.2+`)* | `balanced` | `450` | Higher speed (including batched windows when `max_running >= 2`) when minor expert-tail approximation is acceptable |
+| **`balanced`** *(opt-in lossy)* | `0` *(engine default: `1` in `v0.7.2+`)* | `balanced` | `450` | Higher speed (including batched windows when `max_running >= 2`) when minor expert-tail approximation is acceptable (DeepSeek-V4.1) |
 
 ### High-Value Tuning Notes
 
-- **Quantization (`basalt.quant`):** `ud-iq1_m` *(default)* runs **DeepSeek-V4.1-Flash-1214** (`ram+ram`, 80s boot, parallel tool calling); `ud-iq2_xxs` (1017 2-bit), `1017-ud-iq1_m` (legacy 1017 1-bit), and `custom` (`--pack-url`) remain available and automatically match the right checkpoint abliteration edit.
-- **Context (`basalt.max_context`):** Accepts `4096..1048576` (or `32K`..`1M`). With Basalt's shared FP8 KV pool, `262K` uses `0.24 GiB` and `1M` uses `0.97 GiB`.
+- **Model & Quantization (`basalt.model`, `basalt.quant`):**
+  - `deepseek41` *(default)*: `ud-iq1_m` *(default)* runs **DeepSeek-V4.1-Flash-1214** (`ram+ram`, 88s boot, parallel tool calling); `ud-iq2_xxs` (1017 2-bit), `1017-ud-iq1_m` (legacy 1017 1-bit), and `custom` (`--pack-url`) remain available and automatically match the right checkpoint abliteration edit.
+  - `mistral5-flash`: runs **Mistral 5 Flash 422B MXFP4** (`mxfp4` default, or `custom` via `--pack-url`) via `basalt-colab up --model mistral5-flash` or the Web Console model switcher.
+- **Context & KV Residency (`basalt.max_context`, `basalt.kv`, `basalt.kv_resident`):** Accepts `4096..1048576` (or `32K`..`1M`). DeepSeek-V4.1 uses elastic `fp8`/`fp16` KV in VRAM (`0.97 GiB @ 1M`). Mistral 5 Flash accepts `fp8`/`int8` KV and defaults `basalt.kv_resident = "auto"` to **Host RAM KV** (`--kv-resident host`), keeping long contexts in pinned host RAM so VRAM stays dedicated to hot experts (set `--kv-resident 0` or `kv_resident = "0"` to keep KV in VRAM).
 - **Reasoning effort (`basalt.effort`):** Accepts `low`, `high` (default), `max`, or `1..100` in `config.toml` (use `basalt-colab ask --no-think` or `--effort none` to disable reasoning per call).
-- **Abliteration (`basalt.uncensor_scale`):** `0.0` disables refusal removal, `1.0` is the default (`1214`: 80/80 tensors, `KL 0.052`; `1017`: 62/62 tensors, `KL 0.067`), `1.15–1.25` is stronger.
+- **Abliteration (`basalt.uncensor`, `basalt.uncensor_scale`):** Enabled by default (`1.0`) for both models (`0.0` or `uncensor = false` disables refusal removal; `1.15–1.25` is stronger). Automatically matches the active model/checkpoint (`DS4.1 1214`: 80/80 tensors, KL `0.052`; `DS4.1 1017`: 62/62 tensors, KL `0.067`; `Mistral 5 Flash`: 64/64 `MXFP8`+`BF16` tensors, KL `0.015`).
 - **Sampling (`[basalt.sampling]`):** Optional engine defaults for `temperature`, `top_p`, `top_k`, `min_p`, and `presence_penalty`.
 
 ---

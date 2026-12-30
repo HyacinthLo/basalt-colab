@@ -56,7 +56,9 @@ from basalt_colab.colab import (
     vm_logs,
 )
 from basalt_colab.config import (
+    DEEPSEEK_QUANTS,
     HOT_FIELDS,
+    MISTRAL5_QUANTS,
     BootOverrides,
     Config,
     ConfigError,
@@ -65,7 +67,9 @@ from basalt_colab.config import (
     dump_toml,
     effort_value,
     get_config_value,
+    kv_resident_value,
     load_config,
+    model_value,
     quant_value,
     routing_mode_value,
     save_config,
@@ -92,14 +96,15 @@ from basalt_colab.term import (
 )
 from basalt_colab.usage import UsageLedger
 
-USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash on Google Colab G4 via Basalt v0.10.0
+USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash & Mistral 5 Flash on Google Colab G4 via Basalt v0.12.0
 
 usage: basalt-colab COMMAND [options]
-  up [opts]                            start G4 (~1.5-2 min for DS4.1), print endpoints & live status
+  up [opts]                            start G4 (~1.5-2 min DS4.1 / ~10-15 min M5F), print endpoints & live status
      -d, --detach, --no-watch          return immediately after G4 is ready (skip watch view)
-     --model M                         deepseek41 (default) | mistral5-flash (experimental, zero-patch fork/mistral5-flash)
+     --model M                         deepseek41 (default) | mistral5-flash
      --quant Q                         ud-iq1_m (default) | ud-iq2_xxs | 1017-ud-iq1_m | mxfp4 (mistral5-flash) | custom
      --pack-url URL                    override .basalt URL (required for custom)
+     --kv-resident M                   auto (default: host RAM on mistral5-flash) | host | 0 (VRAM)
      --profile P                       exact (default, lossless) | solo (1 slot, 400M res) | balanced (opt-in lossy)
      --routing-mode M                  exact (default, lossless) | balanced (opt-in lossy: route-prior 0.1 + tail-skip 5)
      --max-running N                   max concurrent slots (0=engine default 1 in v0.7.2+; 2..64 concurrent)
@@ -129,8 +134,8 @@ env: BASALT_COLAB_HOME, BASALT_COLAB_PORT, BASALT_COLAB_BIND, BASALT_COLAB_MODEL
      BASALT_COLAB_UNCENSOR, BASALT_COLAB_UNCENSOR_SCALE, BASALT_COLAB_IDLE_MIN, BASALT_COLAB_MAX_HOURS,
      BASALT_COLAB_ALLOC_BACKEND (auto|mcp|cli), BASALT_COLAB_MCP_QUOTA_PROJECT,
      BASALT_COLAB_WAIT_GPU, BASALT_COLAB_WAIT_GPU_MIN, BASALT_COLAB_NO_NOTIFY, BASALT_COLAB_REF,
-     BASALT_COLAB_MAX_CONTEXT (32K..1M), BASALT_COLAB_PARALLEL (1-4), BASALT_COLAB_KV (fp8|fp16),
-     BASALT_COLAB_EFFORT, BASALT_COLAB_STRICT_MODEL, HF_TOKEN, BASALT_COLAB_YES=1"""
+     BASALT_COLAB_MAX_CONTEXT (32K..1M), BASALT_COLAB_MAX_RUNNING (0..64), BASALT_COLAB_KV (fp8|fp16|int8),
+     BASALT_COLAB_KV_RESIDENT (auto|host|0), BASALT_COLAB_EFFORT, BASALT_COLAB_STRICT_MODEL, HF_TOKEN, BASALT_COLAB_YES=1"""
 
 
 def control_call(
@@ -481,7 +486,27 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
         return None
     print(f"{paint('Configuration', 'bold')}  {paint('Enter keeps the value in brackets', 'dim')}\n")
     new = cfg.clone()
-    new.basalt.quant = pick("Quant pack", "ud-iq1_m (1214) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom", cfg.basalt.quant, quant_value)
+    new.basalt.model = pick("Model family", "deepseek41 (default) | mistral5-flash", cfg.basalt.model, model_value)
+    if new.basalt.is_mistral5:
+        default_q = cfg.basalt.quant if cfg.basalt.quant in MISTRAL5_QUANTS else "mxfp4"
+        new.basalt.quant = pick(
+            "Quant pack",
+            "mxfp4 (Mistral 5 Flash 422B) | custom",
+            default_q,
+            lambda t: q if (q := quant_value(t)) in MISTRAL5_QUANTS else None,
+        )
+        if new.basalt.spec == 6 and not cfg.basalt.is_mistral5:
+            new.basalt.spec = 4
+    else:
+        default_q = cfg.basalt.quant if cfg.basalt.quant in DEEPSEEK_QUANTS else "ud-iq1_m"
+        new.basalt.quant = pick(
+            "Quant pack",
+            "ud-iq1_m (1214) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom",
+            default_q,
+            lambda t: q if (q := quant_value(t)) in DEEPSEEK_QUANTS else None,
+        )
+        if new.basalt.spec == 4 and cfg.basalt.is_mistral5:
+            new.basalt.spec = 6
     if new.basalt.quant == "custom":
         new.basalt.pack_url = pick(
             "Pack URL",
@@ -495,13 +520,22 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
     new.basalt.max_running = int(
         pick("Max running", "0=default (1 in v0.7.2+) or 1..64 slots", cfg.basalt.max_running, lambda t: int(t) if t.isdigit() and 0 <= int(t) <= 64 else None)
     )
-    new.basalt.routing_mode = pick("Routing", "exact (lossless) | balanced (lossy)", cfg.basalt.routing_mode, routing_mode_value)
-    new.basalt.kv = pick("KV precision", "fp8 (0.97G@1M) or fp16", cfg.basalt.kv, lambda t: t.lower() if t.lower() in ("fp8", "fp16") else None)
+    if new.basalt.is_mistral5:
+        new.basalt.routing_mode = "exact"
+        default_kv = cfg.basalt.kv if cfg.basalt.kv in ("fp8", "int8") else "fp8"
+        new.basalt.kv = pick("KV precision", "fp8 or int8", default_kv, lambda t: t.lower() if t.lower() in ("fp8", "int8") else None)
+        new.basalt.kv_resident = pick("KV residency", "auto (host RAM) | host | 0 (VRAM)", cfg.basalt.kv_resident, kv_resident_value)
+    else:
+        new.basalt.routing_mode = pick("Routing", "exact (lossless) | balanced (lossy)", cfg.basalt.routing_mode, routing_mode_value)
+        default_kv = cfg.basalt.kv if cfg.basalt.kv in ("fp8", "fp16") else "fp8"
+        new.basalt.kv = pick("KV precision", "fp8 (0.97G@1M) or fp16", default_kv, lambda t: t.lower() if t.lower() in ("fp8", "fp16") else None)
+        if new.basalt.kv_resident == "host":
+            new.basalt.kv_resident = "auto"
     new.basalt.answer_room = pick("Answer room", "auto (anti-trunc) or 0..65536", cfg.basalt.answer_room, answer_room_value)
     new.basalt.effort = pick("Effort", "1-100, low, high, max (live)", cfg.basalt.effort, effort_value)
     new.colab.idle_min = float(pick("Idle stop", "minutes 1-120 (live)", f"{cfg.colab.idle_min:g}", lambda t: _parse_num(t, 1, 120)))
     new.colab.max_hours = float(pick("Hard stop", "hours 1-24 (live)", f"{cfg.colab.max_hours:g}", lambda t: _parse_num(t, 1, 24)))
-    new.basalt.uncensor = bool(pick("Uncensored", "43KB mrfakename rank-2, y/n", "y" if cfg.basalt.uncensor else "n", _parse_yes_no))
+    new.basalt.uncensor = bool(pick("Uncensored", "mrfakename in-place abliteration, y/n", "y" if cfg.basalt.uncensor else "n", _parse_yes_no))
     if new.basalt.uncensor:
         new.basalt.uncensor_scale = float(pick("Uncensor scale", "0.5-2.0 (1.0=std, 1.2=stronger)", f"{cfg.basalt.uncensor_scale:g}", lambda t: _parse_num(t, 0.0, 2.0)))
     new.basalt.ref = pick("Basalt ref", "blank=pinned, or tag/branch", cfg.basalt.ref or "-", lambda t: "" if t in ("-", "pinned", "") else t)
@@ -557,8 +591,7 @@ def cmd_up(
         want_cfg = ov.apply_to(cfg, manifest=manifest)
     except ConfigError as e:
         sys.exit(f"config error: {e}")
-    ms = manifest.model(want_cfg.basalt.model) if want_cfg.basalt.is_mistral5 else None
-    ref_label = want_cfg.basalt.ref or (ms.basalt_ref if ms and ms.basalt_ref else manifest.basalt_tag)
+    ref_label = want_cfg.basalt.ref or manifest.basalt_tag
     print(paint(f"basalt-colab {__version__} · {want_cfg.basalt.effective_model_alias} (Basalt {ref_label})", "bold") + "\n")
     bal = ensure_setup(paths, want_cfg, manifest)
     held = serve_running(paths)
@@ -571,7 +604,7 @@ def cmd_up(
         held = ensure_detached_proxy(paths)
     endpoint_path = "/_control/restart" if restart else "/_control/up"
     eta_hint = (
-        " · ~12-15 minutes (228 GiB zero-patch stream)"
+        " · ~10-15 minutes (228 GiB vfile stream + abliteration)"
         if want_cfg.basalt.is_mistral5
         else " · ~1.5-2 minutes (prebuilt binary)"
     )
@@ -1195,9 +1228,10 @@ def _ask_effort_type(raw: str) -> str:
 
 def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-d", "--detach", "--no-watch", dest="detach", action="store_true", help="return immediately after G4 is ready")
-    p.add_argument("--model", help="deepseek41 (default) | mistral5-flash (experimental, zero-patch fork/mistral5-flash)")
+    p.add_argument("--model", help="deepseek41 (default) | mistral5-flash")
     p.add_argument("--quant", help="ud-iq1_m (1214 default) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | mxfp4 | custom")
     p.add_argument("--pack-url", dest="pack_url", help="override .basalt URL (required for custom)")
+    p.add_argument("--kv-resident", dest="kv_resident", help="auto (host RAM on mistral5-flash) | host | 0 (VRAM)")
     p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")
     p.add_argument("--routing-mode", dest="routing_mode", help="exact (default, lossless) | balanced (opt-in lossy)")
     p.add_argument("--max-running", dest="max_running", type=int, help="max concurrent slots (0=default 1 in v0.7.2+, 1-64)")
@@ -1220,13 +1254,13 @@ def _add_up_flags(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="basalt-colab",
-        description=f"basalt-colab {__version__} — DeepSeek-V4.1-Flash on Google Colab G4 via Basalt",
+        description=f"basalt-colab {__version__} — DeepSeek-V4.1-Flash & Mistral 5 Flash on Google Colab G4 via Basalt",
         add_help=True,
     )
     parser.add_argument("-V", "--version", action="version", version=f"basalt-colab {__version__}")
     sub = parser.add_subparsers(dest="cmd", metavar="COMMAND")
 
-    p_up = sub.add_parser("up", help="start G4 (~1.5-2 min), print endpoints & live status")
+    p_up = sub.add_parser("up", help="start G4 (~1.5-2 min DS4.1 / ~10-15 min M5F), print endpoints & live status")
     _add_up_flags(p_up)
 
     p_restart = sub.add_parser("restart", help="stop current G4, reload config.toml, and boot fresh")
@@ -1339,6 +1373,7 @@ def main(argv: list[str] | None = None) -> None:
                 model=ns.model,
                 quant=ns.quant,
                 pack_url=ns.pack_url,
+                kv_resident=ns.kv_resident,
                 uncensor_scale=ns.uncensor_scale,
                 profile=ns.profile,
                 routing_mode=ns.routing_mode,

@@ -1,9 +1,11 @@
 {
-  "basalt_repo": "https://github.com/jesdga95/basalt.git",
-  "basalt_tag": "v0.10.0",
-  "basalt_commit": "a4cfc94f798402d9895a55a68fdd3fafcc6ec429",
-  "prebuilt_url": "https://github.com/HyacinthLo/basalt-colab/releases/download/prebuilt-v0.10.0/basalt-v0.10.0-deepseek41-sm120-linux-x64.tar.gz",
-  "prebuilt_sha256": "307c9d9c8446ba796283f336d307812f99300d6867d6c7bd1dcad975cc5cb181",
+  "basalt_repo": "https://github.com/HyacinthLo/basalt.git",
+  "basalt_tag": "v0.12.0",
+  "basalt_ref": "fork/mistral5-flash",
+  "basalt_commit": "7c9e9c9585a38920315cea5dbb75a4dfceb5a6ad",
+  "basalt_models": "deepseek41,mistral5",
+  "prebuilt_url": "",
+  "prebuilt_sha256": "",
   "pack_url": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt",
   "pack_model_id": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
   "packs": {
@@ -41,21 +43,16 @@
   },
   "models": {
     "mistral5-flash": {
-      "experimental": true,
-      "basalt_repo": "https://github.com/HyacinthLo/basalt.git",
-      "basalt_ref": "fork/mistral5-flash",
-      "basalt_commit": "7c9e9c9585a38920315cea5dbb75a4dfceb5a6ad",
-      "basalt_models": "mistral5",
-      "zero_patch": true,
-      "prebuilt_url": "https://github.com/HyacinthLo/basalt-colab/releases/download/prebuilt-mistral5-7c9e9c958/basalt-mistral5-7c9e9c958-sm120-linux-x64.tar.gz",
-      "prebuilt_sha256": "6e0a0ce4c9f4216bc2de453801dafb033e5b2be388523f794256c4971a4d6ef8",
       "pack_url": "https://huggingface.co/artifact882/Mistral-5-Flash-Basalt/resolve/main/Mistral-5-Flash-Preview-MXFP4.basalt",
       "model_alias": "Mistral-5-Flash-Preview-MXFP4",
       "default_quant": "mxfp4",
       "default_spec": 4,
+      "default_kv_resident": "host",
+      "abliteration_url": "https://huggingface.co/mrfakename/NemoChonk-Flash-422B-A24B-Preview-abliterated/resolve/a15acae23211a041e8084b8cfbb49a59a8e3b33c/abliteration-edit.npz",
+      "abliteration_sha256": "c57797460a8a8229e6cb97138a71fc9e827e0146d67c134e0183dd3a32b9e9a7",
       "size_gb": 228,
-      "estimated_speed_tok_s": 118.4,
-      "description": "Experimental · Mistral 5 Flash 422B MXFP4 (HyacinthLo/basalt fork/mistral5-flash @ 7c9e9c958, zero-patch vfile staging, Dynamic Vision, 100% VRAM+RAM resident, ~115-122 tok/s conv/prose, ~520-532 tok/s struct, 7.4-7.9K tok/s prefill)"
+      "estimated_speed_tok_s": 119.3,
+      "description": "Mistral 5 Flash 422B MXFP4 · Basalt v0.12.0 unified engine · Host RAM KV + Dynamic Vision + in-place abliteration, 100% VRAM+RAM resident (~117-119 tok/s conv/prose, ~532 tok/s struct, 7.4-7.9K tok/s prefill)"
     }
   },
   "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",

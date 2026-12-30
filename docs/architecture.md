@@ -1,6 +1,6 @@
 # Architecture & Engineering
 
-Technical design of `basalt-colab` on Google Colab G4 (RTX PRO 6000 Blackwell 96 GB VRAM, ~176 GiB usable host RAM, ~220 GiB `/content` disk) with **Basalt v0.10.0**.
+Technical design of `basalt-colab` on Google Colab G4 (RTX PRO 6000 Blackwell 96 GB VRAM, ~176 GiB usable host RAM, ~220 GiB `/content` disk) with **Basalt v0.12.0** (unified `deepseek41,mistral5` `sm_120` build).
 
 ---
 
@@ -8,7 +8,9 @@ Technical design of `basalt-colab` on Google Colab G4 (RTX PRO 6000 Blackwell 96
 
 Before planning storage, `boot.sh` runs a **Stage 0** probe over `/proc/mounts` for any writable local `ext4`/`xfs`/`btrfs` volume with `>= 120 GiB` free and `> 600 MiB/s` synced write speed (setting `SSD_DIR` and `CONV_CACHE_DIR`; falling back to `/content`).
 
-Next, [`basalt_jobs.py`](../basalt_colab/vm/basalt_jobs.py) reads the remote 64 KiB `BASALTMF v2/v3` header (plus `meta` JSON for hybrid packs) via HTTP Range and picks a **zero-SSD-expert** staging plan:
+### DeepSeek-V4.1-Flash (`deepseek41`)
+
+[`basalt_jobs.py`](../basalt_colab/vm/basalt_jobs.py) reads the remote 64 KiB `BASALTMF v2/v3` header (plus `meta` JSON for hybrid packs) via HTTP Range and picks a **zero-SSD-expert** staging plan:
 
 1. **`ram+ram` (`ud-iq1_m` [1214 default] / `1017-ud-iq1_m`, 139.1 GiB backbone + 103.0 GiB `IQ4_NL` Engram):**
    - Streams the backbone into `/mnt/ram/model.basalt` (~3.5–4.1 GiB/s via `pfetch.py`), shrinks it to `1.6 GiB` via punch-on-read during `POST /v1/load`, then streams 100% of Engram into `/mnt/ram/engram.bin` (zero-copy `mmap()`, `RowCache` disabled). **0 SSD I/O.**
@@ -18,6 +20,14 @@ Next, [`basalt_jobs.py`](../basalt_colab/vm/basalt_jobs.py) reads the remote 64 
    - After `POST /v1/load` + punch-on-read reclaims `/mnt/ram/model.basalt` to `1.6 GiB`, `basalt_jobs.py --finalize-engram` reads real `/proc/meminfo` `MemAvailable` (preserving `>= 5 GiB` safety reserve) and maps compact `/mnt/ram/engram_*.bin` windows.
    - **Measured on Colab G4 (`Basalt v0.6.1`):** `211/384` VRAM expert tier (`179` beside prompt workspaces) + pinned RAM homes (`0` on SSD, `4,366 MiB` free VRAM post-load, `1,256 MiB` free after 9.4K prefill); `80.12 GiB` in 2 RAM windows (100% of Layer 1 + Layer 14 3/4-gram) + `22.88 GiB` Layer 14 2-gram on sparse SSD + `4 GiB` `RowCache` (`4.3 GiB` available RAM; `94.5–95.4%` decode VRAM hit; `1.3–1.9%` PCIe; `2,045.2 tok/s` 9.4K prefill with `wait=0, dequant=0, host=0`).
 3. **Fail-fast guard:** Packs whose backbone exceeds `VRAM + RAM` zero-SSD-expert capacity (e.g., `NVFP4`, ~294 GiB backbone) are rejected in ~1s before spending CU.
+
+### Mistral 5 Flash (`mistral5-flash`, 422B MXFP4)
+
+[`stage_flash.py`](../basalt_colab/vm/stage_flash.py) + [`basalt_vfile.c`](../basalt_colab/vm/basalt_vfile.c) adaptively stages the `227.62 GiB` `BASALTMF v2` pack without overflowing Colab G4's ~220 GiB `/content` disk or tmpfs:
+
+- **`nvme-direct`** when a writable local volume has `>= pack_size + 12 GiB` free.
+- **`ld_preload` (`libbasalt_vfile.so`)** on standard Colab G4: caches `head.bin` (`[0, exp_off)`, 64 KiB header + Tekken tokenizer) and `tail.bin` (`[exp_end, total_bytes)`, `21.2 GiB` `experts.layout + gguf + meta`) locally with SHA-256 verification, exposes a sparse-VA `mmap` overlay (`PROT_NONE` + `MAP_FIXED`), and streams the `206.4 GiB` `experts` section directly into VRAM + pinned host RAM via parallel HTTPS Range during `POST /v1/load`.
+- **Default Host RAM KV (`--kv-resident host`):** `serve.sh` maps `basalt.kv_resident = "auto"` -> `"kv-resident": "host"` for `mistral5-flash` (SDSA host KV streaming with GPU CLOCK slot cache), keeping 96 GB VRAM focused on hot experts even at `256K–1M` context (`--kv-resident 0` switches back to VRAM KV).
 
 ---
 
@@ -29,12 +39,14 @@ Next, [`basalt_jobs.py`](../basalt_colab/vm/basalt_jobs.py) reads the remote 64 
 
 ---
 
-## 3. Basalt `v0.10.0` Integration & Prebuilt Binary
+## 3. Basalt `v0.12.0` Unified Engine & Prebuilt Binary
 
-- **Prebuilt `sm_120` fast path (`vm/build.sh`):** By default (`basalt.ref = ""`), `build.sh` downloads the pinned `prebuilt-v0.10.0` tarball from [`manifest.json`](../basalt_colab/vm/manifest.json), verifies `prebuilt_sha256` and all required patch symbols, enforces exact `uv.lock` Python package version parity into `/mnt/ram/pydeps` (matching Basalt `v0.8.0+`'s `serve/doctor.py` startup check without modifying Colab's system Python; falls back to `pyproject.toml`/`requirements.txt` for older `--basalt-ref` checkouts), and finishes in **~10s** in parallel with the backbone download (skipping the ~9 min CUDA compile). Passing `--basalt-ref <ref>` or encountering a mismatch transparently falls back to cloning and building from source.
-- **Native `v0.9.0`–`v0.10.0` features (`vm/serve.sh` & `vm/boot.sh`):** Uncapped page-locked RAM expert residency on native Linux (`#2813`), Linux `io_uring` `DirectFile` & on-demand 8-way LRU `RowCache` (`#2704`), DeepSeek-V4.1-Flash MXFP8/MXFP4/BF16 kernel speedups (32-warp/wave-fit MXFP8 dispatch with L2 prefetch, paired MXFP8 shared gate/up, grouped MXFP8 `attn_out`, overlapped Layer-1 Engram lookup, pre-warmed prompt kernels, `#2836` CUDA graph capture fix), faster AVX/IQ1/Q8_K CPU kernels & L3-balanced expert pool, O(1) streaming DeepSeek pre-tokenizer & linear trackers, >131K streaming conversation resume + compaction/tool-call checkpoint retention, single-channel Responses reasoning stream (fixing Codex duplicate thinking), Anthropic `/v1/messages` overflow compact wording, two-adjacent-image support, DSML edge-case fixes, plus `v0.8.0`'s `POST /v1/cache/clear`, OpenAPI `/openapi.json`/`/docs`/`/redoc`, `basalt config check`, elastic FP8/FP16 KV up to 1M, Dynamic Vision (`0 MiB` idle VRAM/RAM), and `32 GiB` disk conversation cache (`$SSD_DIR/conv_cache`).
-- **7 surgical patches ([`patch_basalt.py`](../basalt_colab/vm/patch_basalt.py)):** `O_DIRECT` tmpfs fallback (`#835`) and `alloc_ram` THP (`#834`) were upstreamed in `v0.6.0`; the remaining patches cover `BASALT_ENGRAM_*` env wiring (`model.cpp` `e.path`), `DirectFile` legacy split support (preserving native Linux `io_uring` for standard/hybrid Engram while guarding legacy `fd2` fallback), multi-window `mmap()` + lazy open + `RowCache` skip filter (adapted for `v0.9.0+` on-demand LRU `RowCache` & `signal_done()`), two-wave punch-on-read + fail-fast `homes_.file > 0` guard + `serve/service_load.py` punch guard, and parallel `cudaHostRegister`.
-- **In-place abliteration ([`abliterate_basalt.py`](../basalt_colab/vm/abliterate_basalt.py) + [`abliterate.c`](../basalt_colab/vm/abliterate.c)):** Automatically selects mrfakename's checkpoint-matched 43 KB rank-2 edit (`1214`: 80/80 target `Q8_0`/`Q5_K`/`Q6_K` tensors, `s = 1.6`, KL `0.052`; `1017`: 62/62 tensors, KL `0.067`) and applies it in place in ~2–3s via OpenMP C with stochastic rounding (0% decode penalty, `BASALTMF v2/v3` compatible).
+- **Unified `sm_120` prebuilt fast path (`vm/build.sh`):** By default (`basalt.ref = ""`), `build.sh` downloads the single pinned unified `prebuilt-v0.12.0` tarball (`-DBASALT_MODELS=deepseek41,mistral5` + standalone `abliterate`) from [`manifest.json`](../basalt_colab/vm/manifest.json), verifies `prebuilt_sha256` and all required patch symbols, enforces exact `uv.lock` Python package version parity into `/mnt/ram/pydeps` (matching Basalt `serve/doctor.py` without modifying Colab's system Python), and finishes in **~10s** in parallel with model staging. Passing `--basalt-ref <ref>` or encountering a mismatch transparently falls back to cloning and compiling from source.
+- **Native `v0.11.0`–`v0.12.0` features (`vm/serve.sh` & `vm/boot.sh`):** Unified `deepseek41` + `mistral5` binary (with `in_engine_vision = True` for both models), Mistral 5 Flash SDSA Host RAM KV streaming (`--kv-resident host`), `FileCache::BypassOnLinux` POSIX `DirectFile` split (`direct_file_posix.cpp`), `tiers_.ple_row_cache` reservation & `read_usable()` host memory accounting, uncapped page-locked RAM expert residency, `io_uring` `DirectFile`, `POST /v1/cache/clear`, OpenAPI `/openapi.json`/`/docs`/`/redoc`, elastic FP8/FP16/INT8 KV up to `1M`, Dynamic Vision (`0 MiB` idle VRAM/RAM), and `32 GiB` disk conversation cache (`$SSD_DIR/conv_cache`).
+- **Colab G4 patches ([`patch_basalt.py`](../basalt_colab/vm/patch_basalt.py)):** Adapted for Basalt `v0.12.0+` (`src/models/deepseek41/model.cpp`, `src/platform/direct_file_posix.cpp`, `src/core/expert_tier.cpp`, `src/core/loader.cpp`, `serve/service_load.py`, `src/ngram/ple_reader.cpp`, `src/core/ram_load.cpp`) covering `BASALT_ENGRAM_*` env wiring, legacy split `DirectFile` with `std::atomic<uint64_t>` size, tmpfs punch-credit in `read_usable()`, two-wave punch-on-read + fail-fast `homes_.file > 0` guard, multi-window lazy `mmap()` + `RowCache` skip filter (`signal_done()`), and parallel `cudaHostRegister` (`pin_ram_spans`, shared by both DeepSeek-V4.1 and Mistral 5).
+- **In-place abliteration ([`abliterate_basalt.py`](../basalt_colab/vm/abliterate_basalt.py) + [`abliterate.c`](../basalt_colab/vm/abliterate.c)):** Single standalone OpenMP C binary (`-DABLITERATE_STANDALONE`, zero `libggml` dependency) handling both models in place (~2–4s, 0% decode overhead):
+  - **DeepSeek-V4.1-Flash:** mrfakename rank-2 43 KB edit (`1214`: 80/80 `Q8_0`/`Q5_K`/`Q6_K` tensors, KL `0.052`; `1017`: 62/62 tensors, KL `0.067`) using fixed-scale stochastic rounding.
+  - **Mistral 5 Flash:** mrfakename rank-1 25 KB edit (`mrfakename/NemoChonk-Flash-422B-A24B-Preview-abliterated`, refusals `99→6` chat / `99→5` think, KL `0.015`) mapped from `blocks`/`kinds` via `mistral5.layer_pattern` onto all 64/64 residual-write tensors (`gdp_out`, `attn_out`, `ffn_down`, `shexp_down` in Basalt `block_mxfp8` with dynamic UE8M0 scales + OCP E4M3 unbiased stochastic rounding; `moe_lat_up` in native `BF16` RNE), directly editing `tail.bin` (with `--header-file`/`--data-file`/`--data-base-offset`) or full `nvme-direct` packs with crash-safe warm-restart state tracking.
 
 ---
 

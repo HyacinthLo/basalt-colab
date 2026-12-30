@@ -74,6 +74,7 @@ DEEPSEEK_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom")
 MISTRAL5_QUANTS = ("mxfp4", "custom")
 VALID_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "mxfp4", "custom")
 VALID_DRAFT_EXPERTS = (0, 32, 64, 96, 128)
+VALID_KV_RESIDENTS = ("auto", "host", "0")
 VALID_ROUTING_MODES = ("exact", "balanced")
 VALID_ALLOC_BACKENDS = ("auto", "mcp", "cli")
 ROUTING_MODE_FLAGS: dict[str, dict[str, Any]] = {
@@ -103,13 +104,25 @@ class ConfigError(ValueError):
 
 
 def model_value(text: str) -> str | None:
-    """Normalizes model family presets (deepseek41 [default] or mistral5-flash [experimental])."""
+    """Normalizes model family presets (deepseek41 [default] or mistral5-flash)."""
     return MODEL_ALIASES.get(str(text).strip().lower().replace("_", "-"))
 
 
 def quant_value(text: str) -> str | None:
     """Normalizes quantization preset names (ud-iq1_m, ud-iq2_xxs, 1017-ud-iq1_m, mxfp4, custom)."""
     return QUANT_ALIASES.get(str(text).strip().lower())
+
+
+def kv_resident_value(text: str | int) -> str | None:
+    """Normalizes KV cache residency: auto (host RAM on mistral5-flash), host (RAM), or 0 (VRAM)."""
+    if isinstance(text, bool):
+        return None
+    if isinstance(text, int):
+        return "0" if text == 0 else None
+    t = str(text).strip().lower().replace("_", "-")
+    aliases = {"": "auto", "default": "auto", "ram": "host", "host-ram": "host", "vram": "0", "off": "0", "none": "0"}
+    t = aliases.get(t, t)
+    return t if t in VALID_KV_RESIDENTS else None
 
 
 def alloc_backend_value(text: str) -> str | None:
@@ -155,7 +168,7 @@ def short_context(n: int) -> str:
 
 
 def effort_value(text: str | int) -> str | None:
-    """Validates DeepSeek V4.1 reasoning effort: 1-100, low, high, or max."""
+    """Validates reasoning effort: 1-100, low, high, or max."""
     t = str(text).strip().lower()
     if t in ("low", "high", "max"):
         return t
@@ -250,6 +263,7 @@ class BasaltConfig:
     max_context: int = 262144
     max_running: int = 0
     kv: str = "fp8"
+    kv_resident: str = "auto"
     vision: str = "dynamic"
     spec: int = 6
     draft_experts: int = 32
@@ -281,6 +295,12 @@ class BasaltConfig:
         if self.is_mistral5:
             return min(self.spec, 4)
         return self.spec
+
+    @property
+    def effective_kv_resident(self) -> str:
+        if self.is_mistral5:
+            return "host" if self.kv_resident in ("", "auto", "host") else "0"
+        return "0"
 
     @property
     def effective_model_alias(self) -> str:
@@ -333,9 +353,10 @@ class Config:
         ref = f"ref={self.basalt.ref} · " if self.basalt.ref else ""
         slots = "auto" if self.basalt.max_running == 0 else str(self.basalt.max_running)
         if self.basalt.is_mistral5:
+            kv_loc = "Host RAM KV" if self.basalt.effective_kv_resident == "host" else "VRAM KV"
             return (
-                f"mistral5-flash (experimental) · {ref}{self.basalt.effective_quant.upper()} · "
-                f"{short_context(self.basalt.max_context)}×{slots} {self.basalt.kv.upper()} KV · "
+                f"mistral5-flash · {ref}{self.basalt.effective_quant.upper()} · "
+                f"{short_context(self.basalt.max_context)}×{slots} {self.basalt.kv.upper()} {kv_loc} · "
                 f"vision {self.basalt.vision} · spec {self.basalt.effective_spec}"
             )
         rt = " · route exact" if self.basalt.routing_mode == "exact" else f" · route {self.basalt.routing_mode} (lossy)"
@@ -345,8 +366,6 @@ class Config:
         )
 
     def describe_uncensor(self) -> str:
-        if self.basalt.is_mistral5:
-            return "original"
         if not self.basalt.uncensor or self.basalt.uncensor_scale <= 0:
             return "original"
         if abs(self.basalt.uncensor_scale - 1.0) < 1e-6:
@@ -375,6 +394,7 @@ class Config:
             "max_context": b.max_context,
             "max_running": b.max_running,
             "kv": b.kv,
+            "kv_resident": b.effective_kv_resident,
             "vision": b.vision,
             "spec": b.effective_spec,
             "draft_experts": 0 if b.is_mistral5 else b.draft_experts,
@@ -385,8 +405,8 @@ class Config:
             "vram_reserve_mib": b.vram_reserve_mib,
             "resident_budget_gib": b.resident_budget_gib,
             "answer_room": b.answer_room,
-            "uncensor": False if b.is_mistral5 else b.uncensor,
-            "uncensor_scale": 0.0 if b.is_mistral5 else b.uncensor_scale,
+            "uncensor": b.uncensor,
+            "uncensor_scale": b.uncensor_scale,
             "sampling": b.sampling.to_basalt_dict(),
         }
 
@@ -397,7 +417,7 @@ class Config:
         pack_url = b.resolved_pack_url(manifest)
         if eff_quant == "custom" and not pack_url:
             raise ConfigError("basalt.quant='custom' requires basalt.pack_url pointing to your .basalt pack")
-        uncensor_active = (not b.is_mistral5) and b.uncensor and b.uncensor_scale > 0.0
+        uncensor_active = b.uncensor and b.uncensor_scale > 0.0
         env: dict[str, str] = {
             "MODEL_FAMILY": b.model,
             "MODEL_QUANT": eff_quant,
@@ -405,6 +425,7 @@ class Config:
             "CTX": str(b.max_context),
             "MAX_RUNNING": str(b.max_running),
             "KV_TYPE": b.kv,
+            "KV_RESIDENT": b.effective_kv_resident,
             "VISION_MODE": b.vision,
             "SPEC_MAX": str(b.effective_spec),
             "DRAFT_EXPERTS": "0" if b.is_mistral5 else str(b.draft_experts),
@@ -416,7 +437,7 @@ class Config:
             "RAM_BUDGET": str(b.resident_budget_gib),
             "ANSWER_ROOM": str(b.answer_room),
             "UNCENSOR": "1" if uncensor_active else "0",
-            "UNCENSOR_SCALE": "0" if b.is_mistral5 else f"{b.uncensor_scale:g}",
+            "UNCENSOR_SCALE": f"{b.uncensor_scale:g}",
             "WORKERS": str(b.workers),
             "MAX_HOURS": str(self.colab.max_hours),
         }
@@ -502,6 +523,10 @@ class Config:
         ar_parsed = answer_room_value(ar_in)
         if ar_parsed is None:
             raise ConfigError(f"basalt.answer_room must be 'auto' or 0..65536, got {ar_in!r}")
+        kvr_in = b_raw.get("kv_resident", db.kv_resident)
+        kvr_parsed = kv_resident_value(kvr_in)
+        if kvr_parsed is None:
+            raise ConfigError(f"basalt.kv_resident must be one of {VALID_KV_RESIDENTS}, got {kvr_in!r}")
         basalt = BasaltConfig(
             model=m_parsed,
             quant=q_parsed,
@@ -511,6 +536,7 @@ class Config:
             max_context=ctx_parsed,
             max_running=int(b_raw.get("max_running", db.max_running)),
             kv=str(b_raw.get("kv", db.kv)).strip().lower(),
+            kv_resident=kvr_parsed,
             vision=str(b_raw.get("vision", db.vision)).strip().lower(),
             spec=int(b_raw.get("spec", 4 if m_parsed == "mistral5-flash" else db.spec)),
             draft_experts=int(b_raw.get("draft_experts", db.draft_experts)),
@@ -604,6 +630,10 @@ def validate_config(cfg: Config) -> None:
     valid_kv = ("fp8", "int8") if b.is_mistral5 else ("fp8", "fp16")
     if b.kv not in valid_kv:
         raise ConfigError(f"basalt.kv for {b.model} must be one of {valid_kv}, got {b.kv!r}")
+    if b.kv_resident not in VALID_KV_RESIDENTS:
+        raise ConfigError(f"basalt.kv_resident must be one of {VALID_KV_RESIDENTS}, got {b.kv_resident!r}")
+    if not b.is_mistral5 and b.kv_resident == "host":
+        raise ConfigError("basalt.kv_resident='host' is only supported for basalt.model='mistral5-flash' (use 'auto' or '0' for 'deepseek41')")
     if b.vision not in ("dynamic", "off"):
         raise ConfigError(f"basalt.vision must be 'dynamic' or 'off', got {b.vision!r}")
     if not (0 <= b.spec <= 8):
@@ -678,6 +708,8 @@ def apply_env_overrides(cfg: Config) -> Config:
         if not env.get("BASALT_COLAB_KV"):
             if (m == "mistral5-flash" and c.basalt.kv == "fp16") or (m == "deepseek41" and c.basalt.kv == "int8"):
                 c.basalt.kv = "fp8"
+        if not env.get("BASALT_COLAB_KV_RESIDENT") and m == "deepseek41" and c.basalt.kv_resident == "host":
+            c.basalt.kv_resident = "auto"
     if env.get("BASALT_COLAB_QUANT"):
         q = quant_value(env["BASALT_COLAB_QUANT"])
         if q is None:
@@ -698,6 +730,11 @@ def apply_env_overrides(cfg: Config) -> Config:
         c.basalt.max_running = int(env["BASALT_COLAB_MAX_RUNNING"])
     if env.get("BASALT_COLAB_KV"):
         c.basalt.kv = env["BASALT_COLAB_KV"].strip().lower()
+    if env.get("BASALT_COLAB_KV_RESIDENT"):
+        kvr = kv_resident_value(env["BASALT_COLAB_KV_RESIDENT"])
+        if kvr is None:
+            raise ConfigError(f"invalid BASALT_COLAB_KV_RESIDENT: {env['BASALT_COLAB_KV_RESIDENT']!r}")
+        c.basalt.kv_resident = kvr
     if env.get("BASALT_COLAB_VISION"):
         c.basalt.vision = env["BASALT_COLAB_VISION"].strip().lower()
     if env.get("BASALT_COLAB_ROUTING_MODE"):
@@ -748,7 +785,7 @@ def dump_toml(cfg: Config) -> str:
     """Serializes Config to a clean, human-readable TOML document."""
     c, p, b, s = cfg.colab, cfg.proxy, cfg.basalt, cfg.basalt.sampling
     lines = [
-        "# basalt-colab configuration (Basalt on Colab G4: deepseek41 default, mistral5-flash experimental)",
+        "# basalt-colab configuration (Basalt v0.12.0 on Colab G4: deepseek41 & mistral5-flash)",
         "",
         "[colab]",
         f"session = {_toml_val(c.session)}",
@@ -775,6 +812,7 @@ def dump_toml(cfg: Config) -> str:
         f"max_context = {_toml_val(b.max_context)}",
         f"max_running = {_toml_val(b.max_running)}",
         f"kv = {_toml_val(b.kv)}",
+        f"kv_resident = {_toml_val(b.kv_resident)}",
         f"vision = {_toml_val(b.vision)}",
         f"spec = {_toml_val(b.spec)}",
         f"draft_experts = {_toml_val(b.draft_experts)}",
@@ -894,6 +932,8 @@ def set_config_value(cfg: Config, key: str, raw_value: str) -> tuple[Config, str
                     data["basalt"]["spec"] = 6
                 if str(data["basalt"].get("kv", "fp8")).strip().lower() == "int8":
                     data["basalt"]["kv"] = "fp8"
+                if str(data["basalt"].get("kv_resident", "auto")).strip().lower() == "host":
+                    data["basalt"]["kv_resident"] = "auto"
     updated = Config.from_dict(data)
     return updated, canonical, _flatten(updated.to_dict())[canonical]
 
@@ -909,6 +949,7 @@ class BootOverrides:
     model: str | None = None
     quant: str | None = None
     pack_url: str | None = None
+    kv_resident: str | None = None
     uncensor_scale: float | None = None
     profile: str | None = None
     routing_mode: str | None = None
@@ -933,6 +974,7 @@ class BootOverrides:
             model=None if raw.get("model") is None else str(raw["model"]).strip(),
             quant=None if raw.get("quant") is None else str(raw["quant"]).strip(),
             pack_url=None if raw.get("pack_url") is None else str(raw["pack_url"]).strip(),
+            kv_resident=None if raw.get("kv_resident") is None else str(raw["kv_resident"]).strip(),
             uncensor_scale=us,
             profile=None if raw.get("profile") is None else str(raw["profile"]).strip(),
             routing_mode=None if raw.get("routing_mode") is None else str(raw["routing_mode"]).strip(),
@@ -942,7 +984,7 @@ class BootOverrides:
     def to_dict(self) -> dict[str, Any]:
         fields = (
             "wait_gpu", "wait_gpu_min", "alloc_backend", "basalt_ref", "model", "quant", "pack_url",
-            "uncensor_scale", "profile", "routing_mode", "max_running",
+            "kv_resident", "uncensor_scale", "profile", "routing_mode", "max_running",
         )
         return {k: getattr(self, k) for k in fields if getattr(self, k) is not None}
 
@@ -983,6 +1025,8 @@ class BootOverrides:
                     want.basalt.quant = DEFAULT_QUANT
             if (m == "mistral5-flash" and want.basalt.kv == "fp16") or (m == "deepseek41" and want.basalt.kv == "int8"):
                 want.basalt.kv = "fp8"
+            if self.kv_resident is None and m == "deepseek41" and want.basalt.kv_resident == "host":
+                want.basalt.kv_resident = "auto"
         if self.quant is not None:
             q = quant_value(self.quant)
             if not q:
@@ -990,6 +1034,11 @@ class BootOverrides:
             want.basalt.quant = q
         if self.pack_url is not None:
             want.basalt.pack_url = self.pack_url.strip()
+        if self.kv_resident is not None:
+            kvr = kv_resident_value(self.kv_resident)
+            if not kvr:
+                raise ConfigError(f"invalid --kv-resident {self.kv_resident!r} (expected auto, host, or 0)")
+            want.basalt.kv_resident = kvr
         if self.uncensor_scale is not None:
             want.basalt.uncensor_scale = float(self.uncensor_scale)
             want.basalt.uncensor = want.basalt.uncensor_scale > 0.0
@@ -1014,6 +1063,15 @@ def config_meta() -> dict[str, Any]:
         "profiles": {k: dict(v) for k, v in PERFORMANCE_PROFILES.items()},
         "models": list(VALID_MODELS),
         "quants": list(VALID_QUANTS),
+        "model_quants": {
+            "deepseek41": list(DEEPSEEK_QUANTS),
+            "mistral5-flash": list(MISTRAL5_QUANTS),
+        },
+        "model_kvs": {
+            "deepseek41": ["fp8", "fp16"],
+            "mistral5-flash": ["fp8", "int8"],
+        },
+        "kv_residents": list(VALID_KV_RESIDENTS),
         "alloc_backends": list(VALID_ALLOC_BACKENDS),
         "hot_fields": sorted(HOT_FIELDS),
     }
