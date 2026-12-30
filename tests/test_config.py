@@ -48,7 +48,7 @@ class ConfigAndUnitTests(unittest.TestCase):
         u1214, s1214 = m.abliteration_for("ud-iq1_m")
         u_stq, s_stq = m.abliteration_for("stq-1.75")
         u_cust, s_cust = m.abliteration_for("custom", "https://example.test/DeepSeek-V4.1-Flash-1214-X.basalt")
-        u_m5, s_m5 = m.abliteration_for("mxfp4", model="mistral5-flash")
+        u_m5, s_m5 = m.abliteration_for("mxfp4", model="mistral5")
         self.assertIn("1214-abliterated", u1214)
         self.assertRegex(s1214, r"^[0-9a-f]{64}$")
         self.assertEqual((u_stq, s_stq), (u1214, s1214))
@@ -706,7 +706,7 @@ class ConfigAndUnitTests(unittest.TestCase):
         from basalt_colab import cli, clients, console, lifecycle, proxy
 
         m = manifest.load_manifest(self.p.vm_dir)
-        m5 = m.model("mistral5-flash")
+        m5 = m.model("mistral5")
         self.assertIsNotNone(m5)
         assert m5 is not None
         self.assertEqual(m.basalt_models, "deepseek41,mistral5")
@@ -722,22 +722,23 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(base.basalt.effective_kv_resident, "0")
         self.assertEqual(base.basalt.effective_model_alias, "DeepSeek-V4.1-Flash-1214-STQ-1.75")
 
-        # BootOverrides --model mistral5-flash resolves mxfp4, spec=4, Host RAM KV, vision=dynamic, uncensor=1
+        # BootOverrides --model mistral5 resolves mxfp4, spec=4, Host RAM KV, vision=dynamic, uncensor=1
+        self.assertEqual(config.model_value("mistral5-flash"), "mistral5")
         ov = config.BootOverrides(model="m5f")
         m5_cfg = ov.apply_to(base, manifest=m)
-        self.assertEqual(m5_cfg.basalt.model, "mistral5-flash")
+        self.assertEqual(m5_cfg.basalt.model, "mistral5")
         self.assertEqual(m5_cfg.basalt.quant, "mxfp4")
         self.assertEqual(m5_cfg.basalt.effective_spec, 4)
         self.assertEqual(m5_cfg.basalt.effective_kv_resident, "host")
         self.assertEqual(m5_cfg.basalt.vision, "dynamic")
         self.assertEqual(m5_cfg.basalt.effective_model_alias, "Mistral-5-Flash-Preview-MXFP4")
         self.assertEqual(m5_cfg.describe_uncensor(), "uncensored")
-        self.assertIn("mistral5-flash ·", m5_cfg.describe_engine())
+        self.assertIn("mistral5 ·", m5_cfg.describe_engine())
         self.assertIn("Host RAM KV", m5_cfg.describe_engine())
         self.assertNotIn("experimental", m5_cfg.describe_engine().lower())
 
         bv = m5_cfg.boot_vars(manifest=m)
-        self.assertEqual(bv["MODEL_FAMILY"], "mistral5-flash")
+        self.assertEqual(bv["MODEL_FAMILY"], "mistral5")
         self.assertEqual(bv["MODEL_QUANT"], "mxfp4")
         self.assertEqual(bv["MODEL_ALIAS"], "Mistral-5-Flash-Preview-MXFP4")
         self.assertEqual(bv["SPEC_MAX"], "4")
@@ -750,7 +751,7 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(bv["MODEL_URL"], m5.pack_url)
 
         # Opt-out of Host RAM KV and abliteration via BootOverrides
-        m5_vram_orig = config.BootOverrides(model="mistral5-flash", kv_resident="0", uncensor_scale=0.0).apply_to(base, manifest=m)
+        m5_vram_orig = config.BootOverrides(model="mistral5", kv_resident="0", uncensor_scale=0.0).apply_to(base, manifest=m)
         self.assertEqual(m5_vram_orig.basalt.effective_kv_resident, "0")
         self.assertIn("VRAM KV", m5_vram_orig.describe_engine())
         self.assertEqual(m5_vram_orig.describe_uncensor(), "original")
@@ -760,28 +761,28 @@ class ConfigAndUnitTests(unittest.TestCase):
 
         # Cross-model quant and kv_resident mismatches fail validation cleanly
         with self.assertRaises(config.ConfigError):
-            config.BootOverrides(model="mistral5-flash", quant="ud-iq1_m").apply_to(base, manifest=m)
+            config.BootOverrides(model="mistral5", quant="ud-iq1_m").apply_to(base, manifest=m)
         with self.assertRaises(config.ConfigError):
             config.BootOverrides(quant="mxfp4").apply_to(base, manifest=m)
         with self.assertRaises(config.ConfigError):
             config.BootOverrides(kv_resident="host").apply_to(base, manifest=m)
 
         # Round-trip TOML + set_config_value model & kv_resident switching
-        sw, key, val = config.set_config_value(base, "model", "mistral5-flash")
-        self.assertEqual((key, val, sw.basalt.quant, sw.basalt.spec), ("basalt.model", "mistral5-flash", "mxfp4", 4))
+        sw, key, val = config.set_config_value(base, "model", "mistral5")
+        self.assertEqual((key, val, sw.basalt.quant, sw.basalt.spec), ("basalt.model", "mistral5", "mxfp4", 4))
         sw_host, _, _ = config.set_config_value(sw, "kv_resident", "ram")
         self.assertEqual(sw_host.basalt.kv_resident, "host")
         reparsed = config.parse_toml(config.dump_toml(sw_host))
-        self.assertEqual((reparsed.basalt.model, reparsed.basalt.quant, reparsed.basalt.kv_resident), ("mistral5-flash", "mxfp4", "host"))
+        self.assertEqual((reparsed.basalt.model, reparsed.basalt.quant, reparsed.basalt.kv_resident), ("mistral5", "mxfp4", "host"))
         back, _, _ = config.set_config_value(sw_host, "model", "deepseek41")
         self.assertEqual((back.basalt.model, back.basalt.quant, back.basalt.spec, back.basalt.kv_resident), ("deepseek41", "stq-1.75", 6, "auto"))
 
         # Env overrides BASALT_COLAB_MODEL & BASALT_COLAB_KV_RESIDENT
-        with mock.patch.dict(os.environ, {"BASALT_COLAB_MODEL": "mistral5-flash", "BASALT_COLAB_KV_RESIDENT": "vram"}, clear=False):
+        with mock.patch.dict(os.environ, {"BASALT_COLAB_MODEL": "mistral5", "BASALT_COLAB_KV_RESIDENT": "vram"}, clear=False):
             env_cfg = config.apply_env_overrides(base)
-        self.assertEqual((env_cfg.basalt.model, env_cfg.basalt.quant, env_cfg.basalt.kv_resident), ("mistral5-flash", "mxfp4", "0"))
+        self.assertEqual((env_cfg.basalt.model, env_cfg.basalt.quant, env_cfg.basalt.kv_resident), ("mistral5", "mxfp4", "0"))
 
-        # Per-model KV format validation: mistral5-flash allows fp8/int8 (rejects fp16); deepseek41 allows fp8/fp16 (rejects int8)
+        # Per-model KV format validation: mistral5 allows fp8/int8 (rejects fp16); deepseek41 allows fp8/fp16 (rejects int8)
         m5_int8, _, _ = config.set_config_value(sw, "kv", "int8")
         self.assertEqual(m5_int8.basalt.kv, "int8")
         with self.assertRaises(config.ConfigError):
@@ -822,12 +823,12 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(mgr.activity(), "warming up")
 
         # CLI parser accepts --model and --kv-resident on up/restart; Console HTML exposes model switcher
-        ns = cli.build_parser().parse_args(["up", "-d", "--model", "mistral5-flash", "--kv-resident", "0"])
-        self.assertEqual((ns.model, ns.kv_resident), ("mistral5-flash", "0"))
+        ns = cli.build_parser().parse_args(["up", "-d", "--model", "mistral5", "--kv-resident", "0"])
+        self.assertEqual((ns.model, ns.kv_resident), ("mistral5", "0"))
         meta = config.config_meta()
-        self.assertIn("mistral5-flash", meta["models"])
-        self.assertEqual(meta["model_quants"]["mistral5-flash"], list(config.MISTRAL5_QUANTS))
-        self.assertEqual(meta["model_kvs"]["mistral5-flash"], ["fp8", "int8"])
+        self.assertIn("mistral5", meta["models"])
+        self.assertEqual(meta["model_quants"]["mistral5"], list(config.MISTRAL5_QUANTS))
+        self.assertEqual(meta["model_kvs"]["mistral5"], ["fp8", "int8"])
         self.assertEqual(meta["kv_residents"], list(config.VALID_KV_RESIDENTS))
         html = console.render_console_html()
         self.assertIn(b'id="qModel"', html)
@@ -888,36 +889,36 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual((c1.basalt.quant, c1.basalt.pack_url), ("stq-1.75", ""))
 
         # 2. Switching model while quant == "custom" WITHOUT a new pack_url resets quant & clears cross-model pack_url
-        c2, _, _ = config.set_config_value(base, "model", "mistral5-flash")
-        self.assertEqual((c2.basalt.model, c2.basalt.quant, c2.basalt.pack_url), ("mistral5-flash", "mxfp4", ""))
+        c2, _, _ = config.set_config_value(base, "model", "mistral5")
+        self.assertEqual((c2.basalt.model, c2.basalt.quant, c2.basalt.pack_url), ("mistral5", "mxfp4", ""))
 
         # 3. BootOverrides switching model without explicit pack_url also clears old model's custom pack_url
-        c3 = config.BootOverrides(model="mistral5-flash").apply_to(base, manifest=m)
-        self.assertEqual((c3.basalt.model, c3.basalt.quant, c3.basalt.pack_url), ("mistral5-flash", "mxfp4", ""))
+        c3 = config.BootOverrides(model="mistral5").apply_to(base, manifest=m)
+        self.assertEqual((c3.basalt.model, c3.basalt.quant, c3.basalt.pack_url), ("mistral5", "mxfp4", ""))
 
         # 4. BootOverrides switching model WITH an explicit pack_url keeps custom + new URL
-        c4 = config.BootOverrides(model="mistral5-flash", pack_url="https://example.test/m5f.basalt").apply_to(
+        c4 = config.BootOverrides(model="mistral5", pack_url="https://example.test/m5f.basalt").apply_to(
             base, manifest=m
         )
         self.assertEqual(
             (c4.basalt.model, c4.basalt.quant, c4.basalt.pack_url),
-            ("mistral5-flash", "custom", "https://example.test/m5f.basalt"),
+            ("mistral5", "custom", "https://example.test/m5f.basalt"),
         )
 
         # 5. Env override switching model clears stale custom pack_url unless BASALT_COLAB_PACK_URL is also set
         old_env = {k: os.environ.get(k) for k in ("BASALT_COLAB_MODEL", "BASALT_COLAB_QUANT", "BASALT_COLAB_PACK_URL")}
         try:
-            os.environ["BASALT_COLAB_MODEL"] = "mistral5-flash"
+            os.environ["BASALT_COLAB_MODEL"] = "mistral5"
             os.environ.pop("BASALT_COLAB_QUANT", None)
             os.environ.pop("BASALT_COLAB_PACK_URL", None)
             c5 = config.apply_env_overrides(base)
-            self.assertEqual((c5.basalt.model, c5.basalt.quant, c5.basalt.pack_url), ("mistral5-flash", "mxfp4", ""))
+            self.assertEqual((c5.basalt.model, c5.basalt.quant, c5.basalt.pack_url), ("mistral5", "mxfp4", ""))
 
             os.environ["BASALT_COLAB_PACK_URL"] = "https://example.test/m5f-env.basalt"
             c6 = config.apply_env_overrides(base)
             self.assertEqual(
                 (c6.basalt.model, c6.basalt.quant, c6.basalt.pack_url),
-                ("mistral5-flash", "custom", "https://example.test/m5f-env.basalt"),
+                ("mistral5", "custom", "https://example.test/m5f-env.basalt"),
             )
         finally:
             for k, v in old_env.items():

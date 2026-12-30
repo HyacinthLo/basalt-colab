@@ -126,7 +126,7 @@ if [ -f "$V/abliterate.c" ]; then
   fi
 fi
 
-# Only compile engram_transcode when streaming Engram transcode is active (skip on mistral5-flash & ud-iq1_m).
+# Only compile engram_transcode when streaming Engram transcode is active (skip on mistral5 & ud-iq1_m).
 if [ -n "${ENGRAM_TRANSCODE_MODE:-}" ] && [ -f "$V/engram_transcode.c" ]; then
   TC_SRC_SHA=$(cat "$V/engram_transcode.c" "$V/engram_transcode_core.h" 2>/dev/null | sha256sum | awk '{print $1}')
   if [ ! -x "$D/engram_transcode" ] || [ "$(cat "$D/engram_transcode.c.sha256" 2>/dev/null)" != "$TC_SRC_SHA" ]; then

@@ -221,7 +221,7 @@ def verify_section_sha256(file_path: Path, rel_offset: int, length: int, expecte
 def render_serve_config(env: Mapping[str, str]) -> dict[str, Any]:
     """Builds the Basalt v0.12.0 v2 JSON server configuration from VM environment variables."""
     fam = env.get("MODEL_FAMILY", "deepseek41").strip().lower()
-    is_m5 = fam == "mistral5-flash"
+    is_m5 = fam == "mistral5"
     ar = env.get("ANSWER_ROOM", "auto")
     spec = int(env.get("SPEC_MAX", "6"))
     max_running = int(env.get("MAX_RUNNING", "0"))

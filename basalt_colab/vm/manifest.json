@@ -37,7 +37,7 @@
         }
       }
     },
-    "mistral5-flash": {
+    "mistral5": {
       "default_quant": "mxfp4",
       "default_spec": 4,
       "default_kv_resident": "host",

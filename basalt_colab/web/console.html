@@ -208,7 +208,7 @@
         <span class="qgroup">Model:
           <select id="qModel" onchange="onQuickModelChange(this.value)">
             <option value="deepseek41">deepseek41</option>
-            <option value="mistral5-flash">mistral5-flash</option>
+            <option value="mistral5">mistral5</option>
           </select>
         </span>
         <span class="qgroup">Quant:
@@ -613,19 +613,19 @@ let configMeta = {
     "solo":     { max_running: 1, routing_mode: "exact",    vram_reserve_mib: 400 },
     "balanced": { max_running: 0, routing_mode: "balanced", vram_reserve_mib: 450 },
   },
-  models: ["deepseek41", "mistral5-flash"],
+  models: ["deepseek41", "mistral5"],
   quants: ["stq-1.75", "ud-iq1_m", "mxfp4", "custom"],
   model_quants: {
     "deepseek41": ["stq-1.75", "ud-iq1_m", "custom"],
-    "mistral5-flash": ["mxfp4", "custom"],
+    "mistral5": ["mxfp4", "custom"],
   },
   model_kvs: {
     "deepseek41": ["fp8", "fp16"],
-    "mistral5-flash": ["fp8", "int8"],
+    "mistral5": ["fp8", "int8"],
   },
   model_defaults: {
     "deepseek41": { default_quant: "stq-1.75", default_spec: 6, default_kv_resident: "0", valid_kvs: ["fp8", "fp16"] },
-    "mistral5-flash": { default_quant: "mxfp4", default_spec: 4, default_kv_resident: "host", valid_kvs: ["fp8", "int8"] },
+    "mistral5": { default_quant: "mxfp4", default_spec: 4, default_kv_resident: "host", valid_kvs: ["fp8", "int8"] },
   },
   pack_labels: {
     "stq-1.75": "stq-1.75 (1214 STQ default)",
@@ -642,7 +642,7 @@ function _tomlLiteral(v) {
 function _quantsForModel(model) {
   const mq = configMeta.model_quants || {};
   if (Array.isArray(mq[model]) && mq[model].length) return mq[model];
-  return model === "mistral5-flash" ? ["mxfp4", "custom"] : ["stq-1.75", "ud-iq1_m", "custom"];
+  return model === "mistral5" ? ["mxfp4", "custom"] : ["stq-1.75", "ud-iq1_m", "custom"];
 }
 
 function _syncQuantOptions(model) {

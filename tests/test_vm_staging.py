@@ -79,7 +79,7 @@ class VmStagingTests(unittest.TestCase):
         self.assertNotIn("route-tail-skip", doc_s["engine"])
 
         # Mistral 5 Flash defaults KV_RESIDENT=auto -> kv-resident="host" (Host RAM KV) and omits draft-experts
-        env_m5_auto = dict(env, MODEL_FAMILY="mistral5-flash", MODEL_ALIAS="Mistral-5-Flash-Preview-MXFP4", SPEC_MAX="4", KV_RESIDENT="auto")
+        env_m5_auto = dict(env, MODEL_FAMILY="mistral5", MODEL_ALIAS="Mistral-5-Flash-Preview-MXFP4", SPEC_MAX="4", KV_RESIDENT="auto")
         self.assertEqual(subprocess.run([sys.executable, pack_cli, "render-serve-config", str(cfg_path)], env=env_m5_auto).returncode, 0)
         doc_m5 = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(doc_m5["models"][0]["kv-resident"], "host")
@@ -424,7 +424,7 @@ class VmStagingTests(unittest.TestCase):
         self.assertEqual(applied.basalt.quant, "stq-1.75")
         self.assertEqual(applied.basalt.model, "deepseek41")
         with self.assertRaises(config.ConfigError):
-            config.BootOverrides(model="mistral5-flash", quant="stq-1.75").apply_to(base, manifest=m)
+            config.BootOverrides(model="mistral5", quant="stq-1.75").apply_to(base, manifest=m)
 
         sys.path.insert(0, str(self.p.vm_dir))
         try:

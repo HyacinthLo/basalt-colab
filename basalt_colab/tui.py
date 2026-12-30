@@ -386,7 +386,7 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
         return None
     print(f"{paint('Configuration', 'bold')}  {paint('Enter keeps the value in brackets', 'dim')}\n")
     new = cfg.clone()
-    new.basalt.model = pick("Model family", "deepseek41 (default) | mistral5-flash", cfg.basalt.model, model_value)
+    new.basalt.model = pick("Model family", "deepseek41 (default) | mistral5", cfg.basalt.model, model_value)
     if new.basalt.is_mistral5:
         default_q = cfg.basalt.quant if cfg.basalt.quant in MISTRAL5_QUANTS else "mxfp4"
         new.basalt.quant = pick(

@@ -98,10 +98,10 @@ USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash & Mistral 5 Flash
 usage: basalt-colab COMMAND [options]
   up [opts]                            start G4 (~1.5-2 min DS4.1 / ~2.5-4 min M5F), print endpoints & live status
      -d, --detach, --no-watch          return immediately after G4 is ready (skip watch view)
-     --model M                         deepseek41 (default) | mistral5-flash
-     --quant Q                         stq-1.75 (default) | ud-iq1_m | mxfp4 (mistral5-flash) | custom
+     --model M                         deepseek41 (default) | mistral5
+     --quant Q                         stq-1.75 (default) | ud-iq1_m | mxfp4 (mistral5) | custom
      --pack-url URL                    override .basalt URL (required for custom)
-     --kv-resident M                   auto (default: host RAM on mistral5-flash) | host | 0 (VRAM)
+     --kv-resident M                   auto (default: host RAM on mistral5) | host | 0 (VRAM)
      --profile P                       exact (default, lossless) | solo (1 slot, 400M res) | balanced (opt-in lossy)
      --routing-mode M                  exact (default, lossless) | balanced (opt-in lossy: route-prior 0.1 + tail-skip 5)
      --max-running N                   max concurrent slots (0=engine default 1; 2..64 concurrent)
@@ -623,10 +623,10 @@ def _ask_effort_type(raw: str) -> str:
 
 def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-d", "--detach", "--no-watch", dest="detach", action="store_true", help="return immediately after G4 is ready")
-    p.add_argument("--model", help="deepseek41 (default) | mistral5-flash")
+    p.add_argument("--model", help="deepseek41 (default) | mistral5")
     p.add_argument("--quant", help="stq-1.75 (1214 STQ default) | ud-iq1_m (1214 fast boot) | mxfp4 | custom")
     p.add_argument("--pack-url", dest="pack_url", help="override .basalt URL (required for custom)")
-    p.add_argument("--kv-resident", dest="kv_resident", help="auto (host RAM on mistral5-flash) | host | 0 (VRAM)")
+    p.add_argument("--kv-resident", dest="kv_resident", help="auto (host RAM on mistral5) | host | 0 (VRAM)")
     p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")
     p.add_argument("--routing-mode", dest="routing_mode", help="exact (default, lossless) | balanced (opt-in lossy)")
     p.add_argument("--max-running", dest="max_running", type=int, help="max concurrent slots (0=default 1, 1-64)")

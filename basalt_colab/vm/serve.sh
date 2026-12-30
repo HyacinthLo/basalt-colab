@@ -37,7 +37,7 @@ python3 "$V/_basalt_pack.py" render-serve-config "$R/basalt_config.json"
 if [ -d /mnt/ram/pydeps ]; then
   export PYTHONPATH="/mnt/ram/pydeps${PYTHONPATH:+:$PYTHONPATH}"
 fi
-if [ "$MODEL_FAMILY" != "mistral5-flash" ]; then
+if [ "$MODEL_FAMILY" != "mistral5" ]; then
   export BASALT_ENGRAM_FILE="$ENGRAM_PATH"
   if [ "${BASALT_ENGRAM_LAZY_OPEN:-0}" = 1 ] && [ -n "${BASALT_ENGRAM_LAYOUT:-}" ]; then
     export BASALT_ENGRAM_LAZY_OPEN=1

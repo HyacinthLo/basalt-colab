@@ -38,12 +38,12 @@ MODEL_ALIASES = {
     "deepseek-v4.1-flash": "deepseek41",
     "deepseek": "deepseek41",
     "ds41": "deepseek41",
-    "mistral5-flash": "mistral5-flash",
-    "mistral5": "mistral5-flash",
-    "mistral-5-flash": "mistral5-flash",
-    "mistral-5-flash-preview": "mistral5-flash",
-    "m5f": "mistral5-flash",
-    "m5-flash": "mistral5-flash",
+    "mistral5": "mistral5",
+    "mistral5-flash": "mistral5",
+    "mistral-5-flash": "mistral5",
+    "mistral-5-flash-preview": "mistral5",
+    "m5f": "mistral5",
+    "m5-flash": "mistral5",
 }
 
 QUANT_ALIASES = {
@@ -73,7 +73,7 @@ QUANT_DEFAULT_MODEL_ALIAS: dict[str, str] = {
 DEFAULT_QUANT = _DEFAULT_MANIFEST.default_model_spec.default_quant
 DEFAULT_MODEL_ALIAS = _DEFAULT_MANIFEST.default_pack.model_alias
 DEEPSEEK_QUANTS = _DEFAULT_MANIFEST.models["deepseek41"].quants
-MISTRAL5_QUANTS = _DEFAULT_MANIFEST.models["mistral5-flash"].quants
+MISTRAL5_QUANTS = _DEFAULT_MANIFEST.models["mistral5"].quants
 VALID_QUANTS = (*_DEFAULT_MANIFEST.packs.keys(), "custom")
 VALID_DRAFT_EXPERTS = (0, 32, 64, 96, 128)
 VALID_KV_RESIDENTS = ("auto", "host", "0")
@@ -107,7 +107,7 @@ class ConfigError(ValueError):
 
 
 def model_value(text: str) -> str | None:
-    """Normalizes model family presets (deepseek41 [default] or mistral5-flash)."""
+    """Normalizes model family presets (deepseek41 [default] or mistral5)."""
     return MODEL_ALIASES.get(str(text).strip().lower().replace("_", "-"))
 
 
@@ -117,7 +117,7 @@ def quant_value(text: str) -> str | None:
 
 
 def kv_resident_value(text: str | int) -> str | None:
-    """Normalizes KV cache residency: auto (host RAM on mistral5-flash), host (RAM), or 0 (VRAM)."""
+    """Normalizes KV cache residency: auto (host RAM on mistral5), host (RAM), or 0 (VRAM)."""
     if isinstance(text, bool):
         return None
     if isinstance(text, int):
@@ -286,7 +286,7 @@ class BasaltConfig:
 
     @property
     def is_mistral5(self) -> bool:
-        return self.model == "mistral5-flash"
+        return self.model == "mistral5"
 
     @property
     def effective_quant(self) -> str:
@@ -360,7 +360,7 @@ class Config:
         if self.basalt.is_mistral5:
             kv_loc = "Host RAM KV" if self.basalt.effective_kv_resident == "host" else "VRAM KV"
             return (
-                f"mistral5-flash · {ref}{self.basalt.effective_quant.upper()} · "
+                f"mistral5 · {ref}{self.basalt.effective_quant.upper()} · "
                 f"{short_context(self.basalt.max_context)}×{slots} {self.basalt.kv.upper()} {kv_loc} · "
                 f"vision {self.basalt.vision} · spec {self.basalt.effective_spec}"
             )
@@ -512,7 +512,7 @@ class Config:
         m_parsed = model_value(m_in)
         if m_parsed is None:
             raise ConfigError(f"basalt.model must be one of {VALID_MODELS}, got {m_in!r}")
-        default_q = "mxfp4" if m_parsed == "mistral5-flash" else db.quant
+        default_q = "mxfp4" if m_parsed == "mistral5" else db.quant
         q_in = b_raw.get("quant", default_q)
         q_parsed = quant_value(q_in)
         if q_parsed is None:
@@ -544,7 +544,7 @@ class Config:
             kv=str(b_raw.get("kv", db.kv)).strip().lower(),
             kv_resident=kvr_parsed,
             vision=str(b_raw.get("vision", db.vision)).strip().lower(),
-            spec=int(b_raw.get("spec", 4 if m_parsed == "mistral5-flash" else db.spec)),
+            spec=int(b_raw.get("spec", 4 if m_parsed == "mistral5" else db.spec)),
             draft_experts=int(b_raw.get("draft_experts", db.draft_experts)),
             routing_mode=rt_parsed,
             pool_workers=int(b_raw.get("pool_workers", db.pool_workers)),
@@ -802,7 +802,7 @@ def _toml_val(v: Any) -> str:
 
 def dump_toml(cfg: Config) -> str:
     """Serializes Config to a clean, human-readable TOML document."""
-    lines = ["# basalt-colab configuration (Basalt v0.12.0 on Colab G4: deepseek41 & mistral5-flash)", ""]
+    lines = ["# basalt-colab configuration (Basalt v0.12.0 on Colab G4: deepseek41 & mistral5)", ""]
     for header, obj in (("[colab]", cfg.colab), ("[proxy]", cfg.proxy), ("[basalt]", cfg.basalt)):
         lines.append(header)
         for f in dc_fields(obj):

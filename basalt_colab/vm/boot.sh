@@ -144,7 +144,7 @@ ensure_pfetch_c() {
 ensure_pfetch_c
 
 # Mainline Mistral 5 Flash 422B path (adaptive NVMe / zero-disk LD_PRELOAD vfile stream + compact RAM abliteration overlay + Host RAM KV)
-if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
+if [ "$MODEL_FAMILY" = "mistral5" ]; then
   TMPFS_GIB=$(awk '/MemTotal/ {print int($2/1048576) - 6}' /proc/meminfo)
   mountpoint -q /mnt/ram || mount -t tmpfs -o size=${TMPFS_GIB}G tmpfs /mnt/ram
   STAGE_WORK="$SSD_DIR/stage_flash"
@@ -164,7 +164,7 @@ if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
   if [ "$NEED_ABLIT" = 1 ]; then
     fetch_abliteration_bg
     wait "$!"
-    seen FAILED && { wait "$PID_BUILD" 2>/dev/null || true; st "mistral5-flash abliteration fetch FAILED, stopping"; exit 1; }
+    seen FAILED && { wait "$PID_BUILD" 2>/dev/null || true; st "mistral5 abliteration fetch FAILED, stopping"; exit 1; }
   fi
   PACK_FILENAME=$(python3 -c 'import os, urllib.parse; p = os.path.basename(urllib.parse.urlsplit(os.environ["MODEL_URL"]).path); print(p if p.endswith(".basalt") else "Mistral-5-Flash-Preview-MXFP4.basalt")')
   STAGE_EXTRA_ARGS=()
@@ -186,12 +186,12 @@ if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
     && st "flash staged ($STAGE_WORK)" || st "flash stage FAILED ($(tail -3 "$R/fetch.log" 2>/dev/null | tr '\n' ' '))"; } &
   PID_STAGE=$!
   wait "$PID_BUILD" "$PID_STAGE"
-  seen FAILED && { st "mistral5-flash fetch/build FAILED, stopping"; exit 1; }
+  seen FAILED && { st "mistral5 fetch/build FAILED, stopping"; exit 1; }
   # shellcheck source=/dev/null
   source "$STAGE_WORK/stage_env.sh"
   export MODEL_PATH="$FLASH_PACK_PATH"
   export FLASH_LD_PRELOAD FLASH_VFILE_CONFIG
-  st "storage plan mode=${FLASH_STAGE_TIER:-ld_preload} family=mistral5-flash kv_resident=$KV_RESIDENT ssd_dir=$SSD_DIR"
+  st "storage plan mode=${FLASH_STAGE_TIER:-ld_preload} family=mistral5 kv_resident=$KV_RESIDENT ssd_dir=$SSD_DIR"
 
   if [ "$NEED_ABLIT" = 1 ]; then
     printf '%s\n' "$FLASH_GGUF_TARGET_PATH" > "$ABLIT_INPROG"
