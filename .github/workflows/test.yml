@@ -5,71 +5,145 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  unit-matrix:
-    name: Unit & CLI (${{ matrix.os }}, py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.11", "3.12"]
-        exclude:
-          - os: macos-latest
-            python-version: "3.11"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install package (zero third-party deps)
-        run: python -m pip install --no-build-isolation --no-deps -e . || python -m pip install --no-deps -e .
-      - name: Compile check
-        run: python -m compileall -q basalt_colab tests
-      - name: Run cross-platform unit tests
-        run: python -m unittest tests/test_config.py tests/test_mcp.py -v
-      - name: Verify CLI entrypoint & packaged assets
-        shell: python
-        run: |
-          import subprocess, sys
-          from basalt_colab.console import render_console_html
-          html = render_console_html()
-          assert b"/_control/events" in html, "console.html asset missing or outdated"
-          r_ver = subprocess.run([sys.executable, "-m", "basalt_colab", "--version"], capture_output=True, text=True)
-          assert r_ver.returncode == 0 and "basalt-colab" in r_ver.stdout, r_ver.stdout + r_ver.stderr
-          r_help = subprocess.run([sys.executable, "-m", "basalt_colab", "up", "--help"], capture_output=True, text=True)
-          assert r_help.returncode == 0 and "--quant" in r_help.stdout, r_help.stdout + r_help.stderr
-          r_bad = subprocess.run([sys.executable, "-m", "basalt_colab", "up", "--qunat", "ud-iq2_xxs"], capture_output=True, text=True)
-          assert r_bad.returncode == 2, f"expected exit 2 on unknown flag, got {r_bad.returncode}: {r_bad.stderr}"
-
-  integration-linux:
-    name: Full Lifecycle Integration & Lint (Ubuntu)
+  static-checks:
+    name: Static Checks, C & Shell (Ubuntu)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Static analysis (ruff & mypy, dev-only CI guardrail)
+      - name: Static analysis (pinned ruff & mypy)
         run: |
-          python -m pip install --quiet ruff mypy
+          python -m pip install --quiet "ruff==0.17.8" "mypy==2.5.0"
           ruff check basalt_colab
+          ruff check --no-respect-gitignore --exclude "" --select F,B basalt_colab/vm tests
           mypy basalt_colab
-      - name: Shell syntax check (VM scripts)
-        run: bash -n basalt_colab/vm/*.sh
+      - name: C strict compile check (VM native helpers)
+        run: |
+          gcc -O2 -Wall -Wextra -Werror -fopenmp -DABLITERATE_STANDALONE basalt_colab/vm/abliterate.c -lm -o /tmp/abliterate_ci
+          gcc -O2 -Wall -Wextra -Werror -shared -fPIC basalt_colab/vm/basalt_vfile.c -ldl -o /tmp/basalt_vfile_ci.so
+          rm -f /tmp/abliterate_ci /tmp/basalt_vfile_ci.so
+      - name: Shell syntax & ShellCheck (VM scripts)
+        run: |
+          bash -n basalt_colab/vm/*.sh
+          shellcheck -S warning basalt_colab/vm/*.sh
       - name: Console HTML inline JS syntax check
         run: |
           node -e '
-            const fs = require("fs"), vm = require("vm");
+            const fs = require("fs"), os = require("os"), path = require("path"), vm = require("vm"), cp = require("child_process");
             const html = fs.readFileSync("basalt_colab/web/console.html", "utf8");
-            const m = html.match(/<script>([\s\S]*?)<\/script>/);
-            if (!m) throw new Error("missing <script> tag");
-            new vm.Script(m[1]);
-            console.log("console.html JS syntax OK (" + m[1].length + " chars)");
+            const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+            if (!scripts.length) throw new Error("missing <script> tags");
+            let checked = 0;
+            for (const [, attrs, code] of scripts) {
+              if (/\btype\s*=\s*["\x27]?module\b/i.test(attrs)) {
+                const tmp = path.join(os.tmpdir(), `console-check-${process.pid}-${checked}.mjs`);
+                try {
+                  fs.writeFileSync(tmp, code, "utf8");
+                  cp.execFileSync(process.execPath, ["--check", tmp], { stdio: "inherit" });
+                } finally {
+                  try { fs.unlinkSync(tmp); } catch {}
+                }
+              } else {
+                new vm.Script(code);
+              }
+              checked++;
+            }
+            console.log(`console.html JS syntax OK (${checked} script block(s))`);
           '
-      - name: Run full unittest suite (unit + offline proxy/lifecycle integration)
+
+  test-matrix:
+    name: Wheel, CLI & Tests (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build, verify & install wheel (zero runtime deps)
+        shell: python
+        run: |
+          import pathlib, subprocess, sys, tempfile, zipfile
+
+          required_assets = [
+              "basalt_colab/vm/manifest.json",
+              "basalt_colab/vm/boot.sh",
+              "basalt_colab/vm/build.sh",
+              "basalt_colab/vm/serve.sh",
+              "basalt_colab/vm/wave_fetch.sh",
+              "basalt_colab/vm/patch_basalt.py",
+              "basalt_colab/vm/basalt_jobs.py",
+              "basalt_colab/vm/stage_flash.py",
+              "basalt_colab/vm/abliterate_basalt.py",
+              "basalt_colab/vm/abliterate.c",
+              "basalt_colab/vm/basalt_vfile.c",
+              "basalt_colab/vm/pfetch.py",
+              "basalt_colab/vm/gate.py",
+              "basalt_colab/web/console.html",
+              "basalt_colab/keyring_shim/basalt_colab_keyring.py",
+          ]
+          with tempfile.TemporaryDirectory(prefix="bcolab-wheel-") as td:
+              subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", td, "."], check=True)
+              wheels = sorted(pathlib.Path(td).glob("*.whl"))
+              assert len(wheels) == 1, f"expected 1 wheel, got {wheels}"
+              whl = wheels[0]
+
+              with zipfile.ZipFile(whl) as zf:
+                  names = set(zf.namelist())
+                  missing = [p for p in required_assets if p not in names]
+                  assert not missing, f"wheel missing packaged assets: {missing}"
+                  meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
+                  meta_text = zf.read(meta_name).decode("utf-8")
+                  req_lines = [ln for ln in meta_text.splitlines() if ln.startswith("Requires-Dist:")]
+                  assert not req_lines, f"expected zero runtime dependencies, found: {req_lines}"
+
+              subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", str(whl)], check=True)
+              print(f"Verified & installed {whl.name} ({len(names)} entries, 0 runtime deps)")
+      - name: Compile check
+        run: python -m compileall -q basalt_colab tests
+      - name: Run unittest suite (unit + Linux offline lifecycle integration)
         run: python -m unittest discover -s tests -v
+      - name: Verify installed CLI entrypoint & packaged assets
+        shell: python
+        run: |
+          import shutil, subprocess, sys, tempfile
+
+          # Run from an isolated temp directory so Python loads the installed wheel, not the repo checkout
+          cwd = tempfile.gettempdir()
+          probe = (
+              "from basalt_colab.colab import missing_vm_files; "
+              "from basalt_colab.console import render_console_html; "
+              "from basalt_colab.paths import PACKAGE_DIR; "
+              "assert not missing_vm_files(PACKAGE_DIR / 'vm'); "
+              "assert b'/_control/events' in render_console_html()"
+          )
+          r_imp = subprocess.run([sys.executable, "-I", "-c", probe], cwd=cwd, capture_output=True, text=True)
+          assert r_imp.returncode == 0, r_imp.stdout + r_imp.stderr
+
+          cli_bin = shutil.which("basalt-colab")
+          assert cli_bin, "basalt-colab console script not found on PATH"
+          r_ver = subprocess.run([cli_bin, "--version"], cwd=cwd, capture_output=True, text=True)
+          assert r_ver.returncode == 0 and "basalt-colab" in r_ver.stdout, r_ver.stdout + r_ver.stderr
+
+          r_help = subprocess.run([sys.executable, "-m", "basalt_colab", "up", "--help"], cwd=cwd, capture_output=True, text=True)
+          assert r_help.returncode == 0 and "--quant" in r_help.stdout and "--kv-resident" in r_help.stdout, r_help.stdout + r_help.stderr
+
+          r_bad = subprocess.run([sys.executable, "-m", "basalt_colab", "up", "--qunat", "ud-iq2_xxs"], cwd=cwd, capture_output=True, text=True)
+          assert r_bad.returncode == 2, f"expected exit 2 on unknown flag, got {r_bad.returncode}: {r_bad.stderr}"
+          print(f"Verified installed CLI entrypoint: {cli_bin} ({r_ver.stdout.strip()})")

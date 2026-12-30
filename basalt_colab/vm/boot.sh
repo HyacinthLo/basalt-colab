@@ -254,9 +254,9 @@ EOF
 
   bash $V/serve.sh
   st "server started"
-  for k in $(seq 1 120); do
+  for _ in $(seq 1 120); do
     curl -sf -o /dev/null -H "$(hdr)" http://127.0.0.1:$PORT/health && { st "basalt http ready"; break; }
-    [ -d /proc/$(cat $R/server.pid) ] || { st "server died ($(tail -5 $R/server.log 2>/dev/null | tr '\n' ' '))"; exit 1; }
+    [ -s "$R/server.pid" ] && [ -d "/proc/$(cat "$R/server.pid")" ] || { st "server died ($(tail -5 $R/server.log 2>/dev/null | tr '\n' ' '))"; exit 1; }
     sleep 0.5
   done
 
@@ -279,7 +279,7 @@ EOF
     > $R/warmup.json && st "first token (warmup done)" || { st "warmup FAILED"; exit 1; }
 
   setsid nohup python3 $V/gate.py 18080 $PORT > $R/gate.log 2>&1 < /dev/null &
-  for k in $(seq 1 50); do grep -q "gate open" $R/gate.log 2>/dev/null && break; sleep 0.1; done
+  for _ in $(seq 1 50); do grep -q "gate open" $R/gate.log 2>/dev/null && break; sleep 0.1; done
   grep -q "gate open" $R/gate.log && st "gate open 18080" || st "gate FAILED"
 
   if [ -n "${MAX_HOURS:-}" ]; then
@@ -414,9 +414,9 @@ fi
 
 bash $V/serve.sh
 st "server started"
-for k in $(seq 1 120); do
+for _ in $(seq 1 120); do
   curl -sf -o /dev/null -H "$(hdr)" http://127.0.0.1:$PORT/health && { st "basalt http ready"; break; }
-  [ -d /proc/$(cat $R/server.pid) ] || { st "server died ($(tail -5 $R/server.log 2>/dev/null | tr '\n' ' '))"; exit 1; }
+  [ -s "$R/server.pid" ] && [ -d "/proc/$(cat "$R/server.pid")" ] || { st "server died ($(tail -5 $R/server.log 2>/dev/null | tr '\n' ' '))"; exit 1; }
   sleep 0.5
 done
 
@@ -441,7 +441,7 @@ st "pin: VRAM ${VRAM} MiB, model $(du -sh "$MODEL_PATH" | awk '{print $1}'), mod
 
 # Stream RAM Engram (full in ram+ram, multi-window RAM + sparse SSD in hybrid modes)
 if [[ "$ENGRAM_PATH" == /mnt/ram/* ]]; then
-  ( for k in $(seq 1 600); do [ -f $R/READY ] && exit 0; a=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+  ( for _ in $(seq 1 600); do [ -f $R/READY ] && exit 0; a=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
       [ "$a" -lt 1200 ] && { for p in $(pgrep -f "[p]fetch.py"); do kill $p; done; st "GUARD: ${a} MiB RAM available, engram fetch stopped FAILED"; exit 0; }; sleep 2; done ) &
 fi
 
@@ -509,7 +509,7 @@ curl -sf --max-time 180 -H "$(hdr)" http://127.0.0.1:$PORT/v1/chat/completions -
   > $R/warmup.json && st "first token (warmup done)" || { st "warmup FAILED"; exit 1; }
 
 setsid nohup python3 $V/gate.py 18080 $PORT > $R/gate.log 2>&1 < /dev/null &
-for k in $(seq 1 50); do grep -q "gate open" $R/gate.log 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 1 50); do grep -q "gate open" $R/gate.log 2>/dev/null && break; sleep 0.1; done
 grep -q "gate open" $R/gate.log && st "gate open 18080" || st "gate FAILED"
 
 # VM-side hard-cap backstop if the local host sleeps or loses power

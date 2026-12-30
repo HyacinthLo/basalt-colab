@@ -71,6 +71,8 @@ def read(path: str | Path) -> str:
 
 
 def setUpModule() -> None:
+    if not sys.platform.startswith("linux"):
+        raise unittest.SkipTest("offline proxy/lifecycle integration tests require Linux /proc")
     global TMP, BASE_HOME
     TMP = tempfile.mkdtemp(prefix="bcolab-int-")
     BASE_HOME = os.path.join(TMP, "home0")

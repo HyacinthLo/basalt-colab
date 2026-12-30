@@ -127,7 +127,7 @@ if [ "$MODEL_FAMILY" != "mistral5-flash" ]; then
   fi
 fi
 echo "$BIN serve --config $R/basalt_config.json --api-key-file /content/secrets/key" > $R/serve_cmd.txt
-cd "$S"
+cd "$S" || exit 1
 setsid nohup env ${FLASH_LD_PRELOAD:+LD_PRELOAD="$FLASH_LD_PRELOAD"} ${FLASH_VFILE_CONFIG:+BASALT_VFILE_CONFIG="$FLASH_VFILE_CONFIG"} \
   "$BIN" serve --config "$R/basalt_config.json" --api-key-file /content/secrets/key \
   > "$R/server.log" 2>&1 < /dev/null &

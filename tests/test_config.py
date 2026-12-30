@@ -1423,6 +1423,46 @@ class ConfigAndUnitTests(unittest.TestCase):
         finally:
             sys.path.remove(str(self.p.vm_dir))
 
+    def test_manifest_and_ci_build_contracts(self) -> None:
+        raw = json.loads((self.p.vm_dir / "manifest.json").read_text(encoding="utf-8"))
+        sha_re = re.compile(r"^[0-9a-f]{64}$")
+
+        # Every pinned SHA-256 in manifest.json must be strictly 64-char lowercase hex
+        for key in ("prebuilt_sha256", "abliteration_sha256"):
+            val = str(raw.get(key) or "")
+            if val:
+                self.assertRegex(val, sha_re, f"manifest.{key} invalid SHA-256: {val!r}")
+        for q, info in (raw.get("packs") or {}).items():
+            if info.get("abliteration_url"):
+                self.assertRegex(str(info.get("abliteration_sha256") or ""), sha_re, f"packs.{q}.abliteration_sha256")
+        for mname, info in (raw.get("models") or {}).items():
+            if info.get("abliteration_url"):
+                self.assertRegex(str(info.get("abliteration_sha256") or ""), sha_re, f"models.{mname}.abliteration_sha256")
+
+        # All required VM assets must be present on disk
+        self.assertEqual(colab.missing_vm_files(self.p.vm_dir), [])
+
+        # build.sh and build-basalt-prebuilt.yml must stay in sync on CMake semicolon list & patch symbols
+        build_sh = (self.p.vm_dir / "build.sh").read_text(encoding="utf-8")
+        self.assertIn('CMAKE_MODELS="${BASALT_MODELS//,/;}"', build_sh)
+        required_syms = (
+            "BASALT_ENGRAM_TAIL_FILE",
+            "BASALT_ENGRAM_MMAP",
+            "BASALT_ENGRAM_CACHE_MIB",
+            "BASALT_ENGRAM_LAZY_OPEN",
+            "BASALT_ENGRAM_INFLIGHT",
+            "BASALT_WAVE_FETCH_CMD",
+        )
+        for sym in required_syms:
+            self.assertIn(sym, build_sh)
+
+        wf_path = self.p.vm_dir.parent.parent / ".github" / "workflows" / "build-basalt-prebuilt.yml"
+        if wf_path.is_file():
+            wf_txt = wf_path.read_text(encoding="utf-8")
+            self.assertIn('";".join(', wf_txt)
+            for sym in required_syms:
+                self.assertIn(sym, wf_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
