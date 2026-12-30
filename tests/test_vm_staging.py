@@ -887,7 +887,7 @@ class VmStagingTests(unittest.TestCase):
                 self.assertEqual(origin_auth_seen, ["Bearer hf_secret_token"])
                 self.assertEqual(cdn_auth_seen, [None])
 
-                if shutil.which("curl"):
+                if os.name == "posix" and shutil.which("curl"):
                     # Reset state for end-to-end pfetch.py subprocess with streaming transcode sink
                     gen_counter[0] = 0
                     cdn_auth_seen.clear()
