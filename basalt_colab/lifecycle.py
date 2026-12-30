@@ -48,6 +48,11 @@ from basalt_colab.colab import (
 )
 from basalt_colab.config import BasaltConfig, BootOverrides, Config, ConfigError, diff_hot_cold, load_config
 from basalt_colab.diagnostics import (
+    PERMANENT_ALLOC_ERR_RE,
+    PRECONDITION_ALLOC_ERR_RE,
+    RATE_LIMIT_ALLOC_ERR_RE,
+    SERVER_HOLD_THRESHOLD_S,
+    UNCERTAIN_ALLOC_ERR_RE,
     VM_ERROR_LINE_RE,
     BootTrace,
     build_alloc_diag,
@@ -74,36 +79,6 @@ BOOT_TIMEOUT = 2100
 FAIL_COOLDOWN = 60
 KEEPALIVE_S = 5
 UPSTREAM_TIMEOUT = 3600
-
-# Permanent allocation errors that should abort --wait-gpu immediately.
-# Use non-hex lookarounds around HTTP status codes so random Colab notebook hashes (e.g. nbh=..._403cf...) never false-match.
-PERMANENT_ALLOC_ERR_RE = re.compile(
-    r"control_proxy unreachable|proxyerror|cannot connect to proxy|tunnel connection failed|proxy authentication required|"
-    r"not logged in|oauth|unauthenticated|unauthorized|(?<![0-9a-fA-F_])(?:401|403|407|411)(?![0-9a-fA-F_])|"
-    r"forbidden|length required|insufficient.*compute|no compute units|rejected accelerator|unknown flag|invalid argument",
-    re.I,
-)
-
-# Rate-limit / temporary capacity-throttle errors: back off 3-7 minutes to stay safely below Google anti-abuse thresholds.
-RATE_LIMIT_ALLOC_ERR_RE = re.compile(
-    r"too many requests|rate limit|(?<![0-9a-fA-F_])(?:429|412)(?![0-9a-fA-F_])|precondition failed|allocation refused|temporary usage",
-    re.I,
-)
-
-# Precondition / quota-limit 412 responses: check `colab sessions` to spot active sessions or orphans.
-PRECONDITION_ALLOC_ERR_RE = re.compile(
-    r"(?<![0-9a-fA-F_])412(?![0-9a-fA-F_])|precondition failed|allocation refused",
-    re.I,
-)
-
-# Uncertain POST outcomes where Google's backend may have provisioned a VM despite client timeout/gateway error (#263).
-UNCERTAIN_ALLOC_ERR_RE = re.compile(
-    r"readtimeout|read timed out|timed out|(?<![0-9a-fA-F_])(?:502|504)(?![0-9a-fA-F_])|bad gateway|gateway timeout",
-    re.I,
-)
-
-# Real POST /tun/m/assign 503s hold ~30.15s server-side before Google's RPC deadline expires; >=25s confirms full server pacing.
-SERVER_HOLD_THRESHOLD_S = 25.0
 
 
 def brief_alloc_error(out: str, limit: int = 240) -> str:
@@ -161,7 +136,6 @@ STEPS = (
     ("build", r"basalt built", "Basalt built / ready"),
     ("abliterate", r"abliteration (?:applied|already applied)", "abliteration baked into weights"),
     ("engram_meta", r"engram meta patched ", "Engram meta prepared for full-RAM transcode"),
-    ("wave1", r"wave fetch wave1 done", "Wave 1 VRAM experts streamed"),
     ("loaded", r"weights loaded", "model loaded onto GPU + RAM"),
     ("pinned", r"pin: ", "backbone storage punched & reclaimed"),
     ("engram_finalize", r"engram finalize ", "Engram RAM windows sized"),
@@ -194,7 +168,7 @@ def mmss(seconds: float) -> str:
 
 
 def poll_interval() -> float:
-    return float(os.environ.get("BASALT_COLAB_POLL_S") or os.environ.get("LLM_POLL_S") or "15")
+    return float(os.environ.get("BASALT_COLAB_POLL_S") or "15")
 
 
 def tunnel_health(paths: Paths, port: int, timeout: float = 10) -> bool:

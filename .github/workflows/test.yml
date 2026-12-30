@@ -87,7 +87,6 @@ jobs:
               "basalt_colab/vm/boot.sh",
               "basalt_colab/vm/build.sh",
               "basalt_colab/vm/serve.sh",
-              "basalt_colab/vm/wave_fetch.sh",
               "basalt_colab/vm/patch_basalt.py",
               "basalt_colab/vm/basalt_jobs.py",
               "basalt_colab/vm/stage_flash.py",
@@ -146,6 +145,6 @@ jobs:
           r_help = subprocess.run([sys.executable, "-m", "basalt_colab", "up", "--help"], cwd=cwd, capture_output=True, text=True)
           assert r_help.returncode == 0 and "--quant" in r_help.stdout and "--kv-resident" in r_help.stdout, r_help.stdout + r_help.stderr
 
-          r_bad = subprocess.run([sys.executable, "-m", "basalt_colab", "up", "--qunat", "ud-iq2_xxs"], cwd=cwd, capture_output=True, text=True)
+          r_bad = subprocess.run([sys.executable, "-m", "basalt_colab", "up", "--qunat", "ud-iq1_m"], cwd=cwd, capture_output=True, text=True)
           assert r_bad.returncode == 2, f"expected exit 2 on unknown flag, got {r_bad.returncode}: {r_bad.stderr}"
           print(f"Verified installed CLI entrypoint: {cli_bin} ({r_ver.stdout.strip()})")

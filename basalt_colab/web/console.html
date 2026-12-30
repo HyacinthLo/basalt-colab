@@ -213,10 +213,8 @@
         </span>
         <span class="qgroup">Quant:
           <select id="qQuant" onchange="onQuickQuantChange(this.value)">
-            <option value="stq-1.75">stq-1.75 (1214 STQ)</option>
-            <option value="ud-iq1_m">ud-iq1_m (1214)</option>
-            <option value="ud-iq2_xxs">ud-iq2_xxs (1017)</option>
-            <option value="1017-ud-iq1_m">1017-ud-iq1_m</option>
+            <option value="stq-1.75">stq-1.75 (1214 STQ default)</option>
+            <option value="ud-iq1_m">ud-iq1_m (1214 fast boot)</option>
             <option value="custom">custom</option>
           </select>
         </span>
@@ -616,10 +614,24 @@ let configMeta = {
     "balanced": { max_running: 0, routing_mode: "balanced", vram_reserve_mib: 450 },
   },
   models: ["deepseek41", "mistral5-flash"],
-  quants: ["stq-1.75", "ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "mxfp4", "custom"],
+  quants: ["stq-1.75", "ud-iq1_m", "mxfp4", "custom"],
   model_quants: {
-    "deepseek41": ["stq-1.75", "ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom"],
+    "deepseek41": ["stq-1.75", "ud-iq1_m", "custom"],
     "mistral5-flash": ["mxfp4", "custom"],
+  },
+  model_kvs: {
+    "deepseek41": ["fp8", "fp16"],
+    "mistral5-flash": ["fp8", "int8"],
+  },
+  model_defaults: {
+    "deepseek41": { default_quant: "stq-1.75", default_spec: 6, default_kv_resident: "0", valid_kvs: ["fp8", "fp16"] },
+    "mistral5-flash": { default_quant: "mxfp4", default_spec: 4, default_kv_resident: "host", valid_kvs: ["fp8", "int8"] },
+  },
+  pack_labels: {
+    "stq-1.75": "stq-1.75 (1214 STQ default)",
+    "ud-iq1_m": "ud-iq1_m (1214 fast boot)",
+    "mxfp4": "mxfp4 (Mistral 5 Flash)",
+    "custom": "custom",
   },
 };
 
@@ -630,16 +642,17 @@ function _tomlLiteral(v) {
 function _quantsForModel(model) {
   const mq = configMeta.model_quants || {};
   if (Array.isArray(mq[model]) && mq[model].length) return mq[model];
-  return model === "mistral5-flash" ? ["mxfp4", "custom"] : ["stq-1.75", "ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom"];
+  return model === "mistral5-flash" ? ["mxfp4", "custom"] : ["stq-1.75", "ud-iq1_m", "custom"];
 }
 
 function _syncQuantOptions(model) {
   const qSel = document.getElementById("qQuant");
   if (!qSel) return;
   const opts = _quantsForModel(model);
-  const want = opts.join(",");
+  const labels = configMeta.pack_labels || {};
+  const want = opts.map(q => q + ":" + (labels[q] || q)).join("|");
   if (qSel.dataset.opts !== want) {
-    qSel.innerHTML = opts.map(q => `<option value="${esc(q)}">${esc(q)}</option>`).join("");
+    qSel.innerHTML = opts.map(q => `<option value="${esc(q)}">${esc(labels[q] || q)}</option>`).join("");
     qSel.dataset.opts = want;
   }
 }
@@ -662,20 +675,25 @@ function onQuickModelChange(model) {
   const curSpec = _readTomlField(curTxt, "spec");
   const curKvr = _readTomlField(curTxt, "kv_resident").toLowerCase();
   const validQ = _quantsForModel(model);
+  const md = (configMeta.model_defaults || {})[model] || {};
+  const prevMd = (configMeta.model_defaults || {})[curModel] || {};
+  const defQ = md.default_quant || validQ[0] || "stq-1.75";
+  const validKvs = md.valid_kvs || (configMeta.model_kvs || {})[model] || ["fp8"];
   setTomlField("model", JSON.stringify(model));
   if (!validQ.includes(curQ) || (curModel !== model && curQ === "custom")) {
-    setTomlField("quant", JSON.stringify(model === "mistral5-flash" ? "mxfp4" : "stq-1.75"));
+    setTomlField("quant", JSON.stringify(defQ));
   }
   if (curModel !== model && curPack) {
     setTomlField("pack_url", '""');
   }
-  if (model === "mistral5-flash") {
-    if (curSpec === "6") setTomlField("spec", "4");
-    if (curKv === "fp16") setTomlField("kv", '"fp8"');
-  } else {
-    if (curSpec === "4") setTomlField("spec", "6");
-    if (curKv === "int8") setTomlField("kv", '"fp8"');
-    if (curKvr === "host") setTomlField("kv_resident", '"auto"');
+  if (md.default_spec && prevMd.default_spec && curSpec === String(prevMd.default_spec)) {
+    setTomlField("spec", String(md.default_spec));
+  }
+  if (curKv && !validKvs.includes(curKv)) {
+    setTomlField("kv", JSON.stringify(validKvs[0] || "fp8"));
+  }
+  if (md.default_kv_resident !== "host" && curKvr === "host") {
+    setTomlField("kv_resident", '"auto"');
   }
 }
 

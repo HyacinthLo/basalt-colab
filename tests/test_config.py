@@ -1,4 +1,4 @@
-"""Unit tests for basalt_colab config, paths, legacy migration, manifest, usage ledger, colab helpers, and VM payload."""
+"""Unit tests for basalt_colab config, paths, manifest, usage ledger, colab helpers, and VM payload."""
 from __future__ import annotations
 
 import importlib
@@ -22,7 +22,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from basalt_colab import colab, config, manifest, paths, proxy, usage  # noqa: E402
-from basalt_colab.cli import parse_ask_args  # noqa: E402
 
 
 class ConfigAndUnitTests(unittest.TestCase):
@@ -39,35 +38,32 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(m.basalt_models, "deepseek41,mistral5")
         self.assertEqual(m.pack_model_id, config.DEFAULT_MODEL_ALIAS)
         self.assertEqual(m.pack_model_id, "DeepSeek-V4.1-Flash-1214-STQ-1.75")
+        self.assertEqual(m.estimated_speed_tok_s, 160.6)
         self.assertIsNotNone(m.pack("stq-1.75"))
         self.assertIsNotNone(m.pack("ud-iq1_m"))
-        self.assertIsNotNone(m.pack("ud-iq2_xxs"))
-        self.assertIsNotNone(m.pack("1017-ud-iq1_m"))
+        self.assertIsNotNone(m.pack("mxfp4"))
+        self.assertIsNone(m.pack("ud-iq2_xxs"))
+        self.assertIsNone(m.pack("1017-ud-iq1_m"))
         self.assertIsNone(m.pack("ud-q2_k_xl"))
         self.assertIn("STQ-1.750bpw-v2.basalt", m.pack("stq-1.75").url)
         self.assertIn("1214-UD-IQ1_M.basalt", m.pack("ud-iq1_m").url)
-        self.assertIn("UD-IQ2_XXS.basalt", m.pack("ud-iq2_xxs").url)
-        # Per-pack and per-model abliteration lookup
+        # Per-model and per-pack abliteration lookup
         u1214, s1214 = m.abliteration_for("ud-iq1_m")
-        u1017_xxs, s1017_xxs = m.abliteration_for("ud-iq2_xxs")
-        u1017_iq1, s1017_iq1 = m.abliteration_for("1017-ud-iq1_m")
-        u_cust_1017, s_cust_1017 = m.abliteration_for("custom", "https://example.test/DeepSeek-V4.1-Flash-1017-X.basalt")
-        u_cust_1214, s_cust_1214 = m.abliteration_for("custom", "https://example.test/DeepSeek-V4.1-Flash-1214-X.basalt")
+        u_stq, s_stq = m.abliteration_for("stq-1.75")
+        u_cust, s_cust = m.abliteration_for("custom", "https://example.test/DeepSeek-V4.1-Flash-1214-X.basalt")
         u_m5, s_m5 = m.abliteration_for("mxfp4", model="mistral5-flash")
         self.assertIn("1214-abliterated", u1214)
         self.assertRegex(s1214, r"^[0-9a-f]{64}$")
-        self.assertIn("1017-abliterated", u1017_xxs)
+        self.assertEqual((u_stq, s_stq), (u1214, s1214))
+        self.assertEqual((u_cust, s_cust), (u1214, s1214))
         self.assertIn("NemoChonk-Flash-422B-A24B-Preview-abliterated", u_m5)
         self.assertEqual(s_m5, "c57797460a8a8229e6cb97138a71fc9e827e0146d67c134e0183dd3a32b9e9a7")
-        self.assertEqual((u1017_xxs, s1017_xxs), (u1017_iq1, s1017_iq1))
-        self.assertEqual((u_cust_1017, s_cust_1017), (u1017_iq1, s1017_iq1))
-        self.assertEqual((u_cust_1214, s_cust_1214), (u1214, s1214))
-        self.assertNotEqual(s1214, s1017_xxs)
+        self.assertNotEqual(s1214, s_m5)
         self.assertEqual(colab.missing_vm_files(self.p.vm_dir), [])
 
     def test_config_toml_roundtrip_validation_and_hot_cold_diff(self) -> None:
         cfg = config.Config()
-        cfg.basalt.quant = "ud-iq2_xxs"
+        cfg.basalt.quant = "ud-iq1_m"
         cfg.basalt.max_context = 1048576
         cfg.basalt.max_running = 8
         cfg.basalt.kv = "fp16"
@@ -80,7 +76,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
         loaded = config.load_config(self.p, apply_env=False)
         self.assertEqual(loaded.to_dict(), cfg.to_dict())
-        self.assertEqual(loaded.basalt.effective_model_alias, "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS")
+        self.assertEqual(loaded.basalt.effective_model_alias, "DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
         self.assertEqual(loaded.basalt.max_context, 1048576)
         self.assertEqual(loaded.basalt.sampling.to_basalt_dict(), {"temperature": 0.7, "top-p": 0.95})
         self.assertEqual(loaded.describe_uncensor(), "uncensored ×1.2")
@@ -99,14 +95,14 @@ class ConfigAndUnitTests(unittest.TestCase):
         _, cold2 = config.diff_hot_cold(loaded, cold_change)
         self.assertEqual(sorted(cold2), ["basalt.kv", "basalt.uncensor_scale"])
 
-        # Context & quant parsers
+        # Context & quant parsers (legacy 1017 presets removed; 1214 + mxfp4 + custom active)
         self.assertEqual(
             [config.context_value(v) for v in ("32k", "262K", "512k", "1M", "5000", "4095", "2000000", "abc")],
             [32768, 262144, 524288, 1048576, 5120, None, None, None],
         )
         self.assertEqual(
-            [config.quant_value(v) for v in ("iq1_m", "1214-ud-iq1_m", "1017-ud-iq1_m", "UD-IQ2_XXS", "q2_k_xl", "custom", "nvfp4")],
-            ["ud-iq1_m", "ud-iq1_m", "1017-ud-iq1_m", "ud-iq2_xxs", None, "custom", None],
+            [config.quant_value(v) for v in ("iq1_m", "1214-ud-iq1_m", "stq-1.75", "1017-ud-iq1_m", "UD-IQ2_XXS", "mxfp4", "custom", "nvfp4")],
+            ["ud-iq1_m", "ud-iq1_m", "stq-1.75", None, None, "mxfp4", "custom", None],
         )
 
         # Validation rejects out-of-range values
@@ -128,15 +124,15 @@ class ConfigAndUnitTests(unittest.TestCase):
     def test_boot_vars_and_cmd(self) -> None:
         m = manifest.load_manifest(self.p.vm_dir)
         cfg = config.Config()
-        cfg.basalt.quant = "ud-iq2_xxs"
+        cfg.basalt.quant = "ud-iq1_m"
         cfg.basalt.max_context = 524288
         cfg.basalt.uncensor_scale = 1.25
         cfg.basalt.ref = "v0.5.8"
         cfg.basalt.sampling.temperature = 0.8
         bv = cfg.boot_vars(manifest=m)
-        self.assertEqual(bv["MODEL_QUANT"], "ud-iq2_xxs")
-        self.assertEqual(bv["MODEL_ALIAS"], "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS")
-        self.assertIn("UD-IQ2_XXS.basalt", bv["MODEL_URL"])
+        self.assertEqual(bv["MODEL_QUANT"], "ud-iq1_m")
+        self.assertEqual(bv["MODEL_ALIAS"], "DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
+        self.assertIn("1214-UD-IQ1_M.basalt", bv["MODEL_URL"])
         self.assertEqual(bv["CTX"], "524288")
         self.assertEqual(bv["RAM_BUDGET"], "0")
         self.assertEqual(bv["UNCENSOR"], "1")
@@ -158,20 +154,6 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(bv2["MODEL_ALIAS"], "DeepSeek-V4.1-Flash-1214-Custom")
         self.assertEqual(bv2["MODEL_URL"], cust.basalt.pack_url)
 
-    def test_legacy_state_migration(self) -> None:
-        legacy = self.tmp / "old_state"
-        legacy.mkdir()
-        (legacy / "api_key").write_text("sk-ds41-legacy\n", encoding="utf-8")
-        (legacy / "id_ed25519").write_text("PRIVATE-KEY\n", encoding="utf-8")
-        new_p = paths.get_paths(home_override=self.tmp / "fresh_home", vm_override=self.p.vm_dir)
-        migrated = paths.migrate_legacy_state(new_p, legacy_dir=legacy)
-        self.assertEqual(sorted(migrated), ["api_key", "id_ed25519"])
-        self.assertEqual(new_p.key_file.read_text(encoding="utf-8"), "sk-ds41-legacy\n")
-        if not paths.IS_WIN:
-            self.assertEqual(os.stat(new_p.key_file).st_mode & 0o777, 0o600)
-        # Idempotent second run migrates nothing
-        self.assertEqual(paths.migrate_legacy_state(new_p, legacy_dir=legacy), [])
-
     def test_usage_ledger_aggregation(self) -> None:
         ledger = usage.UsageLedger(self.p.usage_file)
         now = time.time()
@@ -184,6 +166,8 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(s["recent"][0]["reason"], "down")
 
     def test_rewrite_request_and_parse_ask(self) -> None:
+        from basalt_colab.cli import build_parser
+
         cfg = config.Config()
         self.assertEqual(cfg.basalt.effort, "high")
         # Default "high" matches Basalt/DeepSeek native default (omits redundant injection)
@@ -234,8 +218,11 @@ class ConfigAndUnitTests(unittest.TestCase):
         ))
         self.assertEqual(m_ult["output_config"]["effort"], "max")
 
-        self.assertEqual(parse_ask_args(["--max", "--image", "a.png", "hi"]), ("max", ["a.png"], "hi"))
-        self.assertEqual(parse_ask_args(["--effort", "75", "hello", "world"]), ("75", [], "hello world"))
+        parser = build_parser()
+        ns_img = parser.parse_args(["ask", "--max", "--image", "a.png", "hi"])
+        self.assertEqual((ns_img.effort_max, ns_img.images, ns_img.prompt), (True, ["a.png"], ["hi"]))
+        ns_eff = parser.parse_args(["ask", "--effort", "75", "hello", "world"])
+        self.assertEqual((ns_eff.effort, ns_eff.images, ns_eff.prompt), ("75", [], ["hello", "world"]))
 
     def test_bundle_lf_modes_and_log_redaction(self) -> None:
         vm_crlf = self.tmp / "vmcrlf"
@@ -356,7 +343,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
             hdr_v3_multi = bytearray(hdr_v3)
             struct.pack_into("<8sIIQBB", hdr_v3_multi, 0, b"BASALTMF", 3, len(sections), file_bytes, 0, 1)
-            with self.assertRaises(AssertionError):
+            with self.assertRaises(ValueError):
                 bj.parse_header(bytes(hdr_v3_multi))
             with self.assertRaises(AssertionError):
                 ab.parse_basalt_header(bytes(hdr_v3_multi))
@@ -398,7 +385,7 @@ class ConfigAndUnitTests(unittest.TestCase):
             self.assertLessEqual(p_iq2["engram_tail_bytes"], int(28 * GIB))
             self.assertEqual(p_iq2["engram_head_bytes"] + p_iq2["engram_tail_bytes"], int(103.0 * GIB))
 
-            # Larger custom pack (> tmpfs, <= VRAM+RAM zero-SSD-expert cap) stays on ssd+hybrid by default (wave dormant)
+            # Larger custom pack (> tmpfs, <= VRAM+RAM zero-SSD-expert cap) stays on ssd+hybrid
             p_ssd = bj.plan_storage(
                 int(205.0 * GIB), int(103.0 * GIB), ram_total_gib=176.9, disk_free_gib=236.0, vram_gib=95.6,
             )
@@ -407,43 +394,13 @@ class ConfigAndUnitTests(unittest.TestCase):
                 ("ssd+hybrid", "/content/model.basalt", "/mnt/ram/engram.bin", "/content/engram_tail.bin", False),
             )
 
-            # Opt-in Stage 1 Micro-Wave (wave_enabled=True): 0 bytes backbone on SSD for both Engram and zero-Engram packs
-            p_wave_hyb = bj.plan_storage(
-                int(194.3 * GIB), int(125.9 * GIB), ram_total_gib=176.9, disk_free_gib=236.0, vram_gib=95.6, wave_enabled=True,
-            )
-            self.assertEqual(
-                (p_wave_hyb["stage_mode"], p_wave_hyb["model_path"], p_wave_hyb["engram_path"], p_wave_hyb["engram_tail_path"], p_wave_hyb["parallel_tail"]),
-                ("wave+hybrid", "/mnt/ram/model.basalt", "/mnt/ram/engram.bin", "/content/engram_tail.bin", True),
-            )
-            self.assertEqual(p_wave_hyb["punch_file"], "/mnt/ram/model.basalt")
-            self.assertEqual(p_wave_hyb["engram_head_bytes"] + p_wave_hyb["engram_tail_bytes"], int(125.9 * GIB))
-
-            # Zero-Engram large pack (e.g. Mistral 5 Flash 422B MXFP4 ~228 GiB) fits zero-SSD via opt-in `wave`
-            p_wave_noeng = bj.plan_storage(
-                int(228.0 * GIB), 0, ram_total_gib=176.9, disk_free_gib=220.0, vram_gib=95.6, wave_enabled=True,
-            )
-            self.assertEqual(
-                (p_wave_noeng["stage_mode"], p_wave_noeng["model_path"], p_wave_noeng["engram_path"], p_wave_noeng["engram_tail_path"], p_wave_noeng["parallel_tail"]),
-                ("wave", "/mnt/ram/model.basalt", "", "", False),
-            )
-            self.assertEqual(p_wave_noeng["punch_file"], "/mnt/ram/model.basalt")
-
-            # Stage 1 Micro-Wave exclude_experts=True omits `experts` section while preserving full sparse dest_size
-            bb_base, _, _ = bj.build_jobs(
-                "https://example.test/m.basalt", fb, parsed, "/mnt/ram/model.basalt", "/mnt/ram/engram.bin",
-                exclude_experts=True,
-            )
-            self.assertEqual(sum(j["size"] for j in bb_base), 65536 + 4096 + 1048576 + 262144 + 65536)
-            self.assertTrue(all(j["dest_size"] == fb for j in bb_base))
-
             # Zero-Engram pack build_jobs returns empty engram lists cleanly
             noeng_secs = [s for s in parsed if s["name"] != "engram"]
             bb_ne, eng_ne, tail_ne = bj.build_jobs(
                 "https://example.test/m.basalt", fb, noeng_secs, "/mnt/ram/model.basalt", "",
-                exclude_experts=True,
             )
             self.assertEqual((len(eng_ne), len(tail_ne)), (0, 0))
-            self.assertEqual(sum(j["size"] for j in bb_ne), 65536 + 4096 + 1048576 + 262144 + 65536)
+            self.assertEqual(sum(j["size"] for j in bb_ne), 65536 + 4096 + 1048576 + 262144 + 65536 + 4194304)
 
             with self.assertRaises(RuntimeError):
                 bj.plan_storage(int(294.2 * GIB), int(104.4 * GIB), ram_total_gib=176.9, disk_free_gib=236.0, vram_gib=95.6)
@@ -476,9 +433,9 @@ class ConfigAndUnitTests(unittest.TestCase):
                          (0, "exact", 450, 4096))
         self.assertIn("262K×auto", cfg.describe_engine())
         self.assertIn("route exact", cfg.describe_engine())
-        partial = config.parse_toml("[basalt]\nquant = 'ud-iq2_xxs'\n")
+        partial = config.parse_toml("[basalt]\nquant = 'ud-iq1_m'\n")
         self.assertEqual((partial.basalt.quant, partial.basalt.routing_mode, partial.basalt.vram_reserve_mib, partial.basalt.pool_workers),
-                         ("ud-iq2_xxs", "exact", 450, 0))
+                         ("ud-iq1_m", "exact", 450, 0))
         cfg.apply_profile("solo")
         self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (1, "exact", 400))
         self.assertIn("262K×1", cfg.describe_engine())
@@ -493,11 +450,10 @@ class ConfigAndUnitTests(unittest.TestCase):
         with self.assertRaises(config.ConfigError):
             cfg.apply_profile("unknown")
 
-        # pfetch.py runs on the remote Ubuntu Colab VM and uses GNU dd (oflag=seek_bytes)
         if not sys.platform.startswith("linux"):
             return
 
-        # Live local HTTP Range server test for pfetch.py (with retry on transient 503)
+        # Live local HTTP Range server test for pfetch.py (with retry on transient 503 & cross-origin auth stripping)
         import hashlib
         import http.server
         import threading
@@ -550,35 +506,19 @@ class ConfigAndUnitTests(unittest.TestCase):
             jobs_file.write_text(json.dumps(jobs), encoding="utf-8")
             r = subprocess.run(
                 [sys.executable, str(self.p.vm_dir / "pfetch.py"), str(jobs_file),
-                 "--workers", "4", "--chunk-mb", "1", "--min-avail-mib", "1", "--tag", "unit", "--log", str(log_file)],
+                 "--workers", "4", "--chunk-mb", "1", "--tag", "unit", "--log", str(log_file)],
                 capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(r.returncode, 0, r.stderr + log_file.read_text(encoding="utf-8"))
             self.assertEqual(hashlib.sha256(dest.read_bytes()).hexdigest(), hashlib.sha256(payload).hexdigest())
             self.assertIn("DONE", log_file.read_text(encoding="utf-8"))
-
-            # Verify --keepalive zero-fork HTTP/1.1 Keep-Alive + os.pwrite path (used by wave_fetch.sh)
-            dest_ka = self.tmp / "fetched_ka.bin"
-            jobs_ka = self.tmp / "jobs_ka.json"
-            log_ka = self.tmp / "pfetch_ka.log"
-            injected_503[0] = True
-            jobs_ka.write_text(json.dumps([dict(j, dest=str(dest_ka)) for j in jobs]), encoding="utf-8")
-            r_ka = subprocess.run(
-                [sys.executable, str(self.p.vm_dir / "pfetch.py"), str(jobs_ka),
-                 "--keepalive", "--workers", "4", "--chunk-mb", "1", "--min-avail-mib", "1",
-                 "--tag", "unit-ka", "--log", str(log_ka)],
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(r_ka.returncode, 0, r_ka.stderr + log_ka.read_text(encoding="utf-8"))
-            self.assertEqual(hashlib.sha256(dest_ka.read_bytes()).hexdigest(), hashlib.sha256(payload).hexdigest())
-            self.assertIn("(keepalive,", log_ka.read_text(encoding="utf-8"))
         finally:
             srv.shutdown()
             srv.server_close()
 
     def test_v03_clients_config_get_set_answer_room_and_wait_gpu(self) -> None:
         from basalt_colab import clients
-        from basalt_colab.cli import _parse_wait_gpu_args, parse_ask_options
+        from basalt_colab.cli import build_parser
 
         # Default answer_room is 'auto' (matching Basalt upstream); quant defaults to stq-1.75; idle_min=30m; wait_gpu_min=120m
         cfg = config.Config()
@@ -604,28 +544,21 @@ class ConfigAndUnitTests(unittest.TestCase):
         with self.assertRaises(config.ConfigError):
             config.get_config_value(cfg, "nonexistent.key")
 
-        # --wait-gpu optional minutes parser
-        self.assertEqual(_parse_wait_gpu_args([]), (False, None))
-        self.assertEqual(_parse_wait_gpu_args(["--wait-gpu"]), (True, None))
-        self.assertEqual(_parse_wait_gpu_args(["--wait-gpu", "--detach"]), (True, None))
-        self.assertEqual(_parse_wait_gpu_args(["--wait-gpu", "60"]), (True, 60.0))
-        self.assertEqual(_parse_wait_gpu_args(["--wait-gpu=0"]), (True, 0.0))
-
-        # parse_ask_options extended flags
-        opts = parse_ask_options(["--no-think", "--hide-think", "--max-tokens", "512", "--system", "be brief", "hi"])
-        self.assertEqual(opts["effort"], "none")
-        self.assertTrue(opts["no_think"])
-        self.assertTrue(opts["hide_think"])
-        self.assertEqual(opts["max_tokens"], 512)
-        self.assertEqual(opts["system"], "be brief")
-        self.assertEqual(opts["prompt"], "hi")
+        # ask extended flags via strict argparse
+        parser = build_parser()
+        ns_ask = parser.parse_args(["ask", "--no-think", "--hide-think", "--max-tokens", "512", "--system", "be brief", "hi"])
+        self.assertTrue(ns_ask.no_think)
+        self.assertTrue(ns_ask.hide_think)
+        self.assertEqual(ns_ask.max_tokens, 512)
+        self.assertEqual(ns_ask.system, "be brief")
+        self.assertEqual(ns_ask.prompt, ["hi"])
 
         # Client config generation (DeepSeek Harness + Claude + Codex + OpenCode + OpenAI)
-        cfg_xxs, _, _ = config.set_config_value(cfg, "quant", "ud-iq2_xxs")
-        ep = clients.ClientEndpoint.from_config(cfg_xxs, "sk-ds41-testkey", port=18080, paths=self.p)
+        cfg_iq1, _, _ = config.set_config_value(cfg, "quant", "ud-iq1_m")
+        ep = clients.ClientEndpoint.from_config(cfg_iq1, "sk-ds41-testkey", port=18080, paths=self.p)
         all_b = clients.all_client_bundles(ep)
         self.assertEqual([c["id"] for c in all_b["clients"]], ["dsh", "claude", "codex", "opencode", "openai"])
-        self.assertEqual(all_b["endpoint"]["model"], "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS")
+        self.assertEqual(all_b["endpoint"]["model"], "DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
 
         dsh_b = clients.client_bundle(ep, "harness")
         self.assertEqual(dsh_b["id"], "dsh")
@@ -638,10 +571,10 @@ class ConfigAndUnitTests(unittest.TestCase):
         # Regression check: Basalt DeepSeek-V4.1 rejects 'medium'
         self.assertNotIn("medium", dsh_b["snippet"])
         self.assertIn("input: [text, image]", dsh_b["snippet"])
-        self.assertIn("id: DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS", dsh_b["snippet"])
+        self.assertIn("id: DeepSeek-V4.1-Flash-1214-UD-IQ1_M", dsh_b["snippet"])
 
         # Vision off omits image modality in dsh YAML
-        cfg_novis, _, _ = config.set_config_value(cfg_xxs, "vision", "off")
+        cfg_novis, _, _ = config.set_config_value(cfg_iq1, "vision", "off")
         ep_nv = clients.ClientEndpoint.from_config(cfg_novis, "sk-ds41-testkey", port=18080, paths=self.p)
         self.assertIn("input: [text]", clients.dsh_patch_yaml(ep_nv))
         self.assertNotIn("image", clients.dsh_patch_yaml(ep_nv))
@@ -650,7 +583,7 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertIn("ANTHROPIC_BASE_URL", clients.client_bundle(ep, "claude")["snippet"])
         self.assertIn('wire_api = "responses"', clients.client_bundle(ep, "codex")["snippet"])
         oc = json.loads(clients.client_bundle(ep, "opencode")["snippet"])
-        self.assertEqual(oc["model"], "basalt/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS")
+        self.assertEqual(oc["model"], "basalt/DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
         self.assertEqual(oc["provider"]["basalt"]["options"]["apiKey"], "{env:OPENAI_API_KEY}")
         self.assertEqual(clients.dsh_effort_default("50"), "low")
         self.assertEqual(clients.dsh_effort_default("high"), "high")
@@ -669,8 +602,8 @@ class ConfigAndUnitTests(unittest.TestCase):
 
         # Strict argparse subparsers: valid combos & typo rejection
         parser = build_parser()
-        ns1 = parser.parse_args(["up", "--quant", "ud-iq2_xxs", "--wait-gpu", "--detach"])
-        self.assertEqual((ns1.cmd, ns1.quant, ns1.detach), ("up", "ud-iq2_xxs", True))
+        ns1 = parser.parse_args(["up", "--quant", "ud-iq1_m", "--wait-gpu", "--detach"])
+        self.assertEqual((ns1.cmd, ns1.quant, ns1.detach), ("up", "ud-iq1_m", True))
         self.assertIs(ns1.wait_gpu, _WAIT_GPU_DEFAULT)
         ns2 = parser.parse_args(["up", "--wait-gpu", "45"])
         self.assertEqual(ns2.wait_gpu, 45.0)
@@ -681,7 +614,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
         env = dict(os.environ, PYTHONPATH=str(ROOT))
         r_typo = subprocess.run(
-            [sys.executable, "-m", "basalt_colab", "up", "--qunat", "ud-iq2_xxs"],
+            [sys.executable, "-m", "basalt_colab", "up", "--qunat", "ud-iq1_m"],
             env=env, capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(r_typo.returncode, 2)
@@ -758,15 +691,15 @@ class ConfigAndUnitTests(unittest.TestCase):
             "wait_gpu": True,
             "wait_gpu_min": 45,
             "profile": "solo",
-            "quant": "ud-iq2_xxs",
+            "quant": "ud-iq1_m",
             "uncensor_scale": 1.2,
             "basalt_ref": "main",
         })
         applied = ov.apply_to(cfg, manifest=m)
         self.assertEqual((applied.basalt.max_running, applied.basalt.routing_mode, applied.basalt.vram_reserve_mib), (1, "exact", 400))
-        self.assertEqual((applied.basalt.quant, applied.basalt.uncensor_scale, applied.basalt.ref), ("ud-iq2_xxs", 1.2, "main"))
+        self.assertEqual((applied.basalt.quant, applied.basalt.uncensor_scale, applied.basalt.ref), ("ud-iq1_m", 1.2, "main"))
         self.assertEqual(ov.resolve_wait_gpu(cfg), (True, 45.0))
-        self.assertEqual(ov.to_dict()["quant"], "ud-iq2_xxs")
+        self.assertEqual(ov.to_dict()["quant"], "ud-iq1_m")
         # Original cfg is untouched (immutable apply_to)
         self.assertEqual(cfg.basalt.quant, "stq-1.75")
         with self.assertRaises(config.ConfigError):
@@ -944,19 +877,20 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(cli.pick_colab_installer("/usr/bin/uv", "/usr/bin/pipx", py_ver=(3, 12)), "uv")
         self.assertEqual(cli.pick_colab_installer(None, None, py_ver=(3, 12)), "uv")
 
-        # build.sh enforces exact uv.lock version parity for Basalt v0.8.0+ (fallback: pyproject.toml / requirements.txt)
+        # build.sh enforces exact uv.lock version parity for Basalt v0.8.0+ and reuses verified prebuilt abliterate
         build_sh = (self.p.vm_dir / "build.sh").read_text(encoding="utf-8")
-        self.assertIn('"$S/uv.lock" "$S/pyproject.toml" "$S/requirements.txt" "$MISSING_REQ"', build_sh)
+        self.assertIn('"$S/uv.lock" "$MISSING_REQ"', build_sh)
         self.assertIn('-r "$MISSING_REQ"', build_sh)
         self.assertNotIn('-r "$S/requirements.txt"', build_sh)
         self.assertIn('grep -a -q "BASALT_ENGRAM_LAZY_OPEN"', build_sh)
         self.assertIn('grep -a -q "BASALT_ENGRAM_INFLIGHT"', build_sh)
-        self.assertIn(
-            '{ [ -z "${BASALT_WAVE_FETCH_CMD:-}" ] || grep -a -q "BASALT_WAVE_FETCH_CMD" "$S/bin/basalt"; }',
-            build_sh,
-        )
+        self.assertNotIn("BASALT_WAVE_FETCH_CMD", build_sh)
+        self.assertNotIn("BASALT_ENGRAM_TAIL_FILE", build_sh)
+        self.assertIn("abliterate.c.sha256", build_sh)
+        self.assertIn('if [ -n "${ENGRAM_TRANSCODE_MODE:-}" ]', build_sh)
         boot_sh = (self.p.vm_dir / "boot.sh").read_text(encoding="utf-8")
-        self.assertIn("export ENABLE_WAVE=${ENABLE_WAVE:-0}", boot_sh)
+        self.assertIn(': > "$R/timeline.txt"', boot_sh)
+        self.assertNotIn("ENABLE_WAVE", boot_sh)
 
     def test_stage0_and_multiwindow_engram_planner(self) -> None:
         sys.path.insert(0, str(self.p.vm_dir))
@@ -985,7 +919,7 @@ class ConfigAndUnitTests(unittest.TestCase):
                 }
                 return meta, total_bytes
 
-            # 1) UD-IQ2_XXS (IQ4_NL 144 B/row, ~103.0 GiB):
+            # 1) Hybrid custom pack (IQ4_NL 144 B/row, ~103.0 GiB):
             meta_iq2, eng_iq2 = make_meta(144)
             info_iq2 = bj.extract_engram_subtables(meta_iq2, eng_iq2)
             self.assertIsNotNone(info_iq2)
@@ -1095,11 +1029,12 @@ class ConfigAndUnitTests(unittest.TestCase):
             serve_sh = (self.p.vm_dir / "serve.sh").read_text(encoding="utf-8")
             self.assertIn("stage0: selected fast local scratch", boot_sh)
             self.assertIn("--finalize-engram", boot_sh)
-            self.assertIn('BASALT_WAVE_FETCH_CMD="$V/wave_fetch.sh"', boot_sh)
             self.assertIn("BASALT_ENGRAM_LAZY_OPEN=1", boot_sh)
             self.assertIn("BASALT_ENGRAM_LAYOUT", serve_sh)
             self.assertIn("BASALT_ENGRAM_INFLIGHT", serve_sh)
-            self.assertIn("BASALT_WAVE_FETCH_CMD", serve_sh)
+            self.assertNotIn("BASALT_WAVE_FETCH_CMD", boot_sh)
+            self.assertNotIn("BASALT_WAVE_FETCH_CMD", serve_sh)
+            self.assertNotIn("BASALT_ENGRAM_TAIL_FILE", serve_sh)
 
             # 6) lifecycle.STEPS matches ram+ram and hybrid multi-window timeline lines
             from basalt_colab import clients, lifecycle
@@ -1166,9 +1101,7 @@ class ConfigAndUnitTests(unittest.TestCase):
         m5 = m.model("mistral5-flash")
         self.assertIsNotNone(m5)
         assert m5 is not None
-        self.assertFalse(m5.experimental)
-        self.assertFalse(m5.zero_patch)
-        self.assertEqual(m5.basalt_models, "deepseek41,mistral5")
+        self.assertEqual(m.basalt_models, "deepseek41,mistral5")
         self.assertEqual(m5.default_kv_resident, "host")
         self.assertIn("NemoChonk-Flash-422B-A24B-Preview-abliterated", m5.abliteration_url)
         self.assertRegex(m5.abliteration_sha256, r"^[0-9a-f]{64}$")
@@ -1219,7 +1152,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
         # Cross-model quant and kv_resident mismatches fail validation cleanly
         with self.assertRaises(config.ConfigError):
-            config.BootOverrides(model="mistral5-flash", quant="ud-iq2_xxs").apply_to(base, manifest=m)
+            config.BootOverrides(model="mistral5-flash", quant="ud-iq1_m").apply_to(base, manifest=m)
         with self.assertRaises(config.ConfigError):
             config.BootOverrides(quant="mxfp4").apply_to(base, manifest=m)
         with self.assertRaises(config.ConfigError):
@@ -1431,30 +1364,31 @@ class ConfigAndUnitTests(unittest.TestCase):
         sha_re = re.compile(r"^[0-9a-f]{64}$")
 
         # Every pinned SHA-256 in manifest.json must be strictly 64-char lowercase hex
-        for key in ("prebuilt_sha256", "abliteration_sha256"):
-            val = str(raw.get(key) or "")
-            if val:
-                self.assertRegex(val, sha_re, f"manifest.{key} invalid SHA-256: {val!r}")
-        for q, info in (raw.get("packs") or {}).items():
-            if info.get("abliteration_url"):
-                self.assertRegex(str(info.get("abliteration_sha256") or ""), sha_re, f"packs.{q}.abliteration_sha256")
+        prebuilt_sha = str(raw.get("prebuilt_sha256") or "")
+        if prebuilt_sha:
+            self.assertRegex(prebuilt_sha, sha_re, f"manifest.prebuilt_sha256 invalid SHA-256: {prebuilt_sha!r}")
         for mname, info in (raw.get("models") or {}).items():
             if info.get("abliteration_url"):
                 self.assertRegex(str(info.get("abliteration_sha256") or ""), sha_re, f"models.{mname}.abliteration_sha256")
+            for q, pinfo in (info.get("packs") or {}).items():
+                if pinfo.get("abliteration_url"):
+                    self.assertRegex(
+                        str(pinfo.get("abliteration_sha256") or ""),
+                        sha_re,
+                        f"models.{mname}.packs.{q}.abliteration_sha256",
+                    )
 
         # All required VM assets must be present on disk
         self.assertEqual(colab.missing_vm_files(self.p.vm_dir), [])
 
-        # build.sh and build-basalt-prebuilt.yml must stay in sync on CMake semicolon list & patch symbols
+        # build.sh and build-basalt-prebuilt.yml must stay in sync on CMake semicolon list & active patch symbols
         build_sh = (self.p.vm_dir / "build.sh").read_text(encoding="utf-8")
         self.assertIn('CMAKE_MODELS="${BASALT_MODELS//,/;}"', build_sh)
         required_syms = (
-            "BASALT_ENGRAM_TAIL_FILE",
             "BASALT_ENGRAM_MMAP",
             "BASALT_ENGRAM_CACHE_MIB",
             "BASALT_ENGRAM_LAZY_OPEN",
             "BASALT_ENGRAM_INFLIGHT",
-            "BASALT_WAVE_FETCH_CMD",
         )
         for sym in required_syms:
             self.assertIn(sym, build_sh)
@@ -1861,12 +1795,213 @@ class ConfigAndUnitTests(unittest.TestCase):
 
     def test_boot_sh_strict_abliteration_sha_both_models(self) -> None:
         boot_sh = (self.p.vm_dir / "boot.sh").read_text(encoding="utf-8")
-        matches = re.findall(
-            r'\[\s*-n\s*"\$\{ABLIT_SHA:-\}"\s*\].*?sha256sum\s+/content/patch/abliteration-edit\.npz\s*\|\s*grep\s+-qiE\s+"\^\$\{ABLIT_SHA\}\[\[:space:\]\]"',
-            boot_sh,
+        pat = re.compile(
+            r'fetch_abliteration_bg\(\)\s*\{.*?\n\}\n',
             re.S,
         )
-        self.assertEqual(len(matches), 2, "expected strict SHA-256 boundary checks on both Mistral 5 and DeepSeek branches")
+        m = pat.search(boot_sh)
+        self.assertIsNotNone(m, "fetch_abliteration_bg helper missing from boot.sh")
+        assert m is not None
+        self.assertRegex(
+            m.group(0),
+            re.compile(
+                r'\[\s*-n\s*"\$\{ABLIT_SHA:-\}"\s*\].*?sha256sum\s+/content/patch/abliteration-edit\.npz\s*\|\s*grep\s+-qiE\s+"\^\$\{ABLIT_SHA\}\[\[:space:\]\]"',
+                re.S,
+            ),
+        )
+        # Both Mistral 5 Flash and DeepSeek-V4.1-Flash branches invoke fetch_abliteration_bg
+        call_sites = re.findall(r"(?m)^\s*fetch_abliteration_bg\s*$", boot_sh)
+        self.assertEqual(len(call_sites), 2, "expected fetch_abliteration_bg called on both Mistral 5 and DeepSeek branches")
+
+    def test_vm_phase1_bug_regressions(self) -> None:
+        import http.server
+        import threading
+
+        sys.path.insert(0, str(self.p.vm_dir))
+        try:
+            import basalt_jobs as bj  # type: ignore[import-not-found]
+            import pfetch as pf  # type: ignore[import-not-found]
+            import stage_flash as sf  # type: ignore[import-not-found]
+
+            # 1. basalt_jobs.read_meta() fails fast instead of returning {} on HTTP error
+            class _ErrHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: object) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    self.send_response(500)
+                    self.end_headers()
+
+            err_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ErrHandler)
+            err_port = err_srv.server_address[1]
+            threading.Thread(target=err_srv.serve_forever, daemon=True).start()
+            try:
+                with unittest.mock.patch.object(bj.time, "sleep", return_value=None):
+                    with self.assertRaises(RuntimeError):
+                        bj.read_meta(
+                            f"http://127.0.0.1:{err_port}/pack.basalt",
+                            [{"name": "meta", "offset": 0, "bytes": 16}],
+                        )
+            finally:
+                err_srv.shutdown()
+                err_srv.server_close()
+
+            # 2. stage_flash.parallel_download_range rejects HTTP 200 when remote_start > 0 and cleans .part
+            class _Always200Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: object) -> None:
+                    return
+
+                def do_HEAD(self) -> None:
+                    self.send_response(200)
+                    self.end_headers()
+
+                def do_GET(self) -> None:
+                    body = b"X" * 4096
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            s200 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Always200Handler)
+            s200_port = s200.server_address[1]
+            threading.Thread(target=s200.serve_forever, daemon=True).start()
+            try:
+                dest_200 = self.tmp / "bad200.bin"
+                with unittest.mock.patch.object(sf.time, "sleep", return_value=None):
+                    with self.assertRaises(RuntimeError):
+                        sf.parallel_download_range(
+                            f"http://127.0.0.1:{s200_port}/pack.basalt",
+                            remote_start=1024,
+                            length=1024,
+                            dest_path=dest_200,
+                            auth_header=None,
+                            conns=1,
+                            chunk_bytes=1024,
+                        )
+                self.assertFalse(dest_200.exists())
+                self.assertFalse(dest_200.with_suffix(".bin.part").exists())
+            finally:
+                s200.shutdown()
+                s200.server_close()
+
+            # 3. pfetch.py cross-origin redirect strips HF auth header AND refreshes expired 403 signed URL
+            #    even when piped into a streaming sink (curl rc=22 not masked by sink EOF rc=1)
+            payload = bytes((i * 37) % 251 for i in range(4096))
+            cdn_auth_seen: list[str | None] = []
+            origin_auth_seen: list[str | None] = []
+            gen_counter = [0]
+
+            class _CdnHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: object) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    cdn_auth_seen.append(self.headers.get("Authorization"))
+                    if self.path == "/v1" and self.headers.get("Range") != "bytes=0-0":
+                        # Simulate signed URL expiring between resolve() and worker Range GET
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                    m_rng = re.match(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+                    if m_rng:
+                        a, b = int(m_rng.group(1)), int(m_rng.group(2))
+                        chunk = payload[a:b + 1]
+                        self.send_response(206)
+                        self.send_header("Content-Range", f"bytes {a}-{b}/{len(payload)}")
+                        self.send_header("Content-Length", str(len(chunk)))
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                    else:
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+
+            cdn_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CdnHandler)
+            cdn_port = cdn_srv.server_address[1]
+
+            class _OriginHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: object) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    origin_auth_seen.append(self.headers.get("Authorization"))
+                    gen_counter[0] += 1
+                    ver = "v1" if gen_counter[0] == 1 else "v2"
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{cdn_port}/{ver}")
+                    self.end_headers()
+
+            orig_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OriginHandler)
+            orig_port = orig_srv.server_address[1]
+            threading.Thread(target=cdn_srv.serve_forever, daemon=True).start()
+            threading.Thread(target=orig_srv.serve_forever, daemon=True).start()
+            try:
+                hdr_f = self.tmp / "hf_hdr"
+                hdr_f.write_text("Authorization: Bearer hf_secret_token\n", encoding="utf-8")
+                final_u, same_orig = pf.resolve(f"http://127.0.0.1:{orig_port}/pack.basalt", str(hdr_f))
+                self.assertEqual(final_u, f"http://127.0.0.1:{cdn_port}/v1")
+                self.assertFalse(same_orig)
+                self.assertEqual(origin_auth_seen, ["Bearer hf_secret_token"])
+                self.assertEqual(cdn_auth_seen, [None])
+
+                if shutil.which("curl"):
+                    # Reset state for end-to-end pfetch.py subprocess with streaming transcode sink
+                    gen_counter[0] = 0
+                    cdn_auth_seen.clear()
+                    origin_auth_seen.clear()
+
+                    fake_sink = self.tmp / "fake_sink.py"
+                    fake_sink.write_text(
+                        "#!/usr/bin/env python3\n"
+                        "import argparse, os, sys\n"
+                        "ap = argparse.ArgumentParser()\n"
+                        "ap.add_argument('--mode'); ap.add_argument('--rows', type=int)\n"
+                        "ap.add_argument('--out'); ap.add_argument('--offset', type=int)\n"
+                        "a = ap.parse_args()\n"
+                        "data = sys.stdin.buffer.read()\n"
+                        "if len(data) != a.rows * 16: sys.exit(1)\n"
+                        "fd = os.open(a.out, os.O_WRONLY)\n"
+                        "os.pwrite(fd, data, a.offset); os.close(fd)\n",
+                        encoding="utf-8",
+                    )
+                    os.chmod(fake_sink, 0o755)
+                    out_p = self.tmp / "refreshed_tc.bin"
+                    jobs_p = self.tmp / "refresh_jobs.json"
+                    jobs_p.write_text(
+                        json.dumps([{
+                            "url": f"http://127.0.0.1:{orig_port}/pack.basalt",
+                            "hdr": str(hdr_f),
+                            "dest": str(out_p),
+                            "dest_size": len(payload),
+                            "src_off": 0,
+                            "dest_off": 0,
+                            "size": len(payload),
+                            "transcode": {
+                                "bin": str(fake_sink),
+                                "mode": "identity",
+                                "src_row_bytes": 16,
+                                "dst_row_bytes": 16,
+                            },
+                        }]),
+                        encoding="utf-8",
+                    )
+                    r = subprocess.run(
+                        [sys.executable, str(self.p.vm_dir / "pfetch.py"), str(jobs_p),
+                         "--workers", "1", "--chunk-mb", "1", "--tag", "test-403"],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertEqual(out_p.read_bytes(), payload)
+                    self.assertGreaterEqual(gen_counter[0], 2, "expected pfetch to refresh signed URL after HTTP 403")
+                    self.assertTrue(all(v is None for v in cdn_auth_seen), f"HF auth leaked to CDN: {cdn_auth_seen}")
+            finally:
+                orig_srv.shutdown()
+                orig_srv.server_close()
+                cdn_srv.shutdown()
+                cdn_srv.server_close()
+        finally:
+            sys.path.remove(str(self.p.vm_dir))
 
 
 if __name__ == "__main__":

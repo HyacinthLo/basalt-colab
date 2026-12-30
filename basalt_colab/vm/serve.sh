@@ -17,7 +17,7 @@ export VISION_MODE=${VISION_MODE:-dynamic}
 export SPEC_MAX=${SPEC_MAX:-6}
 export DRAFT_EXPERTS=${DRAFT_EXPERTS:-32}
 export VRAM_RESERVE=${VRAM_RESERVE:-450}
-export RAM_BUDGET=${RAM_BUDGET:-55}
+export RAM_BUDGET=${RAM_BUDGET:-0}
 export ROUTING_MODE=${ROUTING_MODE:-exact}
 export POOL_WORKERS=${POOL_WORKERS:-0}
 export ENGRAM_CACHE_MIB=${ENGRAM_CACHE_MIB:-4096}
@@ -87,7 +87,8 @@ cfg = {
         "allowed-host": ["*"],
     },
 }
-open(sys.argv[1], "w").write(json.dumps(cfg, indent=2) + "\n")
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write(json.dumps(cfg, indent=2) + "\n")
 EOF
 
 if [ -d /mnt/ram/pydeps ]; then
@@ -103,12 +104,6 @@ if [ "$MODEL_FAMILY" != "mistral5-flash" ]; then
   else
     if [[ "$ENGRAM_PATH" == /mnt/ram/* ]]; then
       export BASALT_ENGRAM_MMAP=1
-    fi
-    if [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
-      export BASALT_ENGRAM_TAIL_FILE="$ENGRAM_TAIL_PATH"
-      export BASALT_ENGRAM_CACHE_MIB="$ENGRAM_CACHE_MIB"
-      export BASALT_ENGRAM_INFLIGHT="$ENGRAM_INFLIGHT"
-    elif [[ "$ENGRAM_PATH" == /mnt/ram/* ]]; then
       # Pure RAM Engram uses zero-copy mmap() directly; disable redundant RowCache
       export BASALT_ENGRAM_CACHE_MIB=0
     else
@@ -119,16 +114,18 @@ if [ "$MODEL_FAMILY" != "mistral5-flash" ]; then
   if [ -n "${BASALT_PUNCH_FILE:-}" ]; then
     export BASALT_PUNCH_FILE
   fi
-  if [ -n "${BASALT_WAVE_FETCH_CMD:-}" ]; then
-    export BASALT_WAVE_FETCH_CMD BASALT_EXPERTS_RANGE BASALT_WAVE_CHUNK_GIB
-    export MODEL_URL MODEL_PATH MODEL_FILE_BYTES WORKERS
-    [ -n "${BOOT_T0:-}" ] && export BOOT_T0
-    [ -n "${HF_HDR:-}" ] && export HF_HDR
-  fi
 fi
-echo "$BIN serve --config $R/basalt_config.json --api-key-file /content/secrets/key" > $R/serve_cmd.txt
+
+ENV_ARGS=()
+[ -n "${FLASH_LD_PRELOAD:-}" ] && ENV_ARGS+=("LD_PRELOAD=$FLASH_LD_PRELOAD")
+[ -n "${FLASH_VFILE_CONFIG:-}" ] && ENV_ARGS+=("BASALT_VFILE_CONFIG=$FLASH_VFILE_CONFIG")
+{
+  printf '%q ' "${ENV_ARGS[@]}" "$BIN" serve --config "$R/basalt_config.json" --api-key-file /content/secrets/key
+  printf '\n'
+} > "$R/serve_cmd.txt"
+
 cd "$S" || exit 1
-setsid nohup env ${FLASH_LD_PRELOAD:+LD_PRELOAD="$FLASH_LD_PRELOAD"} ${FLASH_VFILE_CONFIG:+BASALT_VFILE_CONFIG="$FLASH_VFILE_CONFIG"} \
+setsid nohup env "${ENV_ARGS[@]}" \
   "$BIN" serve --config "$R/basalt_config.json" --api-key-file /content/secrets/key \
   > "$R/server.log" 2>&1 < /dev/null &
 echo $! > "$R/server.pid"

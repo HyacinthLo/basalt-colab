@@ -19,54 +19,41 @@ export MODEL_FAMILY=${MODEL_FAMILY:-deepseek41}
 export MODEL_QUANT=${MODEL_QUANT:-stq-1.75}
 export MODEL_ALIAS=${MODEL_ALIAS:-DeepSeek-V4.1-Flash-1214-STQ-1.75}
 export MODEL_URL=${MODEL_URL:-}
-export ENABLE_WAVE=${ENABLE_WAVE:-0}
 [ -s /content/secrets/hf_hdr ] && export HF_HDR=/content/secrets/hf_hdr
 R=/content/res; V=/content/vm; D=/content/basalt
-mkdir -p $R /mnt/ram /content/patch $D
-rm -rf $R/READY $R/load_done $R/engram_claim
+mkdir -p "$R" /mnt/ram /content/patch "$D"
+rm -f "$R/READY"
+# Truncate timeline at boot start so warm restarts are never poisoned by prior FAILED lines
+: > "$R/timeline.txt"
+
+PID_RAM_GUARD=""
+cleanup_boot() {
+  [ -n "$PID_RAM_GUARD" ] && kill "$PID_RAM_GUARD" 2>/dev/null || true
+}
+trap cleanup_boot EXIT
 
 T0=$(date +%s)
 export BOOT_T0="$T0"
-st() { echo "$(( $(date +%s) - T0 ))s $(date +%T) $*" >> $R/timeline.txt; }
-seen() { grep -qE "$1" $R/timeline.txt; }
+st() { echo "$(( $(date +%s) - T0 ))s $(date +%T) $*" >> "$R/timeline.txt"; }
+seen() { grep -qE "$1" "$R/timeline.txt"; }
 hdr() { echo "Authorization: Bearer $(cat /content/secrets/key)"; }
 
-# Read pinned URLs & SHA-256 from $V/manifest.json (resolving per-model & per-pack metadata)
-eval "$(python3 - "$V/manifest.json" "$MODEL_FAMILY" "$MODEL_QUANT" "$MODEL_URL" <<'EOF'
+# Read pinned URLs & SHA-256 from symmetric models->packs manifest.json
+eval "$(python3 - "$V/manifest.json" "$MODEL_FAMILY" "$MODEL_QUANT" <<'EOF'
 import json, os, shlex, sys
-m = json.load(open(sys.argv[1]))
+m = json.load(open(sys.argv[1], encoding="utf-8"))
 fam = sys.argv[2].strip().lower()
 q = sys.argv[3].strip().lower()
-custom_url = sys.argv[4].strip()
-ms = (m.get("models") or {}).get(fam) if fam != "deepseek41" else None
-packs = m.get("packs") or {}
-pack_info = packs.get(q) or {}
-if ms:
-    pack_url = ms.get("pack_url", "")
-    ablit_url = os.environ.get("ABLIT_URL") or ms.get("abliteration_url", "")
-    ablit_sha = os.environ.get("ABLIT_SHA") or ms.get("abliteration_sha256", "")
-    prebuilt_url = ms["prebuilt_url"] if "prebuilt_url" in ms else m.get("prebuilt_url", "")
-    prebuilt_sha = ms["prebuilt_sha256"] if "prebuilt_sha256" in ms else m.get("prebuilt_sha256", "")
-else:
-    pack_url = pack_info.get("url") or (m.get("pack_url", "") if q in ("stq-1.75", "stq_1.75", "stq1.75") else "")
-    ablit_url = os.environ.get("ABLIT_URL") or pack_info.get("abliteration_url") or ""
-    ablit_sha = os.environ.get("ABLIT_SHA") or pack_info.get("abliteration_sha256") or ""
-    if not ablit_url:
-        eff_url = (custom_url or pack_url).lower()
-        if "1017" in eff_url and "1214" not in eff_url:
-            p1017 = packs.get("1017-ud-iq1_m") or packs.get("ud-iq2_xxs") or {}
-            ablit_url = p1017.get("abliteration_url", "")
-            ablit_sha = p1017.get("abliteration_sha256", "")
-    if not ablit_url:
-        ablit_url = m.get("abliteration_url", "")
-        ablit_sha = m.get("abliteration_sha256", "")
-    prebuilt_url = m.get("prebuilt_url", "")
-    prebuilt_sha = m.get("prebuilt_sha256", "")
+models = m.get("models") or {}
+ms = models.get(fam) or models.get(m.get("default_model", "deepseek41")) or {}
+packs = ms.get("packs") or {}
+pinfo = packs.get(q) or {}
+pack_url = pinfo.get("url", "")
+ablit_url = os.environ.get("ABLIT_URL") or pinfo.get("abliteration_url") or ms.get("abliteration_url", "")
+ablit_sha = os.environ.get("ABLIT_SHA") or pinfo.get("abliteration_sha256") or ms.get("abliteration_sha256", "")
 for env_k, val in (
     ("ABLIT_URL", ablit_url),
     ("ABLIT_SHA", ablit_sha),
-    ("MANIFEST_PREBUILT_URL", prebuilt_url),
-    ("MANIFEST_PREBUILT_SHA", prebuilt_sha),
     ("MANIFEST_PACK_URL", pack_url),
 ):
     print(f"export {env_k}={shlex.quote(str(val))}")
@@ -80,6 +67,51 @@ if [ -z "$MODEL_URL" ]; then
 fi
 
 st "boot start engine=basalt family=$MODEL_FAMILY quant=$MODEL_QUANT model=$MODEL_ALIAS ref=${BASALT_REF:-pinned} ctx=$CTX max_running=$MAX_RUNNING kv=$KV_TYPE kv_resident=$KV_RESIDENT vision=$VISION_MODE route=$ROUTING_MODE vram_res=$VRAM_RESERVE uncensored=$UNCENSOR scale=$UNCENSOR_SCALE"
+
+# Shared helpers for server readiness, warmup, gate, and VM-side hard-cap backstop
+wait_server_health() {
+  for _ in $(seq 1 120); do
+    curl -sf -o /dev/null -H "$(hdr)" "http://127.0.0.1:$PORT/health" && { st "basalt http ready"; return 0; }
+    if [ ! -s "$R/server.pid" ] || [ ! -d "/proc/$(cat "$R/server.pid")" ]; then
+      st "server died ($(tail -5 "$R/server.log" 2>/dev/null | tr '\n' ' '))"
+      return 1
+    fi
+    sleep 0.5
+  done
+  st "basalt http health timeout FAILED ($(tail -5 "$R/server.log" 2>/dev/null | tr '\n' ' '))"
+  return 1
+}
+
+run_warmup_and_gate() {
+  local warmup_body
+  warmup_body=$(python3 -c 'import json, os; print(json.dumps({"model": os.environ["MODEL_ALIAS"], "messages": [{"role": "user", "content": "Say OK."}], "max_tokens": 8, "temperature": 0, "reasoning_effort": "low"}))')
+  curl -sf --max-time 180 -H "$(hdr)" "http://127.0.0.1:$PORT/v1/chat/completions" \
+    -H "Content-Type: application/json" -d "$warmup_body" \
+    > "$R/warmup.json" && st "first token (warmup done)" || { st "warmup FAILED"; exit 1; }
+
+  setsid nohup python3 "$V/gate.py" 18080 "$PORT" > "$R/gate.log" 2>&1 < /dev/null &
+  for _ in $(seq 1 50); do grep -q "gate open" "$R/gate.log" 2>/dev/null && break; sleep 0.1; done
+  if grep -q "gate open" "$R/gate.log"; then
+    st "gate open 18080"
+  else
+    st "gate FAILED"
+    exit 1
+  fi
+
+  # VM-side hard-cap backstop if the local host sleeps or loses power
+  if [ -n "${MAX_HOURS:-}" ]; then
+    local cap_s
+    cap_s=$(python3 -c 'import os; print(max(600, int(float(os.environ["MAX_HOURS"]) * 3600) + 300))' 2>/dev/null || echo 21900)
+    setsid bash -c "sleep $cap_s; pkill -f '[g]ate.py' || true; kill \$(cat $R/server.pid 2>/dev/null) 2>/dev/null || true; rm -rf /content/secrets" > /dev/null 2>&1 < /dev/null &
+  fi
+}
+
+fetch_abliteration_bg() {
+  { [ -n "${ABLIT_SHA:-}" ] \
+    && curl -sfL --retry 5 ${HF_HDR:+-H @$HF_HDR} -o /content/patch/abliteration-edit.npz "$ABLIT_URL" \
+    && sha256sum /content/patch/abliteration-edit.npz | grep -qiE "^${ABLIT_SHA}[[:space:]]" \
+    && st "abliteration edit fetched" || st "abliteration edit FAILED"; } &
+}
 
 # Stage 0: Probe for fast local NVMe scratch mount (>600 MiB/s synced write, >=120 GiB free); fallback to /content
 SSD_DIR=/content
@@ -148,7 +180,7 @@ if [ "$MODEL_FAMILY" = "mistral5-flash" ]; then
   fi
   # Reconcile prior in-place abliteration state on warm re-runs (never double-abliterate or reuse dirty weights)
   eval "$(python3 - "$ABLIT_INPROG" "$ABLIT_MARKER" "$NEED_ABLIT" "$UNCENSOR_SCALE" "$ABLIT_SHA" "$MODEL_URL" <<'EOF'
-import json, os, shlex, sys
+import json, os, sys
 inprog_p, marker_p, need_s, scale_s, sha_s, url_s = sys.argv[1:7]
 need = need_s == "1"
 skip_sha = 0
@@ -163,7 +195,8 @@ def unlink_quiet(p):
 
 if os.path.exists(inprog_p):
     try:
-        dirty = open(inprog_p, encoding="utf-8").read().strip()
+        with open(inprog_p, encoding="utf-8") as f:
+            dirty = f.read().strip()
     except OSError:
         dirty = ""
     unlink_quiet(dirty)
@@ -172,7 +205,8 @@ if os.path.exists(inprog_p):
 
 if os.path.exists(marker_p):
     try:
-        rec = json.loads(open(marker_p, encoding="utf-8").read())
+        with open(marker_p, encoding="utf-8") as f:
+            rec = json.loads(f.read())
     except Exception:
         rec = {}
     target = str(rec.get("target") or "")
@@ -196,32 +230,30 @@ print(f"NEED_ABLIT={still_need}")
 EOF
   )"
 
-  { bash $V/build.sh > $R/basalt_build.log 2>&1 && st "basalt built" || st "basalt build FAILED ($(tail -1 $R/build.txt 2>/dev/null))"; } &
+  { bash "$V/build.sh" > "$R/basalt_build.log" 2>&1 && st "basalt built" || st "basalt build FAILED ($(tail -1 "$R/build.txt" 2>/dev/null))"; } &
   PID_BUILD=$!
   PID_ABLIT=""
   if [ "$NEED_ABLIT" = 1 ]; then
-    { [ -n "${ABLIT_SHA:-}" ] \
-      && curl -sfL --retry 5 ${HF_HDR:+-H @$HF_HDR} -o /content/patch/abliteration-edit.npz "$ABLIT_URL" \
-      && sha256sum /content/patch/abliteration-edit.npz | grep -qiE "^${ABLIT_SHA}[[:space:]]" \
-      && st "abliteration edit fetched" || st "abliteration edit FAILED"; } &
+    fetch_abliteration_bg
     PID_ABLIT=$!
   fi
+  PACK_FILENAME=$(python3 -c 'import os, urllib.parse; p = os.path.basename(urllib.parse.urlsplit(os.environ["MODEL_URL"]).path); print(p if p.endswith(".basalt") else "Mistral-5-Flash-Preview-MXFP4.basalt")')
   STAGE_SHA_ARGS=()
   [ "$SKIP_STAGE_SHA" = 1 ] && STAGE_SHA_ARGS=(--skip-sha256)
-  { python3 $V/stage_flash.py \
+  { python3 "$V/stage_flash.py" \
       --url "$MODEL_URL" \
       --work-dir "$STAGE_WORK" \
-      --filename "Mistral-5-Flash-Preview-MXFP4.basalt" \
+      --filename "$PACK_FILENAME" \
       --tier auto \
       --subconns 4 \
       --conns 16 \
       ${HF_HDR:+--auth-file "$HF_HDR"} \
       "${STAGE_SHA_ARGS[@]}" \
       --vfile-src "$V/basalt_vfile.c" \
-      > $R/fetch.log 2>&1 \
-    && st "flash staged ($STAGE_WORK)" || st "flash stage FAILED ($(tail -3 $R/fetch.log 2>/dev/null | tr '\n' ' '))"; } &
+      > "$R/fetch.log" 2>&1 \
+    && st "flash staged ($STAGE_WORK)" || st "flash stage FAILED ($(tail -3 "$R/fetch.log" 2>/dev/null | tr '\n' ' '))"; } &
   PID_STAGE=$!
-  wait $PID_BUILD $PID_STAGE ${PID_ABLIT:+$PID_ABLIT}
+  wait "$PID_BUILD" "$PID_STAGE" ${PID_ABLIT:+"$PID_ABLIT"}
   seen FAILED && { st "mistral5-flash fetch/build FAILED, stopping"; exit 1; }
   # shellcheck source=/dev/null
   source "$STAGE_WORK/stage_env.sh"
@@ -231,11 +263,11 @@ EOF
 
   if [ "$NEED_ABLIT" = 1 ]; then
     printf '%s\n' "$FLASH_GGUF_TARGET_PATH" > "$ABLIT_INPROG"
-    if python3 -I $V/abliterate_basalt.py "$FLASH_PACK_PATH" /content/patch/abliteration-edit.npz "$D/abliterate" \
+    if python3 -I "$V/abliterate_basalt.py" "$FLASH_PACK_PATH" /content/patch/abliteration-edit.npz "$D/abliterate" \
         --header-file "$FLASH_HEADER_PATH" \
         --data-file "$FLASH_GGUF_TARGET_PATH" \
         --data-base-offset "${FLASH_GGUF_BASE_OFFSET:-0}" \
-        --scale "$UNCENSOR_SCALE" > $R/patch.log 2>&1; then
+        --scale "$UNCENSOR_SCALE" > "$R/patch.log" 2>&1; then
       python3 - "$ABLIT_MARKER" "$FLASH_GGUF_TARGET_PATH" "$UNCENSOR_SCALE" "$ABLIT_SHA" "$MODEL_URL" "${FLASH_STAGE_TIER:-ld_preload}" <<'EOF'
 import json, sys
 out, target, scale, sha, url, tier = sys.argv[1:7]
@@ -246,25 +278,21 @@ EOF
       st "abliteration applied (scale=$UNCENSOR_SCALE)"
     else
       rm -f "$FLASH_GGUF_TARGET_PATH" "$ABLIT_INPROG" "$ABLIT_MARKER"
-      st "abliteration FAILED ($(tail -1 $R/patch.log 2>/dev/null))"
+      st "abliteration FAILED ($(tail -1 "$R/patch.log" 2>/dev/null))"
       exit 1
     fi
   elif [ "$UNCENSOR" = 1 ] && [ "$SKIP_STAGE_SHA" = 1 ]; then
     st "abliteration already applied (scale=$UNCENSOR_SCALE)"
   fi
 
-  bash $V/serve.sh
+  bash "$V/serve.sh"
   st "server started"
-  for _ in $(seq 1 120); do
-    curl -sf -o /dev/null -H "$(hdr)" http://127.0.0.1:$PORT/health && { st "basalt http ready"; break; }
-    [ -s "$R/server.pid" ] && [ -d "/proc/$(cat "$R/server.pid")" ] || { st "server died ($(tail -5 $R/server.log 2>/dev/null | tr '\n' ' '))"; exit 1; }
-    sleep 0.5
-  done
+  wait_server_health || exit 1
 
   LOAD_BODY=$(python3 -c 'import json, os; print(json.dumps({"model": os.environ["MODEL_ALIAS"]}))')
   curl -sf --max-time 1800 -X POST -H "$(hdr)" -H "Content-Type: application/json" -d "$LOAD_BODY" \
-    http://127.0.0.1:$PORT/v1/load > $R/load.json 2>&1 && st "weights loaded" || {
-      st "weights load FAILED ($(tail -5 $R/server.log 2>/dev/null | tr '\n' ' '))"; exit 1;
+    "http://127.0.0.1:$PORT/v1/load" > "$R/load.json" 2>&1 && st "weights loaded" || {
+      st "weights load FAILED ($(tail -5 "$R/server.log" 2>/dev/null | tr '\n' ' '))"; exit 1;
     }
 
   VRAM=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
@@ -272,21 +300,9 @@ EOF
     st "GUARD: VRAM ${VRAM} MiB after /load FAILED"; exit 1
   fi
   st "pin: VRAM ${VRAM} MiB, tier=${FLASH_STAGE_TIER:-ld_preload}"
-  free -b > $R/free_after_engram.txt
-  touch $R/READY
-
-  curl -sf --max-time 180 -H "$(hdr)" http://127.0.0.1:$PORT/v1/chat/completions -H "Content-Type: application/json" \
-    -d "{\"model\":\"$MODEL_ALIAS\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK.\"}],\"max_tokens\":8,\"temperature\":0,\"reasoning_effort\":\"low\"}" \
-    > $R/warmup.json && st "first token (warmup done)" || { st "warmup FAILED"; exit 1; }
-
-  setsid nohup python3 $V/gate.py 18080 $PORT > $R/gate.log 2>&1 < /dev/null &
-  for _ in $(seq 1 50); do grep -q "gate open" $R/gate.log 2>/dev/null && break; sleep 0.1; done
-  grep -q "gate open" $R/gate.log && st "gate open 18080" || st "gate FAILED"
-
-  if [ -n "${MAX_HOURS:-}" ]; then
-    CAP_S=$(python3 -c "print(max(600, int(float('$MAX_HOURS') * 3600) + 300))" 2>/dev/null || echo 21900)
-    setsid bash -c "sleep $CAP_S; pkill -f '[g]ate.py' || true; kill \$(cat $R/server.pid 2>/dev/null) 2>/dev/null || true; rm -rf /content/secrets" > /dev/null 2>&1 < /dev/null &
-  fi
+  free -b > "$R/free_after_engram.txt"
+  touch "$R/READY"
+  run_warmup_and_gate
   exit 0
 fi
 
@@ -297,14 +313,12 @@ VRAM_GIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/
 VRAM_GIB=${VRAM_GIB:-96.0}
 mountpoint -q /mnt/ram || mount -t tmpfs -o size=${TMPFS_GIB}G tmpfs /mnt/ram
 
-# Inspect remote 64 KiB .basalt header and plan ram+ram / ram+hybrid / opt-in wave* / ssd+hybrid (fail-fast if > VM RAM+VRAM)
-PLAN_WAVE_ARGS=()
-[ "$ENABLE_WAVE" = 1 ] && PLAN_WAVE_ARGS=(--enable-wave)
-PLAN_OUT=$(python3 $V/basalt_jobs.py --plan --quant "$MODEL_QUANT" --url "$MODEL_URL" \
+# Inspect remote 64 KiB .basalt header and plan ram+ram / ram+hybrid / ssd+hybrid (fail-fast if > VM RAM+VRAM)
+PLAN_OUT=$(python3 "$V/basalt_jobs.py" --plan --quant "$MODEL_QUANT" --url "$MODEL_URL" \
   --ssd-dir "$SSD_DIR" --ram-total-gib "$RAM_GIB" --disk-free-gib "$DISK_FREE_GIB" --vram-gib "$VRAM_GIB" \
   --ram-budget "$RAM_BUDGET" --ctx "$CTX" --max-running "$MAX_RUNNING" \
-  --engram-transcode "${BASALT_ENGRAM_TRANSCODE:-auto}" "${PLAN_WAVE_ARGS[@]}" 2> $R/plan_err.txt) || {
-  st "storage plan FAILED ($(tr '\n' ' ' < $R/plan_err.txt))"
+  --engram-transcode "${BASALT_ENGRAM_TRANSCODE:-auto}" 2> "$R/plan_err.txt") || {
+  st "storage plan FAILED ($(tr '\n' ' ' < "$R/plan_err.txt"))"
   exit 1
 }
 eval "$PLAN_OUT"
@@ -312,28 +326,17 @@ ENG_SPLIT_DESC="${ENGRAM_GIB}GiB"
 if [ -n "${ENGRAM_TRANSCODE_MODE:-}" ]; then
   ENG_SPLIT_DESC="${ENGRAM_GIB}GiB->${ENGRAM_DST_GIB}GiB(${ENGRAM_DST_TYPE} RAM)"
 elif [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
-  ENG_SPLIT_DESC="$(python3 -c "print(f'{int($ENGRAM_HEAD_BYTES)/1073741824:.1f}GiB-RAM+{int($ENGRAM_TAIL_BYTES)/1073741824:.1f}GiB-SSD(lazy)')")"
+  ENG_SPLIT_DESC=$(python3 -c 'import os; print(f"{int(os.environ[\"ENGRAM_HEAD_BYTES\"])/1073741824:.1f}GiB-RAM+{int(os.environ[\"ENGRAM_TAIL_BYTES\"])/1073741824:.1f}GiB-SSD(lazy)")')
 fi
 st "storage plan mode=$STAGE_MODE bb=${BACKBONE_GIB}GiB eng=${ENG_SPLIT_DESC} ram_budget=${RAM_BUDGET}GiB parallel_tail=${PARALLEL_TAIL} ssd_dir=$SSD_DIR (vm ram=${RAM_GIB}GiB disk=${DISK_FREE_GIB}GiB vram=${VRAM_GIB}GiB)"
 
 # Probe hole-punching on $SSD_DIR before downloading 200+ GiB in ssd+* modes
 if [[ "$STAGE_MODE" == ssd+* ]]; then
-  python3 $V/basalt_jobs.py --test-punch "$SSD_DIR" > $R/punch_probe.txt 2>&1 || {
-    st "GUARD: $SSD_DIR does not support FALLOC_FL_PUNCH_HOLE ($(cat $R/punch_probe.txt 2>/dev/null)) FAILED"
+  python3 "$V/basalt_jobs.py" --test-punch "$SSD_DIR" > "$R/punch_probe.txt" 2>&1 || {
+    st "GUARD: $SSD_DIR does not support FALLOC_FL_PUNCH_HOLE ($(cat "$R/punch_probe.txt" 2>/dev/null)) FAILED"
     exit 1
   }
   st "punch probe $SSD_DIR ok"
-fi
-
-# Stage 1 Micro-Wave (dormant unless ENABLE_WAVE=1 selects wave / wave+*):
-# stream experts on demand in /mnt/ram/model.basalt (0 bytes backbone on SSD)
-WAVE_JOB_ARGS=()
-if [[ "$STAGE_MODE" == wave || "$STAGE_MODE" == wave+* ]] && [ -n "${EXPERTS_RANGE:-}" ]; then
-  export BASALT_WAVE_FETCH_CMD="$V/wave_fetch.sh"
-  export BASALT_EXPERTS_RANGE="$EXPERTS_RANGE"
-  export BASALT_WAVE_CHUNK_GIB="${WAVE_CHUNK_GIB:-12}"
-  export MODEL_FILE_BYTES
-  WAVE_JOB_ARGS=(--exclude-experts)
 fi
 
 if [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
@@ -341,130 +344,113 @@ if [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
   export BASALT_ENGRAM_LAZY_OPEN=1
   export BASALT_ENGRAM_LAYOUT=/mnt/ram/engram_layout.txt
   rm -f "$BASALT_ENGRAM_LAYOUT" /mnt/ram/engram_*.bin "$R/j_basalt_eng_tail.json" "$R/j_basalt_eng_tail_extra.json"
-  EST_RAM_AVAIL_GIB=$(python3 -c "print(max(0.0, float('$RAM_GIB') - float('${RAM_NEEDED_GIB:-0}') - 11.5 - float('$ENGRAM_CACHE_MIB')/1024.0))")
+  EST_RAM_AVAIL_GIB=$(python3 -c 'import os; print(max(0.0, float(os.environ["RAM_GIB"]) - float(os.environ.get("RAM_NEEDED_GIB") or 0) - 11.5 - float(os.environ["ENGRAM_CACHE_MIB"])/1024.0))')
   PLAN_EXTRA_ARGS=(--engram-plan-out "$R/engram_plan.json" --est-ram-avail-gib "$EST_RAM_AVAIL_GIB")
   [ "${PARALLEL_TAIL:-0}" = 0 ] && PLAN_EXTRA_ARGS+=(--no-initial-ssd)
-  python3 $V/basalt_jobs.py --quant "$MODEL_QUANT" --url "$MODEL_URL" \
+  python3 "$V/basalt_jobs.py" --quant "$MODEL_QUANT" --url "$MODEL_URL" \
     --backbone-dest "$MODEL_PATH" --backbone-jobs "$R/j_basalt_bb.json" \
     --engram-dest "$ENGRAM_PATH" --engram-jobs "$R/j_basalt_eng.json" \
     --engram-tail-dest "$ENGRAM_TAIL_PATH" --engram-head-bytes "${ENGRAM_HEAD_BYTES:-0}" \
     --engram-tail-jobs "$R/j_basalt_eng_tail.json" \
-    --engram-size-out "$R/engram_size.txt" "${WAVE_JOB_ARGS[@]}" "${PLAN_EXTRA_ARGS[@]}" > $R/fetch.log 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
-  ENGRAM_TOTAL_SIZE=$(cat $R/engram_size.txt)
-  # Pre-create logical full-size 0-block sparse SSD file for parallel/delta range writes
-  python3 -I -c "
-import os
-f = os.open('$ENGRAM_TAIL_PATH', os.O_WRONLY | os.O_CREAT, 0o644)
-os.ftruncate(f, int('$ENGRAM_TOTAL_SIZE'))
-os.close(f)
-"
+    --engram-size-out "$R/engram_size.txt" "${PLAN_EXTRA_ARGS[@]}" > "$R/fetch.log" 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
+  ENGRAM_TOTAL_SIZE=$(cat "$R/engram_size.txt")
+  truncate -s "$ENGRAM_TOTAL_SIZE" "$ENGRAM_TAIL_PATH"
 else
   TC_JOB_ARGS=()
   if [ -n "${ENGRAM_TRANSCODE_MODE:-}" ]; then
     TC_JOB_ARGS=(--engram-transcode-mode "$ENGRAM_TRANSCODE_MODE" --engram-transcode-bin "$D/engram_transcode")
   fi
-  python3 $V/basalt_jobs.py --quant "$MODEL_QUANT" --url "$MODEL_URL" \
+  python3 "$V/basalt_jobs.py" --quant "$MODEL_QUANT" --url "$MODEL_URL" \
     --backbone-dest "$MODEL_PATH" --backbone-jobs "$R/j_basalt_bb.json" \
     --engram-dest "$ENGRAM_PATH" --engram-jobs "$R/j_basalt_eng.json" \
-    --engram-size-out "$R/engram_size.txt" "${WAVE_JOB_ARGS[@]}" "${TC_JOB_ARGS[@]}" > $R/fetch.log 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
-  ENGRAM_HEAD_SIZE=$(cat $R/engram_size.txt)
+    --engram-size-out "$R/engram_size.txt" "${TC_JOB_ARGS[@]}" > "$R/fetch.log" 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
+  ENGRAM_HEAD_SIZE=$(cat "$R/engram_size.txt")
   if [ -n "${ENGRAM_PATH:-}" ] && [ "${ENGRAM_HEAD_SIZE:-0}" -gt 0 ]; then
     # Pre-create 0-block sparse Engram file so PleReader::open sees exact logical size during /load
-    python3 -I -c "
-import os
-f = os.open('$ENGRAM_PATH', os.O_WRONLY | os.O_CREAT, 0o644)
-os.ftruncate(f, int('$ENGRAM_HEAD_SIZE'))
-os.close(f)
-"
+    truncate -s "$ENGRAM_HEAD_SIZE" "$ENGRAM_PATH"
   fi
 fi
 
-# Launch parallel build + abliteration fetch + backbone fetch (+ SSD Engram tail if PARALLEL_TAIL=1!)
+# Launch parallel build + abliteration fetch + backbone fetch (+ SSD Engram tail if PARALLEL_TAIL=1)
 SSD_WORKERS=$(( WORKERS < 16 ? WORKERS : 16 ))
 PID_TAIL=""
 if [ "${PARALLEL_TAIL:-0}" = 1 ]; then
   if [ -n "${ENGRAM_TAIL_PATH:-}" ] && [ -s "$R/j_basalt_eng_tail.json" ] && grep -q '"url"' "$R/j_basalt_eng_tail.json"; then
-    { python3 $V/pfetch.py $R/j_basalt_eng_tail.json --workers $SSD_WORKERS --chunk-mb 64 --tag basalt-eng-tail --log $R/fetch_tail.log \
+    { python3 "$V/pfetch.py" "$R/j_basalt_eng_tail.json" --workers "$SSD_WORKERS" --chunk-mb 64 --tag basalt-eng-tail --log "$R/fetch_tail.log" \
       && st "engram tail done ($ENGRAM_TAIL_PATH)" || st "engram tail FAILED"; } &
     PID_TAIL=$!
   elif [ "$STAGE_MODE" = "ram+ssd" ]; then
-    { python3 $V/pfetch.py $R/j_basalt_eng.json --workers $SSD_WORKERS --chunk-mb 64 --tag basalt-eng --log $R/fetch_tail.log \
+    { python3 "$V/pfetch.py" "$R/j_basalt_eng.json" --workers "$SSD_WORKERS" --chunk-mb 64 --tag basalt-eng --log "$R/fetch_tail.log" \
       && st "engram done ($ENGRAM_PATH)" || st "engram FAILED"; } &
     PID_TAIL=$!
   fi
 fi
 
-{ bash $V/build.sh > $R/basalt_build.log 2>&1 && st "basalt built" || st "basalt build FAILED ($(tail -1 $R/build.txt 2>/dev/null))"; } &
+{ bash "$V/build.sh" > "$R/basalt_build.log" 2>&1 && st "basalt built" || st "basalt build FAILED ($(tail -1 "$R/build.txt" 2>/dev/null))"; } &
 PID_BUILD=$!
 PID_ABLIT=""
 if [ "$UNCENSOR" = 1 ]; then
-  { [ -n "${ABLIT_SHA:-}" ] \
-    && curl -sfL --retry 5 ${HF_HDR:+-H @$HF_HDR} -o /content/patch/abliteration-edit.npz "$ABLIT_URL" \
-    && sha256sum /content/patch/abliteration-edit.npz | grep -qiE "^${ABLIT_SHA}[[:space:]]" \
-    && st "abliteration edit fetched" || st "abliteration edit FAILED"; } &
+  fetch_abliteration_bg
   PID_ABLIT=$!
 fi
 BB_WORKERS=$WORKERS
 BB_CHUNK=128
 [[ "$MODEL_PATH" != /mnt/ram/* ]] && { BB_WORKERS=$SSD_WORKERS; BB_CHUNK=64; }
-{ python3 $V/pfetch.py $R/j_basalt_bb.json --workers $BB_WORKERS --chunk-mb $BB_CHUNK --tag basalt-bb --log $R/fetch.log \
+{ python3 "$V/pfetch.py" "$R/j_basalt_bb.json" --workers "$BB_WORKERS" --chunk-mb "$BB_CHUNK" --tag basalt-bb --log "$R/fetch.log" \
   && st "backbone fetched ($MODEL_QUANT -> $MODEL_PATH)" || st "backbone FAILED"; } &
 PID_BB=$!
 
-# Wait ONLY for build + abliteration + backbone (let SSD Engram tail keep streaming concurrently during /load!)
-wait $PID_BUILD $PID_BB ${PID_ABLIT:+$PID_ABLIT}
-seen FAILED && { [ -n "$PID_TAIL" ] && kill $PID_TAIL 2>/dev/null || true; st "fetch/build FAILED, stopping"; exit 1; }
+# Wait ONLY for build + abliteration + backbone (let SSD Engram tail keep streaming concurrently during /load)
+wait "$PID_BUILD" "$PID_BB" ${PID_ABLIT:+"$PID_ABLIT"}
+seen FAILED && { [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true; st "fetch/build FAILED, stopping"; exit 1; }
 
 if [ "$UNCENSOR" = 1 ]; then
-  python3 -I $V/abliterate_basalt.py "$MODEL_PATH" /content/patch/abliteration-edit.npz "$D/abliterate" \
-    --scale "$UNCENSOR_SCALE" > $R/patch.log 2>&1 \
-    && st "abliteration applied (scale=$UNCENSOR_SCALE)" || { [ -n "$PID_TAIL" ] && kill $PID_TAIL 2>/dev/null || true; st "abliteration FAILED ($(tail -1 $R/patch.log 2>/dev/null))"; exit 1; }
+  python3 -I "$V/abliterate_basalt.py" "$MODEL_PATH" /content/patch/abliteration-edit.npz "$D/abliterate" \
+    --scale "$UNCENSOR_SCALE" > "$R/patch.log" 2>&1 \
+    && st "abliteration applied (scale=$UNCENSOR_SCALE)" || { [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true; st "abliteration FAILED ($(tail -1 "$R/patch.log" 2>/dev/null))"; exit 1; }
 fi
 
 if [ -n "${ENGRAM_TRANSCODE_MODE:-}" ]; then
-  python3 $V/basalt_jobs.py --patch-engram-meta "$MODEL_PATH" \
+  python3 "$V/basalt_jobs.py" --patch-engram-meta "$MODEL_PATH" \
     --engram-dst-type "$ENGRAM_DST_TYPE" \
     --engram-dst-type-id "$ENGRAM_DST_TYPE_ID" \
-    --engram-dst-row-bytes "$ENGRAM_DST_ROW_BYTES" > $R/engram_meta.log 2>&1 \
-    && st "engram meta patched (${ENGRAM_DST_TYPE}, 100% RAM)" || { st "engram meta patch FAILED ($(tail -1 $R/engram_meta.log 2>/dev/null))"; exit 1; }
+    --engram-dst-row-bytes "$ENGRAM_DST_ROW_BYTES" > "$R/engram_meta.log" 2>&1 \
+    && st "engram meta patched (${ENGRAM_DST_TYPE}, 100% RAM)" || { st "engram meta patch FAILED ($(tail -1 "$R/engram_meta.log" 2>/dev/null))"; exit 1; }
 fi
 
-bash $V/serve.sh
+bash "$V/serve.sh"
 st "server started"
-for _ in $(seq 1 120); do
-  curl -sf -o /dev/null -H "$(hdr)" http://127.0.0.1:$PORT/health && { st "basalt http ready"; break; }
-  [ -s "$R/server.pid" ] && [ -d "/proc/$(cat "$R/server.pid")" ] || { st "server died ($(tail -5 $R/server.log 2>/dev/null | tr '\n' ' '))"; exit 1; }
-  sleep 0.5
-done
+wait_server_health || exit 1
 
 # Eager weight load (POST /v1/load with model awaits v0.7.0 async registration #1243;
 # punch-on-read reclaims backbone storage before RAM Engram download)
 LOAD_BODY=$(python3 -c 'import json, os; print(json.dumps({"model": os.environ["MODEL_ALIAS"]}))')
 curl -sf --max-time 900 -X POST -H "$(hdr)" -H "Content-Type: application/json" -d "$LOAD_BODY" \
-  http://127.0.0.1:$PORT/v1/load > $R/load.json 2>&1 && st "weights loaded" || {
-    [ -n "$PID_TAIL" ] && kill $PID_TAIL 2>/dev/null || true
-    st "weights load FAILED ($(tail -5 $R/server.log 2>/dev/null | tr '\n' ' '))"; exit 1;
+  "http://127.0.0.1:$PORT/v1/load" > "$R/load.json" 2>&1 && st "weights loaded" || {
+    [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true
+    st "weights load FAILED ($(tail -5 "$R/server.log" 2>/dev/null | tr '\n' ' '))"; exit 1;
   }
 
 VRAM=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
 if [ "${VRAM:-0}" -lt 60000 ]; then
-  [ -n "$PID_TAIL" ] && kill $PID_TAIL 2>/dev/null || true
+  [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true
   st "GUARD: VRAM ${VRAM} MiB after /load FAILED"; exit 1
 fi
 if [ -n "${BASALT_PUNCH_FILE:-}" ]; then
-  python3 $V/basalt_jobs.py --backbone-dest "$MODEL_PATH" --punch-sections dspark/gguf dense > $R/punch.txt 2>&1 || true
+  python3 "$V/basalt_jobs.py" --backbone-dest "$MODEL_PATH" --punch-sections dspark/gguf dense > "$R/punch.txt" 2>&1 || true
 fi
 st "pin: VRAM ${VRAM} MiB, model $(du -sh "$MODEL_PATH" | awk '{print $1}'), mode=$STAGE_MODE"
 
 # Stream RAM Engram (full in ram+ram, multi-window RAM + sparse SSD in hybrid modes)
 if [[ "$ENGRAM_PATH" == /mnt/ram/* ]]; then
-  ( for _ in $(seq 1 600); do [ -f $R/READY ] && exit 0; a=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
-      [ "$a" -lt 1200 ] && { for p in $(pgrep -f "[p]fetch.py"); do kill $p; done; st "GUARD: ${a} MiB RAM available, engram fetch stopped FAILED"; exit 0; }; sleep 2; done ) &
+  ( for _ in $(seq 1 600); do [ -f "$R/READY" ] && exit 0; a=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+      [ "$a" -lt 1200 ] && { for p in $(pgrep -f "[p]fetch.py"); do kill "$p"; done; st "GUARD: ${a} MiB RAM available, engram fetch stopped FAILED"; exit 0; }; sleep 2; done ) &
+  PID_RAM_GUARD=$!
 fi
 
 if [ "${BASALT_ENGRAM_LAZY_OPEN:-0}" = 1 ]; then
   MEM_AVAIL_GIB=$(awk '/MemAvailable/ {printf "%.2f", $2/1048576}' /proc/meminfo)
-  FIN_MSG=$(python3 $V/basalt_jobs.py --finalize-engram \
+  FIN_MSG=$(python3 "$V/basalt_jobs.py" --finalize-engram \
     --plan-json "$R/engram_plan.json" \
     --mem-avail-gib "$MEM_AVAIL_GIB" \
     --ram-dir /mnt/ram \
@@ -472,65 +458,50 @@ if [ "${BASALT_ENGRAM_LAZY_OPEN:-0}" = 1 ]; then
     --layout-out "$BASALT_ENGRAM_LAYOUT" \
     --ram-jobs-out "$R/j_basalt_eng.json" \
     --ssd-extra-jobs-out "$R/j_basalt_eng_tail_extra.json" 2>&1) || {
-      [ -n "$PID_TAIL" ] && kill $PID_TAIL 2>/dev/null || true
+      [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true
       st "engram finalize FAILED ($FIN_MSG)"; exit 1;
     }
   st "$FIN_MSG"
 
   # If 100% of Engram fit in RAM windows, cancel any unnecessary background SSD tail fetch
   if ! grep -q '^ssd ' "$BASALT_ENGRAM_LAYOUT"; then
-    [ -n "$PID_TAIL" ] && { kill $PID_TAIL 2>/dev/null || true; PID_TAIL=""; }
+    [ -n "$PID_TAIL" ] && { kill "$PID_TAIL" 2>/dev/null || true; PID_TAIL=""; }
     rm -f "$ENGRAM_TAIL_PATH"
   elif [ "${PARALLEL_TAIL:-0}" = 0 ] && [ -s "$R/j_basalt_eng_tail_extra.json" ] && grep -q '"url"' "$R/j_basalt_eng_tail_extra.json"; then
-    # In ssd+hybrid (PARALLEL_TAIL=0), start exact post-/load SSD ranges concurrently with RAM windows
     mv -f "$R/j_basalt_eng_tail_extra.json" "$R/j_basalt_eng_tail.json"
-    { python3 $V/pfetch.py $R/j_basalt_eng_tail.json --workers $SSD_WORKERS --chunk-mb 64 --tag basalt-eng-tail --log $R/fetch_tail.log \
+    { python3 "$V/pfetch.py" "$R/j_basalt_eng_tail.json" --workers "$SSD_WORKERS" --chunk-mb 64 --tag basalt-eng-tail --log "$R/fetch_tail.log" \
       && st "engram tail done ($ENGRAM_TAIL_PATH)" || st "engram tail FAILED"; } &
     PID_TAIL=$!
   fi
 
   if [ -s "$R/j_basalt_eng.json" ] && grep -q '"url"' "$R/j_basalt_eng.json"; then
-    python3 $V/pfetch.py $R/j_basalt_eng.json --workers $WORKERS --chunk-mb 128 --tag basalt-eng --log $R/fetch.log \
-      && st "engram RAM windows done" || { [ -n "$PID_TAIL" ] && kill $PID_TAIL 2>/dev/null || true; st "engram FAILED"; exit 1; }
+    python3 "$V/pfetch.py" "$R/j_basalt_eng.json" --workers "$WORKERS" --chunk-mb 128 --tag basalt-eng --log "$R/fetch.log" \
+      && st "engram RAM windows done" || { [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true; st "engram FAILED"; exit 1; }
   fi
   if [ -n "$PID_TAIL" ]; then
-    wait $PID_TAIL
+    wait "$PID_TAIL"
   fi
-  # Fetch any delta SSD ranges if real MemAvailable was tighter than initial estimate (disjoint from initial ranges)
   if [ -s "$R/j_basalt_eng_tail_extra.json" ] && grep -q '"url"' "$R/j_basalt_eng_tail_extra.json"; then
-    python3 $V/pfetch.py $R/j_basalt_eng_tail_extra.json --workers $SSD_WORKERS --chunk-mb 64 --tag basalt-eng-tail-extra --log $R/fetch_tail.log \
+    python3 "$V/pfetch.py" "$R/j_basalt_eng_tail_extra.json" --workers "$SSD_WORKERS" --chunk-mb 64 --tag basalt-eng-tail-extra --log "$R/fetch_tail.log" \
       && st "engram tail delta done ($ENGRAM_TAIL_PATH)" || { st "engram tail delta FAILED"; exit 1; }
   fi
 else
-  # Non-hybrid fast path (ram+ram UD-IQ1_M, ram+ssd, ssd+ssd, or zero-Engram wave)
+  # Non-hybrid fast path (ram+ram stq-1.75 / ud-iq1_m, ram+ssd, ssd+ssd)
   if [ -n "${ENGRAM_PATH:-}" ] && [ -s "$R/j_basalt_eng.json" ] && grep -q '"url"' "$R/j_basalt_eng.json"; then
     if [ "$STAGE_MODE" != "ram+ssd" ] || [ "${PARALLEL_TAIL:-0}" = 0 ]; then
       ENG_WORKERS=$WORKERS
       ENG_CHUNK=128
       [[ "$ENGRAM_PATH" != /mnt/ram/* ]] && { ENG_WORKERS=$SSD_WORKERS; ENG_CHUNK=64; }
-      python3 $V/pfetch.py $R/j_basalt_eng.json --workers $ENG_WORKERS --chunk-mb $ENG_CHUNK --tag basalt-eng --log $R/fetch.log \
-        && st "engram done ($ENGRAM_PATH)" || { [ -n "$PID_TAIL" ] && kill $PID_TAIL 2>/dev/null || true; st "engram FAILED"; exit 1; }
+      python3 "$V/pfetch.py" "$R/j_basalt_eng.json" --workers "$ENG_WORKERS" --chunk-mb "$ENG_CHUNK" --tag basalt-eng --log "$R/fetch.log" \
+        && st "engram done ($ENGRAM_PATH)" || { [ -n "$PID_TAIL" ] && kill "$PID_TAIL" 2>/dev/null || true; st "engram FAILED"; exit 1; }
     fi
   fi
   if [ -n "$PID_TAIL" ]; then
-    wait $PID_TAIL
+    wait "$PID_TAIL"
   fi
 fi
 
 seen FAILED && { st "engram FAILED"; exit 1; }
-free -b > $R/free_after_engram.txt
-touch $R/READY
-
-curl -sf --max-time 180 -H "$(hdr)" http://127.0.0.1:$PORT/v1/chat/completions -H "Content-Type: application/json" \
-  -d "{\"model\":\"$MODEL_ALIAS\",\"messages\":[{\"role\":\"user\",\"content\":\"Say OK.\"}],\"max_tokens\":8,\"temperature\":0,\"reasoning_effort\":\"low\"}" \
-  > $R/warmup.json && st "first token (warmup done)" || { st "warmup FAILED"; exit 1; }
-
-setsid nohup python3 $V/gate.py 18080 $PORT > $R/gate.log 2>&1 < /dev/null &
-for _ in $(seq 1 50); do grep -q "gate open" $R/gate.log 2>/dev/null && break; sleep 0.1; done
-grep -q "gate open" $R/gate.log && st "gate open 18080" || st "gate FAILED"
-
-# VM-side hard-cap backstop if the local host sleeps or loses power
-if [ -n "${MAX_HOURS:-}" ]; then
-  CAP_S=$(python3 -c "print(max(600, int(float('$MAX_HOURS') * 3600) + 300))" 2>/dev/null || echo 21900)
-  setsid bash -c "sleep $CAP_S; pkill -f '[g]ate.py' || true; kill \$(cat $R/server.pid 2>/dev/null) 2>/dev/null || true; rm -rf /content/secrets" > /dev/null 2>&1 < /dev/null &
-fi
+free -b > "$R/free_after_engram.txt"
+touch "$R/READY"
+run_warmup_and_gate

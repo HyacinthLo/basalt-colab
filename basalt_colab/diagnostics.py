@@ -23,25 +23,54 @@ VM_ERROR_LINE_RE = re.compile(
 )
 
 # Non-alphanumeric lookarounds prevent matching durations (412s, 503ms) or hex notebook hashes.
-_PRECOND_RE = re.compile(
+PRECOND_RE = re.compile(
     r"FAILED_PRECONDITION|Precondition check failed|HTTP 412|(?<![0-9a-fA-F_])412(?![0-9a-zA-Z_])|precondition|allocation refused",
     re.I,
 )
-_HTTP_503_RE = re.compile(r"HTTP 503|(?<![0-9a-fA-F_])503(?![0-9a-zA-Z_])|UNAVAILABLE", re.I)
-_RATE_LIMIT_RE = re.compile(
+HTTP_503_RE = re.compile(r"HTTP 503|(?<![0-9a-fA-F_])503(?![0-9a-zA-Z_])|UNAVAILABLE", re.I)
+RATE_LIMIT_RE = re.compile(
     r"HTTP 429|(?<![0-9a-fA-F_])429(?![0-9a-zA-Z_])|RESOURCE_EXHAUSTED|rate.?limit|too many requests",
     re.I,
 )
-_AUTH_RE = re.compile(
+AUTH_RE = re.compile(
     r"cannot read your balance|login expired|not logged in|\boauth\b|unauthenticated|unauthorized|forbidden|"
     r"HTTP 40[13]|(?<![0-9a-fA-F_])40[13](?![0-9a-zA-Z_])",
     re.I,
 )
-_PROXY_ERR_RE = re.compile(
+PROXY_ERR_RE = re.compile(
     r"control_proxy unreachable|ProxyError|Cannot connect to proxy|Unable to connect to proxy|"
     r"Tunnel connection failed|Proxy Authentication Required|HTTP 407|(?<![0-9a-fA-F_])407(?![0-9a-zA-Z_])",
     re.I,
 )
+DEADLINE_RE = re.compile(r"DEADLINE_EXCEEDED", re.I)
+
+# Single-source CLI allocation classification patterns (reused by lifecycle/allocator & mcp).
+PERMANENT_ALLOC_ERR_RE = re.compile(
+    PROXY_ERR_RE.pattern
+    + r"|not logged in|oauth|unauthenticated|unauthorized|(?<![0-9a-fA-F_])(?:401|403|407|411)(?![0-9a-fA-F_])|"
+    r"forbidden|length required|insufficient.*compute|no compute units|rejected accelerator|unknown flag|invalid argument",
+    re.I,
+)
+RATE_LIMIT_ALLOC_ERR_RE = re.compile(
+    r"too many requests|rate limit|(?<![0-9a-fA-F_])(?:429|412)(?![0-9a-fA-F_])|precondition failed|allocation refused|temporary usage",
+    re.I,
+)
+PRECONDITION_ALLOC_ERR_RE = re.compile(
+    r"(?<![0-9a-fA-F_])412(?![0-9a-fA-F_])|precondition failed|allocation refused",
+    re.I,
+)
+UNCERTAIN_ALLOC_ERR_RE = re.compile(
+    r"readtimeout|read timed out|timed out|(?<![0-9a-fA-F_])(?:502|504)(?![0-9a-fA-F_])|bad gateway|gateway timeout",
+    re.I,
+)
+
+# Backwards-compatible internal aliases
+_PRECOND_RE = PRECOND_RE
+_HTTP_503_RE = HTTP_503_RE
+_RATE_LIMIT_RE = RATE_LIMIT_RE
+_AUTH_RE = AUTH_RE
+_PROXY_ERR_RE = PROXY_ERR_RE
+
 _ALLOC_WRAPPER_RE = re.compile(r"^no G4 GPU from Colab(?:\s+MCP)?[^:]*:\s*", re.I)
 _NON_PRECOND_PROBE_GUARD_RE = re.compile(
     r"start cancelled|boot failed on VM:|boot did not finish|tunnel kept failing|VM disappeared|"

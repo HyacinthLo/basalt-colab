@@ -5,19 +5,18 @@ Uses the standalone compiled `abliterate` C binary (vm/abliterate.c -DABLITERATE
 zero llama.cpp / libggml-base dependency) to edit target residual-write tensors inside the
 pack's `gguf` section (supports BASALTMF v2, single-file v3, and split vfile head/tail caches):
   - DeepSeek-V4.1-Flash (rank-2 Q + per-layer scales):
-    `blk.<L>.(attn_output_b|ffn_down_shexp).weight` (Q8_0 / Q5_K / Q6_K; 80/80 on 1214 or 62/62 on 1017)
+    `blk.<L>.(attn_output_b|ffn_down_shexp).weight` (Q8_0 / Q5_K / Q6_K; 80/80 on 1214)
   - Mistral 5 Flash (rank-1 Q + blocks/kinds/scales mapped via `mistral5.layer_pattern`):
     `blk.<L>.(gdp_out|attn_out|ffn_down|shexp_down|moe_lat_up)` (MXFP8 / BF16; 64/64 on Flash 422B)
 
 Usage:
-  python3 abliterate_basalt.py MODEL.basalt EDIT.npz ABLITERATE_BIN [--scale 1.0] [--dry-run] [--update-sha]
+  python3 abliterate_basalt.py MODEL.basalt EDIT.npz ABLITERATE_BIN [--scale 1.0] [--dry-run]
   python3 abliterate_basalt.py VIRTUAL.basalt EDIT.npz ABLITERATE_BIN \\
       --header-file head.bin --data-file tail.bin --data-base-offset EXP_END [--scale 1.0]
 """
-import argparse, ast, hashlib, json, os, re, struct, subprocess, sys, tempfile, zipfile
+import argparse, ast, json, os, re, struct, subprocess, sys, tempfile, zipfile
 
 DS41_TARGET_RE = re.compile(r'^blk\.(\d+)\.(attn_output_b|ffn_down_shexp)\.weight$')
-TARGET_RE = DS41_TARGET_RE  # backward-compatible alias
 HEADER_BYTES = 65536
 
 
@@ -234,23 +233,6 @@ def build_plan_from_meta(pack_path, secs, meta, npz_path, scale_mult=1.0, *, dat
     return dim, q0, q1, plan
 
 
-def refresh_section_sha256(pack_path, secs, sec_name='gguf'):
-    sec_off, sec_bytes, entry_off = secs[sec_name]
-    h = hashlib.sha256()
-    with open(pack_path, 'r+b') as f:
-        f.seek(sec_off)
-        rem = sec_bytes
-        while rem > 0:
-            buf = f.read(min(rem, 16 << 20))
-            assert buf, 'unexpected EOF while hashing section'
-            h.update(buf)
-            rem -= len(buf)
-        digest = h.digest()
-        f.seek(entry_off + 80)
-        f.write(digest)
-    print(f'updated {sec_name} section sha256 -> {digest.hex()[:16]}...')
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('pack')
@@ -261,7 +243,6 @@ def main():
     ap.add_argument('--data-file', default=None, help='Override writable file containing gguf+meta sections (vfile tail.bin)')
     ap.add_argument('--data-base-offset', type=int, default=0, help='Logical pack byte offset where --data-file starts')
     ap.add_argument('--dry-run', action='store_true')
-    ap.add_argument('--update-sha', action='store_true')
     args = ap.parse_args()
 
     if args.scale == 0.0:
@@ -276,10 +257,14 @@ def main():
         hdr = f.read(HEADER_BYTES)
     _, secs = parse_basalt_header(hdr)
     moff, mbytes, _ = secs['meta']
-    assert moff >= base_off, f'meta section offset {moff} precedes --data-base-offset {base_off}'
+    if moff < base_off:
+        raise ValueError(f'meta section offset {moff} precedes --data-base-offset {base_off}')
     with open(data_path, 'rb') as f:
         f.seek(moff - base_off)
-        meta = json.loads(f.read(mbytes))
+        raw_meta = f.read(mbytes)
+    if len(raw_meta) != mbytes:
+        raise ValueError(f'short meta read: got {len(raw_meta)} bytes, expected {mbytes}')
+    meta = json.loads(raw_meta)
 
     dim, q0, q1, plan = build_plan_from_meta(
         args.pack, secs, meta, args.npz, scale_mult=args.scale, data_file=data_path, data_base_offset=base_off
@@ -289,7 +274,8 @@ def main():
         print(f'DRY-RUN OK: dim={dim} targets={len(plan)} scale={args.scale:g} total={total_mb:.1f} MiB')
         return
 
-    assert args.abliterate_bin and os.path.exists(args.abliterate_bin), f'missing abliterate binary: {args.abliterate_bin}'
+    if not args.abliterate_bin or not os.path.exists(args.abliterate_bin):
+        raise FileNotFoundError(f'missing abliterate binary: {args.abliterate_bin}')
     with tempfile.TemporaryDirectory(prefix='abliterate-basalt-') as td:
         q_bin = os.path.join(td, 'Q.bin')
         plan_txt = os.path.join(td, 'plan.txt')
@@ -297,16 +283,15 @@ def main():
             f.write(struct.pack('<q', dim))
             f.write(struct.pack(f'<{dim}d', *q0))
             f.write(struct.pack(f'<{dim}d', *q1))
-        with open(plan_txt, 'w') as f:
+        with open(plan_txt, 'w', encoding='utf-8') as f:
             for real, name, gt, ne0, ne1, off, nb, scale in plan:
+                if '\t' in real or '\n' in real or '\r' in real:
+                    raise ValueError(f'unsafe whitespace in abliterate target path: {real!r}')
                 f.write(f'{real}\t{name}\t{gt}\t{ne0}\t{ne1}\t{off}\t{nb}\t{scale:.12g}\n')
         r = subprocess.run([args.abliterate_bin, q_bin, plan_txt])
         if r.returncode != 0:
             sys.exit(r.returncode)
 
-    if args.update_sha:
-        assert not args.header_file and not args.data_file and base_off == 0, '--update-sha requires a single pack file'
-        refresh_section_sha256(args.pack, secs, 'gguf')
     print(f'abliteration applied to {data_path} ({len(plan)} tensors, scale={args.scale:g})')
 
 

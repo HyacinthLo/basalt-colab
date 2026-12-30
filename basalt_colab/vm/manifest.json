@@ -6,70 +6,58 @@
   "basalt_models": "deepseek41,mistral5",
   "prebuilt_url": "https://github.com/HyacinthLo/basalt-colab/releases/download/prebuilt-v0.12.0/basalt-v0.12.0-sm120-linux-x64.tar.gz",
   "prebuilt_sha256": "eb5ff6bb3c7cce3ec92ca2e4ba44855f2c1a176d491c34ec8cb9b8402cb0293c",
-  "pack_url": "https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-1.750bpw-v2.basalt",
-  "pack_model_id": "DeepSeek-V4.1-Flash-1214-STQ-1.75",
-  "packs": {
-    "stq-1.75": {
-      "url": "https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-1.750bpw-v2.basalt",
-      "model_alias": "DeepSeek-V4.1-Flash-1214-STQ-1.75",
-      "size_gb": 300,
-      "kld": 0.0735,
-      "top1": 93.11,
-      "estimated_speed_tok_s": 160.6,
-      "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",
-      "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
-      "description": "1214 · STQ-Trellis 1.75 bpw v2 (default, florian862-art) · 0.0735 KLD / 93.1% Top-1; streaming Q6_K->Q5_K Engram (125.9 GiB, cos 0.9993) keeps 100% VRAM+RAM resident (0 SSD bottleneck)"
-    },
-    "ud-iq1_m": {
-      "url": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt",
-      "model_alias": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
-      "size_gb": 260,
-      "estimated_speed_tok_s": 160.4,
-      "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",
-      "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
-      "description": "1214 · 1-bit Dynamic V3.1 · 100% VRAM+RAM resident (fast 88s boot, parallel tool calls, 0 SSD bottleneck)"
-    },
-    "ud-iq2_xxs": {
-      "url": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt",
-      "model_alias": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
-      "size_gb": 285,
-      "kld": 0.2408,
-      "top1": 85.15,
-      "estimated_speed_tok_s": 141.0,
-      "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-abliterated/resolve/4433164758a8045b1b915b7644cce97b9a0e274c/abliteration-edit.npz",
-      "abliteration_sha256": "83273cdbe06e65ad2852dd09e8d976a0e8ce3209788938add325989c20b63b02",
-      "description": "1017 · 2-bit Dynamic V3.1 · -13.4% KLD vs 1017 IQ1_M; G4 verified 100-141 tok/s, 0 experts on SSD, 80 GiB 2-win RAM Engram + 4 GiB RowCache"
-    },
-    "1017-ud-iq1_m": {
-      "url": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt",
-      "model_alias": "DeepSeek-V4.1-Flash-1017-UD-IQ1_M",
-      "size_gb": 260,
-      "kld": 0.2779,
-      "top1": 83.88,
-      "estimated_speed_tok_s": 160.4,
-      "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1017-abliterated/resolve/4433164758a8045b1b915b7644cce97b9a0e274c/abliteration-edit.npz",
-      "abliteration_sha256": "83273cdbe06e65ad2852dd09e8d976a0e8ce3209788938add325989c20b63b02",
-      "description": "1017 · 1-bit Dynamic V3.1 · legacy 1017 checkpoint, 100% VRAM+RAM resident (0 SSD bottleneck)"
-    }
-  },
+  "default_model": "deepseek41",
   "models": {
+    "deepseek41": {
+      "default_quant": "stq-1.75",
+      "default_spec": 6,
+      "default_kv_resident": "0",
+      "valid_kvs": ["fp8", "fp16"],
+      "custom_model_alias": "DeepSeek-V4.1-Flash-1214-Custom",
+      "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",
+      "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
+      "packs": {
+        "stq-1.75": {
+          "url": "https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-1.750bpw-v2.basalt",
+          "model_alias": "DeepSeek-V4.1-Flash-1214-STQ-1.75",
+          "label": "stq-1.75 (1214 STQ default)",
+          "size_gb": 300,
+          "kld": 0.0735,
+          "top1": 93.11,
+          "estimated_speed_tok_s": 160.6,
+          "description": "1214 · STQ-Trellis 1.75 bpw v2 (default, florian862-art) · 0.0735 KLD / 93.1% Top-1; streaming Q6_K->Q5_K Engram (125.9 GiB, cos 0.9993) keeps 100% VRAM+RAM resident (0 SSD bottleneck)"
+        },
+        "ud-iq1_m": {
+          "url": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt",
+          "model_alias": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
+          "label": "ud-iq1_m (1214 fast boot)",
+          "size_gb": 260,
+          "estimated_speed_tok_s": 160.4,
+          "description": "1214 · 1-bit Dynamic V3.1 · 100% VRAM+RAM resident (fast 88s boot, parallel tool calls, 0 SSD bottleneck)"
+        }
+      }
+    },
     "mistral5-flash": {
-      "pack_url": "https://huggingface.co/artifact882/Mistral-5-Flash-Basalt/resolve/main/Mistral-5-Flash-Preview-MXFP4.basalt",
-      "model_alias": "Mistral-5-Flash-Preview-MXFP4",
       "default_quant": "mxfp4",
       "default_spec": 4,
       "default_kv_resident": "host",
+      "valid_kvs": ["fp8", "int8"],
+      "custom_model_alias": "Mistral-5-Flash-Preview-Custom",
       "abliteration_url": "https://huggingface.co/mrfakename/NemoChonk-Flash-422B-A24B-Preview-abliterated/resolve/a15acae23211a041e8084b8cfbb49a59a8e3b33c/abliteration-edit.npz",
       "abliteration_sha256": "c57797460a8a8229e6cb97138a71fc9e827e0146d67c134e0183dd3a32b9e9a7",
-      "size_gb": 228,
-      "estimated_speed_tok_s": 119.3,
-      "description": "Mistral 5 Flash 422B MXFP4 · Basalt v0.12.0 unified engine · Host RAM KV + Dynamic Vision + in-place abliteration, 100% VRAM+RAM resident (~117-119 tok/s conv/prose, ~532 tok/s struct, 7.4-7.9K tok/s prefill)"
+      "packs": {
+        "mxfp4": {
+          "url": "https://huggingface.co/artifact882/Mistral-5-Flash-Basalt/resolve/main/Mistral-5-Flash-Preview-MXFP4.basalt",
+          "model_alias": "Mistral-5-Flash-Preview-MXFP4",
+          "label": "mxfp4 (Mistral 5 Flash)",
+          "size_gb": 228,
+          "estimated_speed_tok_s": 119.3,
+          "description": "Mistral 5 Flash 422B MXFP4 · Basalt v0.12.0 unified engine · Host RAM KV + Dynamic Vision + in-place abliteration, 100% VRAM+RAM resident (~117-119 tok/s conv/prose, ~532 tok/s struct, 7.4-7.9K tok/s prefill)"
+        }
+      }
     }
   },
-  "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",
-  "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
   "colab_cli": "google-colab-cli==0.8.1",
   "colab_cli_supported": ["0.7.5", "0.7.6", "0.8.0", "0.8.1"],
-  "g4_cu_per_hour": 12.35,
-  "estimated_speed_tok_s": 160.4
+  "g4_cu_per_hour": 12.35
 }

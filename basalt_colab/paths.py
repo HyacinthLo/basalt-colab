@@ -1,8 +1,7 @@
-"""XDG config/state path resolution, atomic file writes, and one-time legacy state/ migration."""
+"""XDG config/state path resolution and atomic file writes."""
 from __future__ import annotations
 
 import os
-import shutil
 import threading
 import time
 from dataclasses import dataclass
@@ -129,31 +128,3 @@ def get_paths(home_override: str | Path | None = None, vm_override: str | Path |
     vm_dir = Path(env_vm).expanduser().resolve() if env_vm else (PACKAGE_DIR / "vm")
     return Paths(config_dir=config_dir, state_dir=state_dir, vm_dir=vm_dir)
 
-
-def migrate_legacy_state(paths: Paths, legacy_dir: Path | None = None) -> list[str]:
-    """One-time safe copy of legacy ./state/{api_key,id_ed25519,id_ed25519.pub} into XDG state dir."""
-    if legacy_dir is None:
-        candidates = [Path.cwd() / "state", PACKAGE_DIR.parent / "state"]
-        legacy_dir = next((c for c in candidates if c.is_dir()), None)
-    if not legacy_dir or not legacy_dir.is_dir():
-        return []
-    try:
-        if legacy_dir.resolve() == paths.state_dir.resolve():
-            return []
-    except OSError:
-        return []
-
-    paths.ensure_dirs()
-    migrated: list[str] = []
-    for name, mode in (("api_key", 0o600), ("id_ed25519", 0o600), ("id_ed25519.pub", 0o644)):
-        src = legacy_dir / name
-        dst = paths.state_dir / name
-        if src.is_file() and not dst.exists():
-            shutil.copy2(src, dst)
-            if not IS_WIN:
-                try:
-                    os.chmod(dst, mode)
-                except OSError:
-                    pass
-            migrated.append(name)
-    return migrated

@@ -11,18 +11,7 @@ and plans zero-SSD-expert staging (honoring Stage 0 `--ssd-dir` when fast local 
       Engram sparse SSD (~17-20 GiB Layer 14 2-gram, +4096 B boundary overlap) -> $SSD_DIR/engram_tail.bin (parallel at t=2s!)
   - Fail-fast guard rejects packs whose backbone exceeds zero-SSD-expert VRAM+RAM capacity (e.g. NVFP4).
 """
-import argparse, ctypes, hashlib, json, os, shlex, struct, sys, tempfile, urllib.request
-
-PACKS = {
-    'iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt',
-    'ud-iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt',
-    'stq-1.75': 'https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-1.750bpw-v2.basalt',
-    '1214-stq-1.75': 'https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-1.750bpw-v2.basalt',
-    '1017-iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt',
-    '1017-ud-iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt',
-    'iq2_xxs': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt',
-    'ud-iq2_xxs': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt',
-}
+import argparse, ctypes, hashlib, json, os, shlex, struct, sys, tempfile, time, urllib.request
 
 TRANSCODE_SPECS = {
     'q6k_to_q5k': {
@@ -49,25 +38,39 @@ SPLIT_ALIGN = 64 * 1024 * 1024  # 64 MiB (page-aligned + pfetch chunk-aligned)
 PAGE_BYTES = 4096
 
 
-def _range_get(url, start, end, hdr_file=None, timeout=60):
+def _range_get(url, start, end, hdr_file=None, timeout=60, retries=5):
     headers = {'Range': f'bytes={int(start)}-{int(end)}'}
     if hdr_file and os.path.exists(hdr_file):
-        with open(hdr_file) as f:
+        with open(hdr_file, encoding='utf-8') as f:
             for line in f:
                 k, _, v = line.strip().partition(':')
                 if k:
                     headers[k.strip()] = v.strip()
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+    expected = int(end) - int(start) + 1
+    last_err = None
+    for attempt in range(max(1, int(retries))):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = r.read()
+            if len(data) != expected:
+                raise RuntimeError(f'short HTTP range read: got {len(data)} bytes, expected {expected}')
+            return data
+        except Exception as e:
+            last_err = e
+            if attempt + 1 < retries:
+                time.sleep(min(2 ** attempt, 8))
+    raise RuntimeError(f'HTTP range {start}-{end} failed after {retries} attempts: {last_err}')
 
 
 def parse_header(data):
-    assert len(data) == HEADER_BYTES, f'expected {HEADER_BYTES} header bytes, got {len(data)}'
+    if len(data) != HEADER_BYTES:
+        raise ValueError(f'expected {HEADER_BYTES} header bytes, got {len(data)}')
     magic, ver, nsec, file_bytes, part, extra_parts = struct.unpack('<8sIIQBB', data[:26])
-    assert magic == b'BASALTMF' and ver in (2, 3), f'bad basalt header: magic={magic!r} ver={ver}'
-    if ver == 3:
-        assert part == 0 and extra_parts == 0, (
+    if magic != b'BASALTMF' or ver not in (2, 3):
+        raise ValueError(f'bad basalt header: magic={magic!r} ver={ver}')
+    if ver == 3 and (part != 0 or extra_parts != 0):
+        raise ValueError(
             f'multi-part BASALTMF v3 pack (part={part}, extra_parts={extra_parts}) is not supported for single-file G4 staging'
         )
     sections = []
@@ -84,15 +87,15 @@ def read_header(url, hdr_file=None):
 
 
 def read_meta(url, sections, hdr_file=None):
-    """Fetches and parses the small BASALTMF v2/v3 `meta` JSON section via HTTP Range."""
+    """Fetches and parses the small BASALTMF v2/v3 `meta` JSON section via HTTP Range (fail-fast on error)."""
     meta_sec = next((s for s in sections if s['name'] == 'meta' and s['bytes'] > 0), None)
     if meta_sec is None:
         return {}
+    raw = _range_get(url, meta_sec['offset'], meta_sec['offset'] + meta_sec['bytes'] - 1, hdr_file=hdr_file)
     try:
-        raw = _range_get(url, meta_sec['offset'], meta_sec['offset'] + meta_sec['bytes'] - 1, hdr_file=hdr_file)
         return json.loads(raw.decode('utf-8'))
-    except Exception:
-        return {}
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise RuntimeError(f'corrupt BASALTMF meta section JSON: {e}') from e
 
 
 def extract_engram_subtables(meta, engram_bytes):
@@ -457,10 +460,9 @@ def plan_storage(
     vram_gib=96.0,
     explicit_budget_gib=0,
     ssd_dir='/content',
-    wave_enabled=False,
     ram_engram_reserve_gib=8.0,
 ):
-    """Computes zero-SSD-expert staging plan (ram+ram, ram+hybrid/ram+ssd, opt-in wave/wave+*, or ssd+hybrid/ssd+ssd)."""
+    """Computes zero-SSD-expert staging plan (ram+ram, ram+hybrid/ram+ssd, or ssd+hybrid/ssd+ssd)."""
     ssd_dir = (ssd_dir or '/content').rstrip('/') or '/content'
     bb_gib = backbone_bytes / GIB
     eng_gib = engram_bytes / GIB
@@ -519,44 +521,6 @@ def plan_storage(
             engram_head_bytes = 0
             engram_tail_bytes = int(engram_bytes)
             parallel_tail = True
-    elif wave_enabled:
-        # Stage 1 Micro-Wave (dormant unless explicitly opted in via --enable-wave):
-        # 0 bytes backbone on SSD! Base non-expert sections + active micro-wave chunk live in
-        # /mnt/ram/model.basalt (fetched -> loaded -> punched in ascending file-offset order).
-        model_path = '/mnt/ram/model.basalt'
-        punch_file = '/mnt/ram/model.basalt'
-        auto_budget = max(100, int(ram_total_gib - 26))
-        ram_budget = int(explicit_budget_gib) if int(explicit_budget_gib) > 0 else int(auto_budget)
-        if engram_bytes <= 0:
-            stage_mode = 'wave'
-            engram_path = ''
-            engram_head_bytes = 0
-            engram_tail_bytes = 0
-            parallel_tail = False
-        else:
-            est_ram_experts = int(explicit_budget_gib) if int(explicit_budget_gib) > 0 else max(55, int(ram_needed_gib + 6))
-            head_b, tail_b = _split_engram_bytes(engram_bytes, ram_total_gib, est_ram_experts)
-            if head_b > 0:
-                if tail_b / GIB > float(disk_free_gib) - 8.0:
-                    raise RuntimeError(
-                        f'Engram tail ({tail_b / GIB:.1f} GiB) does not fit in {ssd_dir} disk ({disk_free_gib:.1f} GiB free)'
-                    )
-                stage_mode = 'wave+hybrid'
-                engram_path = '/mnt/ram/engram.bin'
-                engram_tail_path = f'{ssd_dir}/engram_tail.bin'
-                engram_head_bytes = head_b
-                engram_tail_bytes = tail_b
-                parallel_tail = True
-            else:
-                if eng_gib > float(disk_free_gib) - 8.0:
-                    raise RuntimeError(
-                        f'Engram ({eng_gib:.1f} GiB) does not fit in {ssd_dir} disk ({disk_free_gib:.1f} GiB free)'
-                    )
-                stage_mode = 'wave+ssd'
-                engram_path = f'{ssd_dir}/engram.bin'
-                engram_head_bytes = 0
-                engram_tail_bytes = int(engram_bytes)
-                parallel_tail = True
     else:
         if bb_gib > float(disk_free_gib) - 6.0:
             raise RuntimeError(
@@ -615,7 +579,6 @@ def build_jobs(
     engram_dest,
     engram_tail_dest='',
     engram_head_bytes=0,
-    exclude_experts=False,
     engram_transcode=None,
 ):
     backbone_jobs = [{
@@ -631,10 +594,9 @@ def build_jobs(
         if s['bytes'] == 0:
             continue
         if s['name'] == 'engram':
-            assert eng_sec is None, 'multiple engram sections found'
+            if eng_sec is not None:
+                raise ValueError('multiple engram sections found')
             eng_sec = s
-        elif exclude_experts and s['name'] == 'experts':
-            continue
         else:
             backbone_jobs.append({
                 'url': url,
@@ -651,7 +613,8 @@ def build_jobs(
     if engram_transcode and not engram_tail_dest:
         srb = int(engram_transcode['src_row_bytes'])
         drb = int(engram_transcode['dst_row_bytes'])
-        assert eng_total % srb == 0, f'engram size {eng_total} not divisible by src_row_bytes {srb}'
+        if eng_total % srb != 0:
+            raise ValueError(f'engram size {eng_total} not divisible by src_row_bytes {srb}')
         dst_total = (eng_total // srb) * drb
         engram_jobs = [{
             'url': url,
@@ -708,30 +671,35 @@ def patch_meta_engram(pack_path, target_type, target_type_id, target_row_bytes):
         _, sections = parse_header(hdr)
         meta_idx = next((i for i, s in enumerate(sections) if s['name'] == 'meta' and s['bytes'] > 0), None)
         eng_sec = next((s for s in sections if s['name'] == 'engram' and s['bytes'] > 0), None)
-        assert meta_idx is not None and eng_sec is not None, 'pack is missing meta or engram section'
+        if meta_idx is None or eng_sec is None:
+            raise ValueError('pack is missing meta or engram section')
         meta_sec = sections[meta_idx]
         f.seek(meta_sec['offset'])
         raw_meta = f.read(meta_sec['bytes'])
         meta = json.loads(raw_meta.decode('utf-8'))
         eng = meta.get('engram')
-        assert isinstance(eng, dict), 'meta has no engram object'
+        if not isinstance(eng, dict):
+            raise ValueError('meta has no engram object')
         rows = int(eng.get('rows') or 0)
         row_values = int(eng.get('row_values') or 0)
-        assert rows > 0 and row_values == 256, f'unexpected engram geometry: rows={rows} row_values={row_values}'
+        if rows <= 0 or row_values != 256:
+            raise ValueError(f'unexpected engram geometry: rows={rows} row_values={row_values}')
         rb = int(target_row_bytes)
         new_bytes = rows * rb
-        assert new_bytes <= eng_sec['bytes'], (
-            f'transcoded engram bytes ({new_bytes}) exceed pack engram section ({eng_sec["bytes"]})'
-        )
+        if new_bytes > eng_sec['bytes']:
+            raise ValueError(
+                f'transcoded engram bytes ({new_bytes}) exceed pack engram section ({eng_sec["bytes"]})'
+            )
         eng['type'] = str(target_type)
         eng['type_id'] = int(target_type_id)
         eng['row_bytes'] = rb
         if 'bytes' in eng:
             eng['bytes'] = new_bytes
         encoded = json.dumps(meta, separators=(',', ':')).encode('utf-8')
-        assert len(encoded) <= meta_sec['bytes'], (
-            f'patched meta JSON ({len(encoded)} B) exceeds meta section ({meta_sec["bytes"]} B)'
-        )
+        if len(encoded) > meta_sec['bytes']:
+            raise ValueError(
+                f'patched meta JSON ({len(encoded)} B) exceeds meta section ({meta_sec["bytes"]} B)'
+            )
         padded = encoded + b' ' * (meta_sec['bytes'] - len(encoded))
         digest = hashlib.sha256(padded).digest()
         f.seek(meta_sec['offset'])
@@ -797,7 +765,7 @@ def _write_json(path, data):
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(path, 'w') as f:
+    with open(path, 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=2)
 
 
@@ -834,10 +802,6 @@ def main():
     ap.add_argument('--test-punch', default=None, help='Probe FALLOC_FL_PUNCH_HOLE support in directory')
     ap.add_argument('--plan', action='store_true',
                     help='Read remote 64 KiB header and emit shell exports for optimal storage staging')
-    ap.add_argument('--enable-wave', action='store_true',
-                    help='Opt-in to Stage 1 Micro-Wave zero-SSD backbone streaming when backbone exceeds /mnt/ram (off by default)')
-    ap.add_argument('--exclude-experts', action='store_true',
-                    help='Omit the `experts` section from --backbone-jobs (streamed on demand by Loader::run in wave modes)')
     ap.add_argument('--ssd-dir', default='/content')
     ap.add_argument('--ram-total-gib', type=float, default=176.0)
     ap.add_argument('--disk-free-gib', type=float, default=220.0)
@@ -869,9 +833,8 @@ def main():
         return
 
     if args.patch_engram_meta:
-        assert args.engram_dst_type and args.engram_dst_type_id > 0 and args.engram_dst_row_bytes > 0, (
-            '--engram-dst-type, --engram-dst-type-id, and --engram-dst-row-bytes are required with --patch-engram-meta'
-        )
+        if not (args.engram_dst_type and args.engram_dst_type_id > 0 and args.engram_dst_row_bytes > 0):
+            sys.exit('--engram-dst-type, --engram-dst-type-id, and --engram-dst-row-bytes are required with --patch-engram-meta')
         rows, new_bytes = patch_meta_engram(
             args.patch_engram_meta,
             args.engram_dst_type,
@@ -886,9 +849,9 @@ def main():
         return
 
     if args.finalize_engram:
-        assert args.plan_json and args.layout_out and args.ram_jobs_out, \
-            '--plan-json, --layout-out, and --ram-jobs-out are required with --finalize-engram'
-        with open(args.plan_json) as f:
+        if not (args.plan_json and args.layout_out and args.ram_jobs_out):
+            sys.exit('--plan-json, --layout-out, and --ram-jobs-out are required with --finalize-engram')
+        with open(args.plan_json, encoding='utf-8') as f:
             plan_doc = json.load(f)
         res = finalize_engram_layout(
             plan_doc,
@@ -900,7 +863,7 @@ def main():
         parent = os.path.dirname(os.path.abspath(args.layout_out))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with open(args.layout_out, 'w') as f:
+        with open(args.layout_out, 'w', encoding='utf-8') as f:
             f.write(res['layout_text'])
         _write_json(args.ram_jobs_out, res['ram_jobs'])
         if args.ssd_extra_jobs_out:
@@ -915,17 +878,15 @@ def main():
         )
         return
 
-    url = args.url or PACKS.get(args.quant.lower())
+    url = args.url
     if not url:
-        sys.exit(f'unknown quant {args.quant!r} without --url')
+        sys.exit(f'--url is required (got quant={args.quant!r})')
 
     hf_hdr = os.environ.get('HF_HDR')
     file_bytes, sections = read_header(url, hf_hdr)
 
     if args.plan:
         bb_bytes, eng_bytes = summarize_sections(sections)
-        exp_sec = next((s for s in sections if s['name'] == 'experts' and s['bytes'] > 0), None)
-        experts_range = f"{exp_sec['offset']}:{exp_sec['offset'] + exp_sec['bytes']}" if exp_sec else ''
         tc = None
         try:
             tc_pol = (args.engram_transcode or 'auto').strip().lower()
@@ -959,7 +920,6 @@ def main():
                 vram_gib=args.vram_gib,
                 explicit_budget_gib=args.ram_budget,
                 ssd_dir=args.ssd_dir,
-                wave_enabled=(bool(args.enable_wave) and bool(experts_range)),
                 ram_engram_reserve_gib=ram_res,
             )
         except RuntimeError as e:
@@ -979,19 +939,18 @@ def main():
             ('ENGRAM_GIB', str(round(eng_bytes / GIB, 2))),
             ('RAM_NEEDED_GIB', str(plan['ram_needed_gib'])),
             ('MODEL_FILE_BYTES', str(file_bytes)),
-            ('EXPERTS_RANGE', experts_range),
             ('MODEL_URL', url),
             ('ENGRAM_TRANSCODE_MODE', tc['mode'] if tc else ''),
             ('ENGRAM_DST_TYPE', tc['dst_type'] if tc else ''),
             ('ENGRAM_DST_TYPE_ID', str(tc['dst_type_id']) if tc else ''),
             ('ENGRAM_DST_ROW_BYTES', str(tc['dst_row_bytes']) if tc else ''),
-            ('ENGRAM_DST_BYTES', str(tc['dst_bytes']) if tc else ''),
             ('ENGRAM_DST_GIB', str(tc['dst_gib']) if tc else ''),
         ):
             print(f'export {k}={shlex.quote(v)}')
         return
 
-    assert args.backbone_jobs and args.engram_jobs, '--backbone-jobs and --engram-jobs are required'
+    if not (args.backbone_jobs and args.engram_jobs):
+        sys.exit('--backbone-jobs and --engram-jobs are required')
     tc_cfg = None
     if args.engram_transcode_mode:
         spec = TRANSCODE_SPECS.get(args.engram_transcode_mode.strip().lower())
@@ -1007,7 +966,6 @@ def main():
         args.engram_dest,
         engram_tail_dest=args.engram_tail_dest,
         engram_head_bytes=args.engram_head_bytes,
-        exclude_experts=args.exclude_experts,
         engram_transcode=tc_cfg,
     )
 
@@ -1045,7 +1003,7 @@ def main():
         _write_json(args.engram_tail_jobs, tail_jobs)
     if args.engram_size_out:
         eng_out = eng_total if (args.engram_plan_out or not eng_jobs) else eng_jobs[0].get('dest_size', eng_jobs[0]['size'])
-        with open(args.engram_size_out, 'w') as f:
+        with open(args.engram_size_out, 'w', encoding='utf-8') as f:
             f.write(str(eng_out) + '\n')
 
     bb_gb = sum(j['size'] for j in bb_jobs) / 1e9

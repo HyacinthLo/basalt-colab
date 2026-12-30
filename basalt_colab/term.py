@@ -94,7 +94,7 @@ class Live:
 
 
 def confirm(question: str) -> bool:
-    if os.environ.get("BASALT_COLAB_YES") == "1" or os.environ.get("LLM_YES") == "1":
+    if os.environ.get("BASALT_COLAB_YES") == "1":
         return True
     if not (sys.stdin and sys.stdin.isatty()):
         return False

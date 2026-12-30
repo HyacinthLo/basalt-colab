@@ -36,6 +36,7 @@ from basalt_colab.colab import (
     split_cmd,
 )
 from basalt_colab.config import Config
+from basalt_colab.diagnostics import DEADLINE_RE, HTTP_503_RE, PRECOND_RE, PROXY_ERR_RE, RATE_LIMIT_RE
 from basalt_colab.paths import IS_WIN, Paths, atomic_write_bytes
 
 DEFAULT_MCP_URL = "https://colaboratory.googleapis.com/mcp"
@@ -201,7 +202,7 @@ def find_colab_python(colab_exe: str | None = None) -> str | None:
     if explicit_py:
         return explicit_py
 
-    env_cli = os.environ.get("BASALT_COLAB_CLI") or os.environ.get("LLM_COLAB")
+    env_cli = os.environ.get("BASALT_COLAB_CLI")
     if colab_exe is not None:
         target = colab_exe
     elif env_cli:
@@ -298,21 +299,17 @@ def classify_mcp_error(res: McpCallResult) -> McpErrorKind:
     """
     if res.http_status == 200 and not res.is_error:
         return McpErrorKind.OK
-    up = res.text.upper()
-    if (
-        res.http_status == 407
-        or "CONTROL_PROXY UNREACHABLE" in up
-        or "TUNNEL CONNECTION FAILED" in up
-        or "PROXY AUTHENTICATION REQUIRED" in up
-    ):
+    txt = res.text
+    up = txt.upper()
+    if res.http_status == 407 or PROXY_ERR_RE.search(txt):
         return McpErrorKind.PERMANENT
-    if res.http_status == 429 or "RESOURCE_EXHAUSTED" in up or "RATE LIMIT" in up or "TOO MANY REQUESTS" in up:
+    if res.http_status == 429 or RATE_LIMIT_RE.search(txt):
         return McpErrorKind.RATE_LIMIT
-    if "DEADLINE_EXCEEDED" in up or "TIMED OUT" in up or "TIMEOUT" in up:
+    if DEADLINE_RE.search(txt) or "TIMED OUT" in up or "TIMEOUT" in up:
         return McpErrorKind.DEADLINE
     if res.http_status == 401 or "UNAUTHENTICATED" in up:
         return McpErrorKind.AUTH
-    if "FAILED_PRECONDITION" in up or "PRECONDITION CHECK FAILED" in up or res.http_status == 503 or "UNAVAILABLE" in up:
+    if res.http_status == 503 or PRECOND_RE.search(txt) or HTTP_503_RE.search(txt):
         return McpErrorKind.CAPACITY
     if (
         res.http_status == 403

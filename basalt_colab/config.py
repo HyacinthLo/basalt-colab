@@ -10,8 +10,10 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from basalt_colab.colab import normalize_control_proxy
-from basalt_colab.manifest import Manifest
+from basalt_colab.manifest import Manifest, default_manifest
 from basalt_colab.paths import Paths, atomic_write_text
+
+_DEFAULT_MANIFEST = default_manifest()
 
 CONTEXT_ALIASES = {
     "32k": 32768,
@@ -27,8 +29,8 @@ CONTEXT_ALIASES = {
     "1048k": 1048576,
 }
 
-DEFAULT_MODEL = "deepseek41"
-VALID_MODELS = ("deepseek41", "mistral5-flash")
+DEFAULT_MODEL = _DEFAULT_MANIFEST.default_model
+VALID_MODELS = tuple(_DEFAULT_MANIFEST.models.keys())
 MODEL_ALIASES = {
     "deepseek41": "deepseek41",
     "deepseek-v4.1": "deepseek41",
@@ -58,31 +60,20 @@ QUANT_ALIASES = {
     "stq-1.75-v2": "stq-1.75",
     "1214-stq-1.75": "stq-1.75",
     "1214_stq_1.75": "stq-1.75",
-    "1017-iq1_m": "1017-ud-iq1_m",
-    "1017-ud-iq1_m": "1017-ud-iq1_m",
-    "1017_ud_iq1_m": "1017-ud-iq1_m",
-    "iq2_xxs": "ud-iq2_xxs",
-    "ud-iq2_xxs": "ud-iq2_xxs",
-    "ud_iq2_xxs": "ud-iq2_xxs",
     "mxfp4": "mxfp4",
     "mx4": "mxfp4",
     "custom": "custom",
 }
 
-QUANT_DEFAULT_MODEL_ALIAS = {
-    "ud-iq1_m": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
-    "stq-1.75": "DeepSeek-V4.1-Flash-1214-STQ-1.75",
-    "ud-iq2_xxs": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
-    "1017-ud-iq1_m": "DeepSeek-V4.1-Flash-1017-UD-IQ1_M",
-    "mxfp4": "Mistral-5-Flash-Preview-MXFP4",
-    "custom": "DeepSeek-V4.1-Flash-1214-Custom",
-}
+QUANT_DEFAULT_MODEL_ALIAS: dict[str, str] = {
+    q: spec.model_alias for q, spec in _DEFAULT_MANIFEST.packs.items()
+} | {"custom": _DEFAULT_MANIFEST.default_model_spec.custom_model_alias}
 
-DEFAULT_QUANT = "stq-1.75"
-DEFAULT_MODEL_ALIAS = QUANT_DEFAULT_MODEL_ALIAS[DEFAULT_QUANT]
-DEEPSEEK_QUANTS = ("stq-1.75", "ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom")
-MISTRAL5_QUANTS = ("mxfp4", "custom")
-VALID_QUANTS = ("stq-1.75", "ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "mxfp4", "custom")
+DEFAULT_QUANT = _DEFAULT_MANIFEST.default_model_spec.default_quant
+DEFAULT_MODEL_ALIAS = _DEFAULT_MANIFEST.default_pack.model_alias
+DEEPSEEK_QUANTS = _DEFAULT_MANIFEST.models["deepseek41"].quants
+MISTRAL5_QUANTS = _DEFAULT_MANIFEST.models["mistral5-flash"].quants
+VALID_QUANTS = (*_DEFAULT_MANIFEST.packs.keys(), "custom")
 VALID_DRAFT_EXPERTS = (0, 32, 64, 96, 128)
 VALID_KV_RESIDENTS = ("auto", "host", "0")
 VALID_ROUTING_MODES = ("exact", "balanced")
@@ -120,7 +111,7 @@ def model_value(text: str) -> str | None:
 
 
 def quant_value(text: str) -> str | None:
-    """Normalizes quantization preset names (stq-1.75, ud-iq1_m, ud-iq2_xxs, 1017-ud-iq1_m, mxfp4, custom)."""
+    """Normalizes quantization preset names (stq-1.75, ud-iq1_m, mxfp4, custom)."""
     return QUANT_ALIASES.get(str(text).strip().lower())
 
 
@@ -298,19 +289,23 @@ class BasaltConfig:
 
     @property
     def effective_quant(self) -> str:
-        if self.is_mistral5:
-            return "custom" if self.quant == "custom" else "mxfp4"
+        ms = _DEFAULT_MANIFEST.model(self.model)
+        if ms is not None and self.quant != "custom" and self.quant not in ms.packs:
+            return ms.default_quant
         return self.quant
 
     @property
     def effective_spec(self) -> int:
-        if self.is_mistral5:
-            return min(self.spec, 4)
+        ms = _DEFAULT_MANIFEST.model(self.model)
+        if self.is_mistral5 and ms is not None:
+            return min(self.spec, ms.default_spec)
         return self.spec
 
     @property
     def effective_kv_resident(self) -> str:
-        if self.is_mistral5:
+        ms = _DEFAULT_MANIFEST.model(self.model)
+        default_kvr = ms.default_kv_resident if ms is not None else "0"
+        if default_kvr == "host":
             return "host" if self.kv_resident in ("", "auto", "host") else "0"
         return "0"
 
@@ -319,25 +314,22 @@ class BasaltConfig:
         raw = self.model_alias.strip()
         if raw and raw.lower() != "auto":
             return raw
-        if self.is_mistral5:
-            return "Mistral-5-Flash-Preview-Custom" if self.effective_quant == "custom" else "Mistral-5-Flash-Preview-MXFP4"
-        return QUANT_DEFAULT_MODEL_ALIAS.get(self.quant, DEFAULT_MODEL_ALIAS)
+        ms = _DEFAULT_MANIFEST.model(self.model) or _DEFAULT_MANIFEST.default_model_spec
+        eff_q = self.effective_quant
+        if eff_q == "custom":
+            return ms.custom_model_alias or DEFAULT_MODEL_ALIAS
+        pack = ms.pack(eff_q)
+        return pack.model_alias if pack else ms.default_pack.model_alias
 
     def resolved_pack_url(self, manifest: Manifest | None = None) -> str:
         if self.pack_url.strip():
             return self.pack_url.strip()
-        if manifest is not None:
-            if self.is_mistral5:
-                ms = manifest.model(self.model)
-                if ms and ms.pack_url:
-                    return ms.pack_url
-                return ""
-            spec = manifest.pack(self.quant)
-            if spec and spec.url:
-                return spec.url
-            if self.quant == DEFAULT_QUANT and manifest.pack_url:
-                return manifest.pack_url
-        return ""
+        man = manifest or _DEFAULT_MANIFEST
+        ms = man.model(self.model)
+        if ms is None:
+            return ""
+        spec = ms.pack(self.effective_quant)
+        return spec.url if spec else ""
 
 
 @dataclass(slots=True)
@@ -625,14 +617,13 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("proxy.port must be 1..65535")
 
     b = cfg.basalt
-    if b.model not in VALID_MODELS:
+    ms = _DEFAULT_MANIFEST.model(b.model)
+    if ms is None:
         raise ConfigError(f"basalt.model must be one of {VALID_MODELS}, got {b.model!r}")
     if b.quant not in VALID_QUANTS:
         raise ConfigError(f"basalt.quant must be one of {VALID_QUANTS}, got {b.quant!r}")
-    if b.model == "deepseek41" and b.quant not in DEEPSEEK_QUANTS:
-        raise ConfigError(f"basalt.quant={b.quant!r} is for basalt.model='mistral5-flash', not 'deepseek41'")
-    if b.model == "mistral5-flash" and b.quant not in MISTRAL5_QUANTS:
-        raise ConfigError(f"basalt.model='mistral5-flash' requires quant in {MISTRAL5_QUANTS}, got {b.quant!r}")
+    if b.quant not in ms.quants:
+        raise ConfigError(f"basalt.model={b.model!r} requires quant in {ms.quants}, got {b.quant!r}")
     if b.pack_url:
         if "'" in b.pack_url or not re.match(r"^https?://", b.pack_url):
             raise ConfigError(f"basalt.pack_url must be an http(s) URL without single quotes: {b.pack_url!r}")
@@ -644,13 +635,14 @@ def validate_config(cfg: Config) -> None:
         raise ConfigError("basalt.max_context must be 4096..1048576")
     if not (0 <= b.max_running <= 64):
         raise ConfigError("basalt.max_running must be 0 (auto) or 1..64")
-    valid_kv = ("fp8", "int8") if b.is_mistral5 else ("fp8", "fp16")
-    if b.kv not in valid_kv:
-        raise ConfigError(f"basalt.kv for {b.model} must be one of {valid_kv}, got {b.kv!r}")
+    if b.kv not in ms.valid_kvs:
+        raise ConfigError(f"basalt.kv for {b.model} must be one of {ms.valid_kvs}, got {b.kv!r}")
     if b.kv_resident not in VALID_KV_RESIDENTS:
         raise ConfigError(f"basalt.kv_resident must be one of {VALID_KV_RESIDENTS}, got {b.kv_resident!r}")
-    if not b.is_mistral5 and b.kv_resident == "host":
-        raise ConfigError("basalt.kv_resident='host' is only supported for basalt.model='mistral5-flash' (use 'auto' or '0' for 'deepseek41')")
+    if ms.default_kv_resident != "host" and b.kv_resident == "host":
+        raise ConfigError(
+            f"basalt.kv_resident='host' is only supported for host-KV models (use 'auto' or '0' for {b.model!r})"
+        )
     if b.vision not in ("dynamic", "off"):
         raise ConfigError(f"basalt.vision must be 'dynamic' or 'off', got {b.vision!r}")
     if not (0 <= b.spec <= 8):
@@ -690,27 +682,22 @@ def _reconcile_model_switch(
     adjust_spec: bool = False,
 ) -> None:
     """Reconciles quant, pack_url, KV format, KV residency, and spec when switching model families."""
-    m = b.model
-    model_changed = m != prev_model
+    ms = _DEFAULT_MANIFEST.model(b.model) or _DEFAULT_MANIFEST.default_model_spec
+    prev_ms = _DEFAULT_MANIFEST.model(prev_model)
+    model_changed = b.model != prev_model
     if not explicit_quant:
-        valid = MISTRAL5_QUANTS if m == "mistral5-flash" else DEEPSEEK_QUANTS
-        default_q = "mxfp4" if m == "mistral5-flash" else DEFAULT_QUANT
-        if b.quant not in valid or (model_changed and b.quant == "custom" and not explicit_pack_url):
-            b.quant = default_q
+        if b.quant not in ms.quants or (model_changed and b.quant == "custom" and not explicit_pack_url):
+            b.quant = ms.default_quant
             if not explicit_pack_url:
                 b.pack_url = ""
     if model_changed and not explicit_pack_url:
         b.pack_url = ""
-    if not explicit_kv:
-        if (m == "mistral5-flash" and b.kv == "fp16") or (m == "deepseek41" and b.kv == "int8"):
-            b.kv = "fp8"
-    if not explicit_kv_resident and m == "deepseek41" and b.kv_resident == "host":
+    if not explicit_kv and b.kv not in ms.valid_kvs:
+        b.kv = ms.valid_kvs[0]
+    if not explicit_kv_resident and ms.default_kv_resident != "host" and b.kv_resident == "host":
         b.kv_resident = "auto"
-    if adjust_spec:
-        if m == "mistral5-flash" and b.spec == 6:
-            b.spec = 4
-        elif m == "deepseek41" and b.spec == 4:
-            b.spec = 6
+    if adjust_spec and prev_ms is not None and b.spec == prev_ms.default_spec:
+        b.spec = ms.default_spec
 
 
 def apply_env_overrides(cfg: Config) -> Config:
@@ -1129,18 +1116,24 @@ class BootOverrides:
 
 def config_meta() -> dict[str, Any]:
     """Static config schema metadata shared with the Control Console UI."""
+    man = _DEFAULT_MANIFEST
+    pack_labels = {q: (spec.label or q) for q, spec in man.packs.items()} | {"custom": "custom"}
     return {
         "profiles": {k: dict(v) for k, v in PERFORMANCE_PROFILES.items()},
         "models": list(VALID_MODELS),
         "quants": list(VALID_QUANTS),
-        "model_quants": {
-            "deepseek41": list(DEEPSEEK_QUANTS),
-            "mistral5-flash": list(MISTRAL5_QUANTS),
+        "model_quants": {m: list(ms.quants) for m, ms in man.models.items()},
+        "model_kvs": {m: list(ms.valid_kvs) for m, ms in man.models.items()},
+        "model_defaults": {
+            m: {
+                "default_quant": ms.default_quant,
+                "default_spec": ms.default_spec,
+                "default_kv_resident": ms.default_kv_resident,
+                "valid_kvs": list(ms.valid_kvs),
+            }
+            for m, ms in man.models.items()
         },
-        "model_kvs": {
-            "deepseek41": ["fp8", "fp16"],
-            "mistral5-flash": ["fp8", "int8"],
-        },
+        "pack_labels": pack_labels,
         "kv_residents": list(VALID_KV_RESIDENTS),
         "alloc_backends": list(VALID_ALLOC_BACKENDS),
         "hot_fields": sorted(HOT_FIELDS),

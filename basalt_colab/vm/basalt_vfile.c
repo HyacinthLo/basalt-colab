@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,13 +24,6 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
-
-#ifndef FALLOC_FL_KEEP_SIZE
-#define FALLOC_FL_KEEP_SIZE 0x01
-#endif
-#ifndef FALLOC_FL_PUNCH_HOLE
-#define FALLOC_FL_PUNCH_HOLE 0x02
-#endif
 
 // ---- Runtime libcurl ABI (verified against libcurl.so.4 on x86_64) ----
 typedef void CURL;
@@ -46,10 +40,8 @@ enum {
     V_CURLOPT_LOW_SPEED_LIMIT = 19,
     V_CURLOPT_LOW_SPEED_TIME = 20,
     V_CURLOPT_NOBODY = 44,
-    V_CURLOPT_FAILONERROR = 45,
     V_CURLOPT_FOLLOWLOCATION = 52,
     V_CURLOPT_MAXREDIRS = 68,
-    V_CURLOPT_FORBID_REUSE = 75,
     V_CURLOPT_CONNECTTIMEOUT = 78,
     V_CURLOPT_HTTP_VERSION = 84,
     V_CURLOPT_BUFFERSIZE = 98,
@@ -183,10 +175,9 @@ typedef struct {
     uint64_t off;
     uint64_t len;
     char target[MAX_URL_LEN];
-    int punch;
     // MAP runtime state
     pthread_mutex_t map_mu;
-    int map_fd;
+    _Atomic int map_fd;
     // HTTP runtime state
     pthread_mutex_t url_mu;
     char resolved_url[MAX_URL_LEN];
@@ -301,8 +292,7 @@ static void init_config_once(void) {
         } else if (strncmp(line, "MAP ", 4) == 0 && g_n_regions < MAX_REGIONS) {
             uint64_t off = 0, len = 0;
             char path[MAX_URL_LEN];
-            int punch = 0;
-            int cnt = sscanf(line + 4, "%" SCNu64 " %" SCNu64 " %4095s %d", &off, &len, path, &punch);
+            int cnt = sscanf(line + 4, "%" SCNu64 " %" SCNu64 " %4095s", &off, &len, path);
             if (cnt >= 3 && len > 0) {
                 Region* r = &g_regions[g_n_regions++];
                 memset(r, 0, sizeof(*r));
@@ -310,9 +300,8 @@ static void init_config_once(void) {
                 r->off = off;
                 r->len = len;
                 snprintf(r->target, sizeof(r->target), "%s", path);
-                r->punch = punch ? 1 : 0;
                 pthread_mutex_init(&r->map_mu, NULL);
-                r->map_fd = -1;
+                atomic_init(&r->map_fd, -1);
             }
         } else if (strncmp(line, "HTTP ", 5) == 0 && g_n_regions < MAX_REGIONS) {
             uint64_t off = 0, len = 0;
@@ -416,6 +405,12 @@ static void url_origin(const char* url, char* out, size_t cap) {
     out[len] = '\0';
 }
 
+static size_t curl_discard_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    (void) ptr;
+    (void) userdata;
+    return size * nmemb;
+}
+
 // Resolve HTTP 30x redirects (e.g. HF -> presigned CDN), stripping Authorization cross-origin.
 static bool resolve_http_region(Region* reg, uint64_t expected_gen) {
     pthread_mutex_lock(&reg->url_mu);
@@ -443,10 +438,17 @@ static bool resolve_http_region(Region* reg, uint64_t expected_gen) {
     }
 
     bool ok = false;
+    bool use_get_probe = false;
     for (int hop = 0; hop < 8; ++hop) {
         g_curl.easy_reset(c);
         g_curl.easy_setopt(c, V_CURLOPT_URL, cur);
-        g_curl.easy_setopt(c, V_CURLOPT_NOBODY, 1L);
+        if (use_get_probe) {
+            g_curl.easy_setopt(c, V_CURLOPT_RANGE, "0-0");
+            g_curl.easy_setopt(c, V_CURLOPT_WRITEFUNCTION, curl_discard_cb);
+            g_curl.easy_setopt(c, V_CURLOPT_WRITEDATA, NULL);
+        } else {
+            g_curl.easy_setopt(c, V_CURLOPT_NOBODY, 1L);
+        }
         g_curl.easy_setopt(c, V_CURLOPT_FOLLOWLOCATION, 0L);
         g_curl.easy_setopt(c, V_CURLOPT_NOSIGNAL, 1L);
         g_curl.easy_setopt(c, V_CURLOPT_CONNECTTIMEOUT, 15L);
@@ -469,6 +471,11 @@ static bool resolve_http_region(Region* reg, uint64_t expected_gen) {
         if (hdrs) g_curl.slist_free_all(hdrs);
 
         if (rc != 0) break;
+        if (!use_get_probe && (code == 405 || code == 501)) {
+            use_get_probe = true;
+            hop--;
+            continue;
+        }
         if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308) && redir && redir[0]) {
             char next_url[MAX_URL_LEN];
             snprintf(next_url, sizeof(next_url), "%s", redir);
@@ -495,7 +502,7 @@ static bool resolve_http_region(Region* reg, uint64_t expected_gen) {
         reg->resolved_gen++;
         vlog("resolved HTTP region gen=%" PRIu64 " same_origin=%d", reg->resolved_gen, (int) same_origin);
     } else if (reg->resolved_url[0] == '\0') {
-        // Fallback: use origin URL directly with libcurl redirect handling if HEAD wasn't allowed.
+        // Fallback: keep target URL; http_fetch_single disables FOLLOWLOCATION while auth is attached.
         snprintf(reg->resolved_url, sizeof(reg->resolved_url), "%s", reg->target);
         reg->resolved_same_origin = true;
         reg->resolved_at = time(NULL);
@@ -558,11 +565,13 @@ static bool http_fetch_single(Region* reg, uint64_t off, uint8_t* dst, size_t le
             return false;
         }
         WriteCtx wctx = {dst, len, 0, false};
+        bool attach_auth = same_origin && g_auth_header[0] != '\0';
         g_curl.easy_setopt(c, V_CURLOPT_URL, url);
         g_curl.easy_setopt(c, V_CURLOPT_RANGE, range_buf);
         g_curl.easy_setopt(c, V_CURLOPT_WRITEFUNCTION, curl_write_cb);
         g_curl.easy_setopt(c, V_CURLOPT_WRITEDATA, &wctx);
-        g_curl.easy_setopt(c, V_CURLOPT_FOLLOWLOCATION, 1L);
+        // Never allow libcurl to follow redirects automatically while custom Authorization header is attached.
+        g_curl.easy_setopt(c, V_CURLOPT_FOLLOWLOCATION, attach_auth ? 0L : 1L);
         g_curl.easy_setopt(c, V_CURLOPT_MAXREDIRS, 6L);
         g_curl.easy_setopt(c, V_CURLOPT_NOSIGNAL, 1L);
         g_curl.easy_setopt(c, V_CURLOPT_CONNECTTIMEOUT, 15L);
@@ -574,7 +583,7 @@ static bool http_fetch_single(Region* reg, uint64_t off, uint8_t* dst, size_t le
         g_curl.easy_setopt(c, V_CURLOPT_HTTP_VERSION, (long) V_CURL_HTTP_VERSION_1_1);
 
         struct curl_slist* hdrs = NULL;
-        if (same_origin && g_auth_header[0] != '\0') {
+        if (attach_auth) {
             hdrs = g_curl.slist_append(hdrs, g_auth_header);
             g_curl.easy_setopt(c, V_CURLOPT_HTTPHEADER, hdrs);
         }
@@ -594,7 +603,7 @@ static bool http_fetch_single(Region* reg, uint64_t off, uint8_t* dst, size_t le
         vlog("HTTP retry %d/%d off=%" PRIu64 " len=%zu rc=%d code=%ld got=%zu",
              attempt + 1, max_attempts, off, len, rc, code, wctx.got);
 
-        if (code == 401 || code == 403 || code == 410 || code == 302 || code == 307) {
+        if (code == 401 || code == 403 || code == 410 || code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
             resolve_http_region(reg, gen);
         }
         if (attempt + 1 < max_attempts) {
@@ -645,61 +654,52 @@ static bool http_fetch_region(Region* reg, uint64_t off, uint8_t* dst, size_t le
         cur += part;
     }
     // Spawn helpers 1..n-1 and run chunk 0 on calling thread.
-    int spawned = 0;
     for (int i = 1; i < n; ++i) {
         if (pthread_create(&tids[i], NULL, subrange_worker, &tasks[i]) != 0) {
-            // Fall back synchronously for remaining chunks.
             tasks[i].ok = http_fetch_single(tasks[i].reg, tasks[i].off, tasks[i].dst, tasks[i].len);
             tids[i] = 0;
-        } else {
-            spawned++;
         }
     }
     tasks[0].ok = http_fetch_single(tasks[0].reg, tasks[0].off, tasks[0].dst, tasks[0].len);
     for (int i = 1; i < n; ++i) {
         if (tids[i]) pthread_join(tids[i], NULL);
     }
-    (void) spawned;
     for (int i = 0; i < n; ++i) {
         if (!tasks[i].ok) return false;
     }
     return true;
 }
 
-static bool map_read_region(Region* reg, uint64_t off, uint8_t* dst, size_t len) {
-    if (reg->map_fd < 0) {
-        pthread_mutex_lock(&reg->map_mu);
-        if (reg->map_fd < 0) {
-            int flags = reg->punch ? O_RDWR : O_RDONLY;
-            int fd = real_open(reg->target, flags | O_CLOEXEC);
-            if (fd < 0 && reg->punch) fd = real_open(reg->target, O_RDONLY | O_CLOEXEC);
-            reg->map_fd = fd;
-        }
-        pthread_mutex_unlock(&reg->map_mu);
+static int ensure_map_fd(Region* reg) {
+    int fd = atomic_load_explicit(&reg->map_fd, memory_order_acquire);
+    if (fd >= 0) return fd;
+    pthread_mutex_lock(&reg->map_mu);
+    fd = atomic_load_explicit(&reg->map_fd, memory_order_relaxed);
+    if (fd < 0) {
+        fd = real_open(reg->target, O_RDONLY | O_CLOEXEC);
+        atomic_store_explicit(&reg->map_fd, fd, memory_order_release);
     }
-    if (reg->map_fd < 0) {
+    pthread_mutex_unlock(&reg->map_mu);
+    return fd;
+}
+
+static bool map_read_region(Region* reg, uint64_t off, uint8_t* dst, size_t len) {
+    int fd = ensure_map_fd(reg);
+    if (fd < 0) {
         errno = EIO;
         return false;
     }
     uint64_t local_off = off - reg->off;
     size_t done = 0;
     while (done < len) {
-        ssize_t r = real_pread64 ? real_pread64(reg->map_fd, dst + done, len - done, (off64_t) (local_off + done))
-                                 : real_pread(reg->map_fd, dst + done, len - done, (off_t) (local_off + done));
+        ssize_t r = real_pread64 ? real_pread64(fd, dst + done, len - done, (off64_t) (local_off + done))
+                                 : real_pread(fd, dst + done, len - done, (off_t) (local_off + done));
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) {
             errno = EIO;
             return false;
         }
         done += (size_t) r;
-    }
-    if (reg->punch) {
-        // Punch whole 4 KiB pages strictly inside [local_off, local_off + len).
-        uint64_t p0 = (local_off + 4095ull) & ~4095ull;
-        uint64_t p1 = (local_off + len) & ~4095ull;
-        if (p1 > p0) {
-            (void) fallocate(reg->map_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t) p0, (off_t) (p1 - p0));
-        }
     }
     return true;
 }
@@ -805,6 +805,8 @@ static int open_virtual_fd(int flags) {
 
 static void fill_vstat(struct stat* st) {
     memset(st, 0, sizeof(*st));
+    st->st_dev = 1;
+    st->st_ino = 1;
     st->st_mode = S_IFREG | 0444;
     st->st_nlink = 1;
     st->st_size = (off_t) g_total_size;
@@ -814,6 +816,8 @@ static void fill_vstat(struct stat* st) {
 
 static void fill_vstat64(struct stat64* st) {
     memset(st, 0, sizeof(*st));
+    st->st_dev = 1;
+    st->st_ino = 1;
     st->st_mode = S_IFREG | 0444;
     st->st_nlink = 1;
     st->st_size = (off64_t) g_total_size;
@@ -999,128 +1003,97 @@ int dup3(int oldfd, int newfd, int flags) {
     return r;
 }
 
+static bool fcntl_no_arg(int cmd) {
+    switch (cmd) {
+        case F_GETFD:
+        case F_GETFL:
+        case F_GETOWN:
+#ifdef F_GETSIG
+        case F_GETSIG:
+#endif
+#ifdef F_GETLEASE
+        case F_GETLEASE:
+#endif
+#ifdef F_GETPIPE_SZ
+        case F_GETPIPE_SZ:
+#endif
+#ifdef F_GET_SEALS
+        case F_GET_SEALS:
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
+
 int fcntl(int fd, int cmd, ...) {
     ensure_init();
-    va_list ap;
-    va_start(ap, cmd);
-    void* arg = va_arg(ap, void*);
-    va_end(ap);
-    int r = real_fcntl(fd, cmd, arg);
+    int r;
+    if (fcntl_no_arg(cmd)) {
+        r = real_fcntl(fd, cmd);
+    } else {
+        va_list ap;
+        va_start(ap, cmd);
+        void* arg = va_arg(ap, void*);
+        va_end(ap);
+        r = real_fcntl(fd, cmd, arg);
+    }
     if (r >= 0 && (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)) {
         mirror_vfd(fd, r);
     }
     return r;
 }
 
-int stat(const char* pathname, struct stat* statbuf) {
-    ensure_init();
-    if (is_vpath_match(pathname)) {
-        fill_vstat(statbuf);
-        return 0;
+#define DEFINE_PATH_STAT(fn, st_type, fill_fn, real_fn, fallback_fn) \
+    int fn(const char* pathname, st_type* statbuf) { \
+        ensure_init(); \
+        if (is_vpath_match(pathname)) { fill_fn(statbuf); return 0; } \
+        if (real_fn) return real_fn(pathname, statbuf); \
+        return fallback_fn(pathname, (struct stat*) statbuf); \
     }
-    return real_stat(pathname, statbuf);
-}
 
-int stat64(const char* pathname, struct stat64* statbuf) {
-    ensure_init();
-    if (is_vpath_match(pathname)) {
-        fill_vstat64(statbuf);
-        return 0;
+#define DEFINE_FD_STAT(fn, st_type, fill_fn, real_fn, fallback_fn) \
+    int fn(int fd, st_type* statbuf) { \
+        ensure_init(); \
+        if (is_vfd(fd)) { fill_fn(statbuf); return 0; } \
+        if (real_fn) return real_fn(fd, statbuf); \
+        return fallback_fn(fd, (struct stat*) statbuf); \
     }
-    if (real_stat64) return real_stat64(pathname, statbuf);
-    return real_stat(pathname, (struct stat*) statbuf);
-}
 
-int lstat(const char* pathname, struct stat* statbuf) {
-    ensure_init();
-    if (is_vpath_match(pathname)) {
-        fill_vstat(statbuf);
-        return 0;
+#define DEFINE_XSTAT(fn, st_type, fill_fn, real_fn) \
+    int fn(int ver, const char* pathname, st_type* statbuf) { \
+        ensure_init(); \
+        if (is_vpath_match(pathname)) { fill_fn(statbuf); return 0; } \
+        if (real_fn) return real_fn(ver, pathname, statbuf); \
+        errno = ENOSYS; \
+        return -1; \
     }
-    return real_lstat(pathname, statbuf);
-}
 
-int lstat64(const char* pathname, struct stat64* statbuf) {
-    ensure_init();
-    if (is_vpath_match(pathname)) {
-        fill_vstat64(statbuf);
-        return 0;
-    }
-    if (real_lstat64) return real_lstat64(pathname, statbuf);
-    return real_lstat(pathname, (struct stat*) statbuf);
-}
-
-int fstat(int fd, struct stat* statbuf) {
-    ensure_init();
-    if (is_vfd(fd)) {
-        fill_vstat(statbuf);
-        return 0;
-    }
-    return real_fstat(fd, statbuf);
-}
-
-int fstat64(int fd, struct stat64* statbuf) {
-    ensure_init();
-    if (is_vfd(fd)) {
-        fill_vstat64(statbuf);
-        return 0;
-    }
-    if (real_fstat64) return real_fstat64(fd, statbuf);
-    return real_fstat(fd, (struct stat*) statbuf);
-}
-
-int __xstat(int ver, const char* pathname, struct stat* statbuf) {
-    ensure_init();
-    if (is_vpath_match(pathname)) {
-        fill_vstat(statbuf);
-        return 0;
-    }
-    return real_xstat(ver, pathname, statbuf);
-}
-
-int __xstat64(int ver, const char* pathname, struct stat64* statbuf) {
-    ensure_init();
-    if (is_vpath_match(pathname)) {
-        fill_vstat64(statbuf);
-        return 0;
-    }
-    return real_xstat64(ver, pathname, statbuf);
-}
-
-int __lxstat(int ver, const char* pathname, struct stat* statbuf) {
-    ensure_init();
-    if (is_vpath_match(pathname)) {
-        fill_vstat(statbuf);
-        return 0;
-    }
-    return real_lxstat(ver, pathname, statbuf);
-}
-
-int __lxstat64(int ver, const char* pathname, struct stat64* statbuf) {
-    ensure_init();
-    if (is_vpath_match(pathname)) {
-        fill_vstat64(statbuf);
-        return 0;
-    }
-    return real_lxstat64(ver, pathname, statbuf);
-}
+DEFINE_PATH_STAT(stat, struct stat, fill_vstat, real_stat, real_stat)
+DEFINE_PATH_STAT(stat64, struct stat64, fill_vstat64, real_stat64, real_stat)
+DEFINE_PATH_STAT(lstat, struct stat, fill_vstat, real_lstat, real_lstat)
+DEFINE_PATH_STAT(lstat64, struct stat64, fill_vstat64, real_lstat64, real_lstat)
+DEFINE_FD_STAT(fstat, struct stat, fill_vstat, real_fstat, real_fstat)
+DEFINE_FD_STAT(fstat64, struct stat64, fill_vstat64, real_fstat64, real_fstat)
+DEFINE_XSTAT(__xstat, struct stat, fill_vstat, real_xstat)
+DEFINE_XSTAT(__xstat64, struct stat64, fill_vstat64, real_xstat64)
+DEFINE_XSTAT(__lxstat, struct stat, fill_vstat, real_lxstat)
+DEFINE_XSTAT(__lxstat64, struct stat64, fill_vstat64, real_lxstat64)
 
 int __fxstat(int ver, int fd, struct stat* statbuf) {
     ensure_init();
-    if (is_vfd(fd)) {
-        fill_vstat(statbuf);
-        return 0;
-    }
-    return real_fxstat(ver, fd, statbuf);
+    if (is_vfd(fd)) { fill_vstat(statbuf); return 0; }
+    if (real_fxstat) return real_fxstat(ver, fd, statbuf);
+    errno = ENOSYS;
+    return -1;
 }
 
 int __fxstat64(int ver, int fd, struct stat64* statbuf) {
     ensure_init();
-    if (is_vfd(fd)) {
-        fill_vstat64(statbuf);
-        return 0;
-    }
-    return real_fxstat64(ver, fd, statbuf);
+    if (is_vfd(fd)) { fill_vstat64(statbuf); return 0; }
+    if (real_fxstat64) return real_fxstat64(ver, fd, statbuf);
+    errno = ENOSYS;
+    return -1;
 }
 
 int fstatat(int dirfd, const char* pathname, struct stat* statbuf, int flags) {
@@ -1156,15 +1129,18 @@ int statx(int dirfd, const char* pathname, int flags, unsigned int mask, struct 
     ensure_init();
     if (is_at_vpath_only(dirfd, pathname) || is_at_empty_vfd(dirfd, pathname, flags)) {
         memset(statxbuf, 0, sizeof(*statxbuf));
-        statxbuf->stx_mask = STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_SIZE | STATX_BLOCKS;
+        statxbuf->stx_mask = STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_SIZE | STATX_BLOCKS | STATX_INO;
         statxbuf->stx_blksize = 4096;
         statxbuf->stx_nlink = 1;
+        statxbuf->stx_ino = 1;
         statxbuf->stx_mode = S_IFREG | 0444;
         statxbuf->stx_size = g_total_size;
         statxbuf->stx_blocks = (g_total_size + 511ull) / 512ull;
         return 0;
     }
-    return real_statx(dirfd, pathname, flags, mask, statxbuf);
+    if (real_statx) return real_statx(dirfd, pathname, flags, mask, statxbuf);
+    errno = ENOSYS;
+    return -1;
 }
 
 int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
@@ -1187,19 +1163,15 @@ static void* vfile_mmap_impl(void* addr, size_t length, int prot, int flags, int
     for (int i = 0; i < g_n_regions; ++i) {
         Region* r = &g_regions[i];
         if (r->kind == REG_MAP && off >= r->off && length <= r->len && (off - r->off) <= r->len - length) {
-            if (r->map_fd < 0) {
-                pthread_mutex_lock(&r->map_mu);
-                if (r->map_fd < 0) r->map_fd = real_open(r->target, O_RDONLY | O_CLOEXEC);
-                pthread_mutex_unlock(&r->map_mu);
-            }
-            if (r->map_fd >= 0) {
-                return real_mmap64 ? real_mmap64(addr, length, prot, flags, r->map_fd, (off64_t)(off - r->off))
-                                   : real_mmap(addr, length, prot, flags, r->map_fd, (off_t)(off - r->off));
+            int mfd = ensure_map_fd(r);
+            if (mfd >= 0) {
+                return real_mmap64 ? real_mmap64(addr, length, prot, flags, mfd, (off64_t)(off - r->off))
+                                   : real_mmap(addr, length, prot, flags, mfd, (off_t)(off - r->off));
             }
         }
     }
     // Whole-file / multi-region mapping (e.g. GgufFile::open maps [0, total_size) and only reads header + gguf):
-    // Reserve VA space with PROT_NONE (0 RAM) and MAP_FIXED-overlay every local MAP region into its exact offset!
+    // Reserve VA space with PROT_NONE (0 RAM) and MAP_FIXED-overlay every local MAP region into its exact offset.
     if (addr == NULL && (off % 4096ull) == 0 && length > 0) {
         void* base = real_mmap(NULL, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (base == MAP_FAILED) return MAP_FAILED;
@@ -1211,17 +1183,23 @@ static void* vfile_mmap_impl(void* addr, size_t length, int prot, int flags, int
             if (hi <= lo) continue;
             uint64_t rel_va = lo - off;
             uint64_t rel_file = lo - r->off;
-            if ((rel_va % 4096ull) != 0 || (rel_file % 4096ull) != 0) continue;
-            if (r->map_fd < 0) {
-                pthread_mutex_lock(&r->map_mu);
-                if (r->map_fd < 0) r->map_fd = real_open(r->target, O_RDONLY | O_CLOEXEC);
-                pthread_mutex_unlock(&r->map_mu);
+            if ((rel_va % 4096ull) != 0 || (rel_file % 4096ull) != 0) {
+                fprintf(stderr, "[basalt_vfile] ERROR: unaligned MAP overlay rel_va=%" PRIu64 " rel_file=%" PRIu64 "\n",
+                        rel_va, rel_file);
+                munmap(base, length);
+                errno = EINVAL;
+                return MAP_FAILED;
             }
-            if (r->map_fd < 0) continue;
+            int mfd = ensure_map_fd(r);
+            if (mfd < 0) {
+                munmap(base, length);
+                errno = EIO;
+                return MAP_FAILED;
+            }
             int mflags = (flags & (MAP_SHARED | MAP_PRIVATE)) | MAP_FIXED;
             void* dst = (uint8_t*) base + rel_va;
-            void* mapped = real_mmap64 ? real_mmap64(dst, (size_t)(hi - lo), prot, mflags, r->map_fd, (off64_t)rel_file)
-                                       : real_mmap(dst, (size_t)(hi - lo), prot, mflags, r->map_fd, (off_t)rel_file);
+            void* mapped = real_mmap64 ? real_mmap64(dst, (size_t)(hi - lo), prot, mflags, mfd, (off64_t)rel_file)
+                                       : real_mmap(dst, (size_t)(hi - lo), prot, mflags, mfd, (off_t)rel_file);
             if (mapped == MAP_FAILED) {
                 munmap(base, length);
                 return MAP_FAILED;

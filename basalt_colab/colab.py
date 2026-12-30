@@ -191,7 +191,7 @@ def find_tool(name: str) -> str:
 
 
 def colab_cmd() -> list[str]:
-    override = os.environ.get("BASALT_COLAB_CLI") or os.environ.get("LLM_COLAB")
+    override = os.environ.get("BASALT_COLAB_CLI")
     if override:
         return split_cmd(override) + ["--auth", "oauth2"]
     exe = shutil.which("colab") or os.path.join(
@@ -201,7 +201,7 @@ def colab_cmd() -> list[str]:
 
 
 def colab_present() -> bool:
-    if os.environ.get("BASALT_COLAB_CLI") or os.environ.get("LLM_COLAB"):
+    if os.environ.get("BASALT_COLAB_CLI"):
         return True
     cmd0 = colab_cmd()[0]
     return os.path.exists(cmd0) or bool(shutil.which(cmd0))
@@ -675,7 +675,7 @@ def vm_files(vm_dir: Path) -> list[str]:
 def missing_vm_files(vm_dir: Path) -> list[str]:
     have = set(vm_files(vm_dir))
     refs: set[str] = set()
-    scripts = ("boot.sh", "serve.sh", "build.sh", "wave_fetch.sh")
+    scripts = ("boot.sh", "serve.sh", "build.sh")
     for f in scripts:
         p = vm_dir / f
         try:
@@ -718,7 +718,7 @@ def boot_cmd(env_vars: dict[str, str]) -> str:
 
 def ssh_cmd(session: str, ssh_key: Path, port: int, win: bool = IS_WIN) -> list[str]:
     proxy = join_cmd(colab_cmd() + ["ssh", "--proxy-mode", "-s", session, "-i", str(ssh_key)], win).replace("%", "%%")
-    override = os.environ.get("BASALT_COLAB_SSH_CMD") or os.environ.get("LLM_SSH_CMD")
+    override = os.environ.get("BASALT_COLAB_SSH_CMD")
     base = split_cmd(override, win) if override else [find_tool("ssh")]
     null = "NUL" if win else "/dev/null"
     return base + [
@@ -740,7 +740,7 @@ def ssh_cmd(session: str, ssh_key: Path, port: int, win: bool = IS_WIN) -> list[
 
 
 def pick_port() -> int:
-    base = int(os.environ.get("BASALT_COLAB_TUNNEL_PORT") or os.environ.get("LLM_TUNNEL_PORT") or "0")
+    base = int(os.environ.get("BASALT_COLAB_TUNNEL_PORT") or "0")
     for p in (range(base, base + 50) if base else [0]):
         s = socket.socket()
         try:

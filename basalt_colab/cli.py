@@ -81,7 +81,7 @@ from basalt_colab.config import (
 from basalt_colab.lifecycle import UPSTREAM_TIMEOUT, mmss, run_watchdog, stop_cloud
 from basalt_colab.manifest import Manifest, load_manifest
 from basalt_colab.mcp import mcp_doctor_status
-from basalt_colab.paths import IS_WIN, Paths, get_paths, migrate_legacy_state
+from basalt_colab.paths import IS_WIN, Paths, get_paths
 from basalt_colab.proxy import serve, write_opencode_config
 from basalt_colab.term import (
     TTY,
@@ -104,7 +104,7 @@ usage: basalt-colab COMMAND [options]
   up [opts]                            start G4 (~1.5-3 min DS4.1 / ~10-15 min M5F), print endpoints & live status
      -d, --detach, --no-watch          return immediately after G4 is ready (skip watch view)
      --model M                         deepseek41 (default) | mistral5-flash
-     --quant Q                         stq-1.75 (default) | ud-iq1_m | ud-iq2_xxs | 1017-ud-iq1_m | mxfp4 (mistral5-flash) | custom
+     --quant Q                         stq-1.75 (default) | ud-iq1_m | mxfp4 (mistral5-flash) | custom
      --pack-url URL                    override .basalt URL (required for custom)
      --kv-resident M                   auto (default: host RAM on mistral5-flash) | host | 0 (VRAM)
      --profile P                       exact (default, lossless) | solo (1 slot, 400M res) | balanced (opt-in lossy)
@@ -129,7 +129,7 @@ usage: basalt-colab COMMAND [options]
   ask [opts] TEXT                      one-shot stream (--effort VAL, --max, --no-think, --hide-think, --max-tokens N, --image PATH)
   logs [-f|--follow] [--local|--vm]    local proxy log (-f live tail) plus VM boot timeline, Basalt server & engine logs
   doctor                               diagnose Python, OpenSSH, Colab CLI, OAuth balance, Colab MCP, config.toml, VM payload & port
-  setup                                install Colab CLI, complete Google OAuth, create keys & migrate legacy state/
+  setup                                install Colab CLI, complete Google OAuth & create keys
   serve [--detached]                   run the local proxy in the foreground (Ctrl+C stops the GPU too)
 
 env: BASALT_COLAB_HOME, BASALT_COLAB_PORT, BASALT_COLAB_BIND, BASALT_COLAB_MODEL, BASALT_COLAB_QUANT,
@@ -260,9 +260,6 @@ def colab_login() -> None:
 
 def ensure_setup(paths: Paths, cfg: Config, manifest: Manifest) -> float:
     paths.ensure_dirs()
-    migrated = migrate_legacy_state(paths)
-    if migrated:
-        print(paint(f"  Migrated legacy credentials into {paths.state_dir}: {', '.join(migrated)}", "dim"), flush=True)
     missing = [t for t in ("ssh", "ssh-keygen") if not (shutil.which(t) or os.path.exists(find_tool(t)))]
     if missing:
         sys.exit(f"Missing {' and '.join(missing)}. Install an OpenSSH client and run again.")
@@ -504,7 +501,7 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
         default_q = cfg.basalt.quant if cfg.basalt.quant in DEEPSEEK_QUANTS else DEFAULT_QUANT
         new.basalt.quant = pick(
             "Quant pack",
-            "stq-1.75 (1214 STQ default) | ud-iq1_m (1214) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom",
+            "stq-1.75 (1214 STQ default) | ud-iq1_m (1214 fast boot) | custom",
             default_q,
             lambda t: q if (q := quant_value(t)) in DEEPSEEK_QUANTS else None,
         )
@@ -552,31 +549,6 @@ def cmd_setup(paths: Paths, cfg: Config, manifest: Manifest) -> None:
     print(f"Setup done. Config: {paths.config_file}")
     print(f"Colab balance: {bal:.1f} compute units (~{bal / manifest.g4_cu_per_hour:.1f} GPU hours at {manifest.g4_cu_per_hour:g} CU/hr).")
     print(f"Next: {cli_name()} up   (or {cli_name()} console)")
-
-
-def _parse_wait_gpu_args(args: list[str]) -> tuple[bool, float | None]:
-    wait_gpu = False
-    wait_gpu_min: float | None = None
-    for i, a in enumerate(args):
-        if a == "--wait-gpu":
-            wait_gpu = True
-            if i + 1 < len(args) and not args[i + 1].startswith("-"):
-                try:
-                    wait_gpu_min = float(args[i + 1])
-                except ValueError:
-                    sys.exit(f"invalid --wait-gpu minutes {args[i + 1]!r} (expected number >= 0)")
-                if wait_gpu_min < 0 or wait_gpu_min > 1440:
-                    sys.exit("--wait-gpu minutes must be 0 (unlimited) or 0.1..1440")
-        elif a.startswith("--wait-gpu="):
-            wait_gpu = True
-            raw = a.split("=", 1)[1]
-            try:
-                wait_gpu_min = float(raw)
-            except ValueError:
-                sys.exit(f"invalid --wait-gpu minutes {raw!r} (expected number >= 0)")
-            if wait_gpu_min < 0 or wait_gpu_min > 1440:
-                sys.exit("--wait-gpu minutes must be 0 (unlimited) or 0.1..1440")
-    return wait_gpu, wait_gpu_min
 
 
 def cmd_up(
@@ -851,67 +823,12 @@ def cmd_watch(paths: Paths, cfg: Config) -> None:
     watch_loop(paths, cfg, held["port"])
 
 
-def parse_ask_options(words: list[str]) -> dict[str, Any]:
-    effort: str | None = None
-    images: list[str] = []
-    rest: list[str] = []
-    max_tokens: int | None = None
-    system_prompt: str | None = None
-    no_think = False
-    hide_think = False
-    i = 0
-    while i < len(words):
-        w = words[i]
-        if w == "--max":
-            effort = "max"
-        elif w == "--no-think":
-            no_think = True
-            effort = "none"
-        elif w == "--hide-think":
-            hide_think = True
-        elif w == "--effort" and i + 1 < len(words):
-            i += 1
-            raw_e = words[i].strip().lower()
-            if raw_e in ("none", "off"):
-                no_think = True
-                effort = "none"
-            else:
-                effort = effort_value(raw_e) or sys.exit(f"invalid --effort {words[i]!r} (use 1-100, low, high, max, none)")
-        elif w == "--max-tokens" and i + 1 < len(words):
-            i += 1
-            if not words[i].isdigit() or int(words[i]) <= 0:
-                sys.exit(f"invalid --max-tokens {words[i]!r} (expected positive integer)")
-            max_tokens = int(words[i])
-        elif w == "--system" and i + 1 < len(words):
-            i += 1
-            system_prompt = words[i]
-        elif w == "--image" and i + 1 < len(words):
-            i += 1
-            images.append(words[i])
-        else:
-            rest.append(w)
-        i += 1
-    return {
-        "effort": effort,
-        "images": images,
-        "prompt": " ".join(rest).strip(),
-        "max_tokens": max_tokens,
-        "system": system_prompt,
-        "no_think": no_think,
-        "hide_think": hide_think,
-    }
-
-
-def parse_ask_args(words: list[str]) -> tuple[str | None, list[str], str]:
-    opts = parse_ask_options(words)
-    return opts["effort"], opts["images"], opts["prompt"]
-
-
 def encode_image_url(path: str) -> str:
     if not os.path.isfile(path):
         sys.exit(f"image file not found: {path}")
     mime = mimetypes.guess_type(path)[0] or "image/png"
-    b64 = base64.b64encode(open(path, "rb").read()).decode("ascii")
+    with open(path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode("ascii")
     return f"data:{mime};base64,{b64}"
 
 
@@ -930,14 +847,13 @@ def read_piped_stdin(has_prompt: bool) -> str:
     return sys.stdin.read().strip()
 
 
-def cmd_ask(paths: Paths, cfg: Config, words: list[str], opts: dict[str, Any] | None = None) -> None:
+def cmd_ask(paths: Paths, cfg: Config, opts: dict[str, Any]) -> None:
     held = serve_running(paths)
     if not held:
         sys.exit(f"The endpoint is not running. Start it first: {cli_name()} up")
     port = int(held["port"])
     live_st = fetch_live_status(paths, cfg, port)
     model = str((live_st or {}).get("model") or cfg.basalt.effective_model_alias)
-    opts = parse_ask_options(words) if opts is None else opts
     prompt = opts["prompt"]
     images = opts["images"]
     piped = read_piped_stdin(bool(prompt or images))
@@ -1038,12 +954,6 @@ def cmd_ask(paths: Paths, cfg: Config, words: list[str], opts: dict[str, Any] | 
             dec_s = max(0.001, t_end - t_first)
             ttft = max(0.0, t_first - t_req)
             print(paint(f"  {model}: {n} tokens · TTFT {ttft:.2f}s · {n / dec_s:.1f} tok/s", "dim"))
-
-
-def client_env_vars(paths: Paths, cfg: Config, port: int) -> tuple[tuple[str, str], ...]:
-    """Compatibility helper returning env var tuples for a given port."""
-    ep = ClientEndpoint.from_config(cfg, read_api_key(paths), port=port, paths=paths)
-    return env_vars(ep)
 
 
 def cmd_connect(
@@ -1252,7 +1162,7 @@ def _ask_effort_type(raw: str) -> str:
 def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-d", "--detach", "--no-watch", dest="detach", action="store_true", help="return immediately after G4 is ready")
     p.add_argument("--model", help="deepseek41 (default) | mistral5-flash")
-    p.add_argument("--quant", help="stq-1.75 (1214 STQ default) | ud-iq1_m (1214) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | mxfp4 | custom")
+    p.add_argument("--quant", help="stq-1.75 (1214 STQ default) | ud-iq1_m (1214 fast boot) | mxfp4 | custom")
     p.add_argument("--pack-url", dest="pack_url", help="override .basalt URL (required for custom)")
     p.add_argument("--kv-resident", dest="kv_resident", help="auto (host RAM on mistral5-flash) | host | 0 (VRAM)")
     p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")
@@ -1450,7 +1360,7 @@ def main(argv: list[str] | None = None) -> None:
                 "no_think": ns.no_think or effort == "none",
                 "hide_think": ns.hide_think,
             }
-            cmd_ask(paths, cfg, [], opts=ask_opts)
+            cmd_ask(paths, cfg, ask_opts)
         elif cmd == "connect":
             cmd_connect(
                 paths,

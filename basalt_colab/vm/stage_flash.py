@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Adaptive 3-tier staging for large .basalt packs (e.g. Mistral 5 Flash 227.62 GiB).
+"""Adaptive 2-tier staging for large .basalt packs (e.g. Mistral 5 Flash 227.62 GiB).
 
 Tiers (selected automatically unless --tier overrides):
   1. nvme-direct : If a writable local disk has >= (pack_size + 12 GiB) free, download full .basalt directly.
-  2. fuse        : Reserved for optional FUSE3 mount when explicitly built.
-  3. ld_preload  : Compile zero-dependency libbasalt_vfile.so (dlopen libcurl.so.4) backed by local head+tail
+  2. ld_preload  : Compile zero-dependency libbasalt_vfile.so (dlopen libcurl.so.4) backed by local head+tail
                    cache (~21.2 GiB) + parallel HTTPS Range streaming for `experts` (0 tmpfs used,
                    sparse-VA mmap overlay for GGUF header/tail).
 
@@ -21,6 +20,7 @@ import http.client
 import os
 import shlex
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
@@ -58,7 +58,8 @@ def parse_basalt_header(buf: bytes) -> tuple[int, list[dict[str, object]]]:
 
 def load_auth_header(auth_file: str | None) -> str | None:
     if auth_file and os.path.isfile(auth_file):
-        raw = Path(auth_file).read_text(encoding="utf-8").strip().splitlines()[0].strip()
+        lines = Path(auth_file).read_text(encoding="utf-8").strip().splitlines()
+        raw = lines[0].strip() if lines else ""
         if raw:
             return raw if raw.lower().startswith("authorization:") else f"Authorization: Bearer {raw}"
     tok = os.environ.get("HF_TOKEN", "").strip()
@@ -98,16 +99,35 @@ def resolve_redirect_url(url: str, auth_header: str | None) -> tuple[str, bool]:
 
 
 def fetch_range_bytes(url: str, start: int, length: int, auth_header: str | None) -> bytes:
-    resolved, same_origin = resolve_redirect_url(url, auth_header)
-    req = urllib.request.Request(resolved, headers={"Range": f"bytes={start}-{start + length - 1}"})
-    if same_origin and auth_header:
-        k, _, v = auth_header.partition(":")
-        req.add_header(k.strip(), v.strip())
-    with urllib.request.urlopen(req, timeout=30) as r:
-        data = r.read()
-    if len(data) != length:
-        raise RuntimeError(f"short range read: got {len(data)}, expected {length}")
-    return data
+    last_err: Exception | None = None
+    for attempt in range(5):
+        try:
+            resolved, same_origin = resolve_redirect_url(url, auth_header)
+            req = urllib.request.Request(resolved, headers={"Range": f"bytes={start}-{start + length - 1}"})
+            if same_origin and auth_header:
+                k, _, v = auth_header.partition(":")
+                req.add_header(k.strip(), v.strip())
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read()
+            if len(data) != length:
+                raise RuntimeError(f"short range read: got {len(data)}, expected {length}")
+            return data
+        except Exception as e:
+            last_err = e
+            if attempt + 1 < 5:
+                time.sleep(min(2**attempt, 8))
+    raise RuntimeError(f"failed to fetch range {start}..{start + length - 1}: {last_err}")
+
+
+def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.pwrite(fd, view[written:], offset + written)
+        if n <= 0:
+            raise OSError("short os.pwrite() wrote 0 bytes")
+        written += n
 
 
 def parallel_download_range(
@@ -120,7 +140,7 @@ def parallel_download_range(
     chunk_bytes: int = 16 * MIB,
     label: str = "range",
 ) -> None:
-    """Download [remote_start, remote_start + length) into dest_path (0-based) with parallel HTTPS Range."""
+    """Download [remote_start, remote_start + length) into dest_path (0-based) with persistent Keep-Alive Range."""
     if dest_path.is_file() and dest_path.stat().st_size == length:
         print(f"[stage] {label}: reusing existing {dest_path} ({length / GIB:.2f} GiB)", flush=True)
         return
@@ -147,6 +167,35 @@ def parallel_download_range(
         pos += n
 
     fd = os.open(str(tmp_path), os.O_WRONLY)
+    ssl_ctx = ssl.create_default_context()
+    tls_local = threading.local()
+    active_conns: list[http.client.HTTPConnection] = []
+
+    def _close_thread_conn() -> None:
+        conn = getattr(tls_local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            tls_local.conn = None
+            tls_local.key = None
+
+    def _get_thread_conn(scheme: str, netloc: str) -> http.client.HTTPConnection:
+        key = (scheme, netloc)
+        conn = getattr(tls_local, "conn", None)
+        if conn is not None and getattr(tls_local, "key", None) == key:
+            return conn
+        _close_thread_conn()
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(netloc, timeout=60, context=ssl_ctx)
+        else:
+            conn = http.client.HTTPConnection(netloc, timeout=60)
+        tls_local.conn = conn
+        tls_local.key = key
+        with lock:
+            active_conns.append(conn)
+        return conn
 
     def refresh_url(bad_url: str) -> tuple[str, bool]:
         with lock:
@@ -165,24 +214,30 @@ def parallel_download_range(
                 cur_url = str(state["url"])
                 cur_so = bool(state["same_origin"])
             parts = urllib.parse.urlsplit(cur_url)
-            conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-            conn = conn_cls(parts.netloc, timeout=60)
-            hdrs = {"Range": f"bytes={r_start}-{r_end}", "User-Agent": "basalt-stage/1.0"}
+            hdrs = {
+                "Range": f"bytes={r_start}-{r_end}",
+                "User-Agent": "basalt-stage/1.0",
+                "Connection": "keep-alive",
+            }
             if cur_so and auth_header:
                 k, _, v = auth_header.partition(":")
                 hdrs[k.strip()] = v.strip()
             path = parts.path + (f"?{parts.query}" if parts.query else "")
             try:
+                conn = _get_thread_conn(parts.scheme, parts.netloc)
                 conn.request("GET", path, headers=hdrs)
                 resp = conn.getresponse()
-                if resp.status in (200, 206):
+                valid_status = resp.status == 206 or (resp.status == 200 and r_start == 0)
+                if valid_status:
                     written = 0
                     while written < n:
                         buf = resp.read(min(1024 * 1024, n - written))
                         if not buf:
                             break
-                        os.pwrite(fd, buf, local_off + written)
+                        _pwrite_all(fd, buf, local_off + written)
                         written += len(buf)
+                    if resp.will_close or written != n:
+                        _close_thread_conn()
                     if written == n:
                         with lock:
                             done = int(state["done"]) + n  # type: ignore[arg-type]
@@ -199,25 +254,37 @@ def parallel_download_range(
                                     flush=True,
                                 )
                         return
-                elif resp.status in (401, 403, 410, 301, 302, 307):
+                elif resp.status in (401, 403, 410, 301, 302, 303, 307, 308):
                     resp.read()
+                    _close_thread_conn()
                     refresh_url(cur_url)
                 else:
                     resp.read()
+                    _close_thread_conn()
             except (TimeoutError, OSError, http.client.HTTPException):
-                pass
-            finally:
-                conn.close()
+                _close_thread_conn()
             time.sleep(min(0.2 * (2**attempt), 4.0))
         raise RuntimeError(f"failed to download {label} range {r_start}-{r_end}")
 
+    ok = False
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(conns, len(tasks)))) as ex:
             futs = [ex.submit(fetch_one, lo, ln) for lo, ln in tasks]
             for fut in futs:
                 fut.result()
+        ok = True
     finally:
+        for conn in active_conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
         os.close(fd)
+        if not ok:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     os.replace(tmp_path, dest_path)
 
@@ -313,7 +380,7 @@ print(f"[selftest] PASS size={{st.st_size}} mmap=ok 4MiB_stream={{4.0/dt:.1f}} M
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Adaptive 3-tier zero-patch staging for large .basalt packs.")
+    ap = argparse.ArgumentParser(description="Adaptive 2-tier staging for large .basalt packs.")
     ap.add_argument("--url", required=True, help="Remote HTTPS URL of the .basalt pack")
     ap.add_argument("--work-dir", required=True, help="Directory for cache, config, and stage_env.sh")
     ap.add_argument("--filename", default="Mistral-5-Flash-Preview-MXFP4.basalt")
@@ -321,7 +388,7 @@ def main() -> int:
     ap.add_argument("--subconns", type=int, default=4, help="Parallel sub-connections per large HTTP pread (1..8)")
     ap.add_argument("--conns", type=int, default=16, help="Parallel connections for local cache downloads")
     ap.add_argument("--auth-file", default="", help="Optional file containing Authorization header or HF token")
-    ap.add_argument("--skip-sha256", action="store_true", help="Skip SHA256 verification of local tail gguf")
+    ap.add_argument("--skip-sha256", action="store_true", help="Skip SHA256 verification of local sections")
     ap.add_argument("--vfile-src", default=str(Path(__file__).resolve().parent / "basalt_vfile.c"))
     args = ap.parse_args()
 
@@ -357,10 +424,16 @@ def main() -> int:
 
     env_path = work / "stage_env.sh"
     if chosen_tier == "nvme-direct":
-        assert direct_dir is not None
+        if direct_dir is None:
+            raise RuntimeError("nvme-direct selected without target directory")
         direct_dir.mkdir(parents=True, exist_ok=True)
         pack_path = direct_dir / args.filename
         parallel_download_range(args.url, 0, total_bytes, pack_path, auth_header, conns=max(args.conns, 24), label="full-pack")
+        if not args.skip_sha256:
+            for s in sections:
+                if s["name"] == "experts":
+                    continue
+                verify_section_sha256(pack_path, int(s["offset"]), int(s["bytes"]), str(s["sha256"]), str(s["name"]))  # type: ignore[arg-type]
         env_text = (
             f"export FLASH_STAGE_TIER={shlex.quote('nvme-direct')}\n"
             f"export FLASH_PACK_PATH={shlex.quote(str(pack_path))}\n"
@@ -374,7 +447,7 @@ def main() -> int:
         print(f"[stage] ready (nvme-direct): {pack_path}", flush=True)
         return 0
 
-    # Tier 3 (ld_preload): cache head ([0, exp_off)) + tail ([exp_end, total_bytes)) locally (~21.2 GiB total),
+    # Tier 2 (ld_preload): cache head ([0, exp_off)) + tail ([exp_end, total_bytes)) locally (~21.2 GiB total),
     # and stream `experts` ([exp_off, exp_end)) on-demand via parallel persistent HTTPS Range.
     cache_dir = work / "cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -414,9 +487,9 @@ def main() -> int:
         f"VPATH {vpath}",
         f"SIZE {total_bytes}",
         f"SUBCONNS {args.subconns}",
-        f"MAP 0 {exp_off} {head_path} 0",
+        f"MAP 0 {exp_off} {head_path}",
         f"HTTP {exp_off} {exp_len} {args.url}",
-        f"MAP {exp_end} {tail_len} {tail_path} 0",
+        f"MAP {exp_end} {tail_len} {tail_path}",
     ]
     if args.auth_file and os.path.isfile(args.auth_file):
         cfg_lines.append(f"AUTH_FILE {Path(args.auth_file).resolve()}")
