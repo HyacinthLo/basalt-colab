@@ -7,6 +7,7 @@ import os
 import re
 import tomllib
 from dataclasses import asdict, dataclass, field
+from dataclasses import fields as dc_fields
 from typing import Any
 
 from basalt_colab.colab import normalize_control_proxy
@@ -700,41 +701,59 @@ def _reconcile_model_switch(
         b.spec = ms.default_spec
 
 
+_ENV_SIMPLE_SPECS: tuple[tuple[str, str, str, Any], ...] = (
+    ("BASALT_COLAB_SESSION", "colab", "session", lambda v: v.strip()),
+    ("BASALT_COLAB_IDLE_MIN", "colab", "idle_min", float),
+    ("BASALT_COLAB_MAX_HOURS", "colab", "max_hours", float),
+    ("BASALT_COLAB_MIN_BALANCE", "colab", "min_balance", float),
+    ("BASALT_COLAB_WAIT_GPU", "colab", "wait_gpu", _parse_bool),
+    ("BASALT_COLAB_WAIT_GPU_MIN", "colab", "wait_gpu_min", float),
+    ("BASALT_COLAB_ORPHAN_BOOT_S", "colab", "orphan_boot_s", float),
+    ("BASALT_COLAB_MCP_QUOTA_PROJECT", "colab", "mcp_quota_project", lambda v: v.strip()),
+    ("BASALT_COLAB_CONTROL_PROXY", "colab", "control_proxy", lambda v: v.strip()),
+    ("BASALT_COLAB_BIND", "proxy", "bind", lambda v: v.strip()),
+    ("BASALT_COLAB_PORT", "proxy", "port", int),
+    ("BASALT_COLAB_STRICT_MODEL", "proxy", "strict_model", _parse_bool),
+    ("BASALT_COLAB_REF", "basalt", "ref", lambda v: v.strip()),
+    ("BASALT_COLAB_MODEL_ALIAS", "basalt", "model_alias", lambda v: v.strip()),
+    ("BASALT_COLAB_MAX_RUNNING", "basalt", "max_running", int),
+    ("BASALT_COLAB_KV", "basalt", "kv", lambda v: v.strip().lower()),
+    ("BASALT_COLAB_VISION", "basalt", "vision", lambda v: v.strip().lower()),
+    ("BASALT_COLAB_POOL_WORKERS", "basalt", "pool_workers", int),
+    ("BASALT_COLAB_ENGRAM_CACHE_MIB", "basalt", "engram_cache_mib", int),
+    ("BASALT_COLAB_VRAM_RESERVE", "basalt", "vram_reserve_mib", int),
+    ("BASALT_COLAB_UNCENSOR", "basalt", "uncensor", _parse_bool),
+    ("BASALT_COLAB_UNCENSOR_SCALE", "basalt", "uncensor_scale", float),
+    ("BASALT_COLAB_EFFORT", "basalt", "effort", lambda v: v.strip().lower()),
+)
+
+_ENV_VALIDATED_SPECS: tuple[tuple[str, str, str, Any], ...] = (
+    ("BASALT_COLAB_ALLOC_BACKEND", "colab", "alloc_backend", alloc_backend_value),
+    ("BASALT_COLAB_MAX_CONTEXT", "basalt", "max_context", context_value),
+    ("BASALT_COLAB_KV_RESIDENT", "basalt", "kv_resident", kv_resident_value),
+    ("BASALT_COLAB_ROUTING_MODE", "basalt", "routing_mode", routing_mode_value),
+    ("BASALT_COLAB_ANSWER_ROOM", "basalt", "answer_room", answer_room_value),
+)
+
+
 def apply_env_overrides(cfg: Config) -> Config:
     """Applies BASALT_COLAB_* environment variable overrides on top of config.toml."""
     c = cfg.clone()
     env = os.environ
     if env.get("BASALT_COLAB_PROFILE"):
         c.apply_profile(env["BASALT_COLAB_PROFILE"])
-    if env.get("BASALT_COLAB_SESSION"):
-        c.colab.session = env["BASALT_COLAB_SESSION"].strip()
-    if env.get("BASALT_COLAB_IDLE_MIN"):
-        c.colab.idle_min = float(env["BASALT_COLAB_IDLE_MIN"])
-    if env.get("BASALT_COLAB_MAX_HOURS"):
-        c.colab.max_hours = float(env["BASALT_COLAB_MAX_HOURS"])
-    if env.get("BASALT_COLAB_MIN_BALANCE"):
-        c.colab.min_balance = float(env["BASALT_COLAB_MIN_BALANCE"])
-    if env.get("BASALT_COLAB_WAIT_GPU"):
-        c.colab.wait_gpu = _parse_bool(env["BASALT_COLAB_WAIT_GPU"])
-    if env.get("BASALT_COLAB_WAIT_GPU_MIN"):
-        c.colab.wait_gpu_min = float(env["BASALT_COLAB_WAIT_GPU_MIN"])
-    if env.get("BASALT_COLAB_ORPHAN_BOOT_S"):
-        c.colab.orphan_boot_s = float(env["BASALT_COLAB_ORPHAN_BOOT_S"])
-    if env.get("BASALT_COLAB_ALLOC_BACKEND"):
-        ab = alloc_backend_value(env["BASALT_COLAB_ALLOC_BACKEND"])
-        if ab is None:
-            raise ConfigError(f"invalid BASALT_COLAB_ALLOC_BACKEND: {env['BASALT_COLAB_ALLOC_BACKEND']!r}")
-        c.colab.alloc_backend = ab
-    if env.get("BASALT_COLAB_MCP_QUOTA_PROJECT"):
-        c.colab.mcp_quota_project = env["BASALT_COLAB_MCP_QUOTA_PROJECT"].strip()
-    if env.get("BASALT_COLAB_CONTROL_PROXY"):
-        c.colab.control_proxy = env["BASALT_COLAB_CONTROL_PROXY"].strip()
-    if env.get("BASALT_COLAB_BIND"):
-        c.proxy.bind = env["BASALT_COLAB_BIND"].strip()
-    if env.get("BASALT_COLAB_PORT"):
-        c.proxy.port = int(env["BASALT_COLAB_PORT"])
-    if env.get("BASALT_COLAB_STRICT_MODEL"):
-        c.proxy.strict_model = _parse_bool(env["BASALT_COLAB_STRICT_MODEL"])
+    for env_key, sec, attr, conv in _ENV_SIMPLE_SPECS:
+        raw = env.get(env_key)
+        if raw:
+            setattr(getattr(c, sec), attr, conv(raw))
+    for env_key, sec, attr, parser in _ENV_VALIDATED_SPECS:
+        raw = env.get(env_key)
+        if raw:
+            parsed = parser(raw)
+            if parsed is None:
+                raise ConfigError(f"invalid {env_key}: {raw!r}")
+            setattr(getattr(c, sec), attr, parsed)
+
     has_env_pack_url = bool(env.get("BASALT_COLAB_PACK_URL"))
     if env.get("BASALT_COLAB_MODEL"):
         m = model_value(env["BASALT_COLAB_MODEL"])
@@ -759,48 +778,6 @@ def apply_env_overrides(cfg: Config) -> Config:
             c.basalt.pack_url = ""
     if has_env_pack_url:
         c.basalt.pack_url = env["BASALT_COLAB_PACK_URL"].strip()
-    if env.get("BASALT_COLAB_REF"):
-        c.basalt.ref = env["BASALT_COLAB_REF"].strip()
-    if env.get("BASALT_COLAB_MODEL_ALIAS"):
-        c.basalt.model_alias = env["BASALT_COLAB_MODEL_ALIAS"].strip()
-    if env.get("BASALT_COLAB_MAX_CONTEXT"):
-        parsed = context_value(env["BASALT_COLAB_MAX_CONTEXT"])
-        if parsed is None:
-            raise ConfigError(f"invalid BASALT_COLAB_MAX_CONTEXT: {env['BASALT_COLAB_MAX_CONTEXT']!r}")
-        c.basalt.max_context = parsed
-    if env.get("BASALT_COLAB_MAX_RUNNING"):
-        c.basalt.max_running = int(env["BASALT_COLAB_MAX_RUNNING"])
-    if env.get("BASALT_COLAB_KV"):
-        c.basalt.kv = env["BASALT_COLAB_KV"].strip().lower()
-    if env.get("BASALT_COLAB_KV_RESIDENT"):
-        kvr = kv_resident_value(env["BASALT_COLAB_KV_RESIDENT"])
-        if kvr is None:
-            raise ConfigError(f"invalid BASALT_COLAB_KV_RESIDENT: {env['BASALT_COLAB_KV_RESIDENT']!r}")
-        c.basalt.kv_resident = kvr
-    if env.get("BASALT_COLAB_VISION"):
-        c.basalt.vision = env["BASALT_COLAB_VISION"].strip().lower()
-    if env.get("BASALT_COLAB_ROUTING_MODE"):
-        rt = routing_mode_value(env["BASALT_COLAB_ROUTING_MODE"])
-        if rt is None:
-            raise ConfigError(f"invalid BASALT_COLAB_ROUTING_MODE: {env['BASALT_COLAB_ROUTING_MODE']!r}")
-        c.basalt.routing_mode = rt
-    if env.get("BASALT_COLAB_POOL_WORKERS"):
-        c.basalt.pool_workers = int(env["BASALT_COLAB_POOL_WORKERS"])
-    if env.get("BASALT_COLAB_ENGRAM_CACHE_MIB"):
-        c.basalt.engram_cache_mib = int(env["BASALT_COLAB_ENGRAM_CACHE_MIB"])
-    if env.get("BASALT_COLAB_VRAM_RESERVE"):
-        c.basalt.vram_reserve_mib = int(env["BASALT_COLAB_VRAM_RESERVE"])
-    if env.get("BASALT_COLAB_ANSWER_ROOM"):
-        ar = answer_room_value(env["BASALT_COLAB_ANSWER_ROOM"])
-        if ar is None:
-            raise ConfigError(f"invalid BASALT_COLAB_ANSWER_ROOM: {env['BASALT_COLAB_ANSWER_ROOM']!r}")
-        c.basalt.answer_room = ar
-    if env.get("BASALT_COLAB_UNCENSOR"):
-        c.basalt.uncensor = _parse_bool(env["BASALT_COLAB_UNCENSOR"])
-    if env.get("BASALT_COLAB_UNCENSOR_SCALE"):
-        c.basalt.uncensor_scale = float(env["BASALT_COLAB_UNCENSOR_SCALE"])
-    if env.get("BASALT_COLAB_EFFORT"):
-        c.basalt.effort = env["BASALT_COLAB_EFFORT"].strip().lower()
     validate_config(c)
     return c
 
@@ -825,65 +802,20 @@ def _toml_val(v: Any) -> str:
 
 def dump_toml(cfg: Config) -> str:
     """Serializes Config to a clean, human-readable TOML document."""
-    c, p, b, s = cfg.colab, cfg.proxy, cfg.basalt, cfg.basalt.sampling
-    lines = [
-        "# basalt-colab configuration (Basalt v0.12.0 on Colab G4: deepseek41 & mistral5-flash)",
-        "",
-        "[colab]",
-        f"session = {_toml_val(c.session)}",
-        f"idle_min = {_toml_val(c.idle_min)}",
-        f"max_hours = {_toml_val(c.max_hours)}",
-        f"min_balance = {_toml_val(c.min_balance)}",
-        f"wait_gpu = {_toml_val(c.wait_gpu)}",
-        f"wait_gpu_min = {_toml_val(c.wait_gpu_min)}",
-        f"orphan_boot_s = {_toml_val(c.orphan_boot_s)}",
-        f"alloc_backend = {_toml_val(c.alloc_backend)}",
-        f"mcp_quota_project = {_toml_val(c.mcp_quota_project)}",
-        f"control_proxy = {_toml_val(c.control_proxy)}",
-        "",
-        "[proxy]",
-        f"bind = {_toml_val(p.bind)}",
-        f"port = {_toml_val(p.port)}",
-        f"strict_model = {_toml_val(p.strict_model)}",
-        "",
-        "[basalt]",
-        f"model = {_toml_val(b.model)}",
-        f"quant = {_toml_val(b.quant)}",
-        f"pack_url = {_toml_val(b.pack_url)}",
-        f"ref = {_toml_val(b.ref)}",
-        f"model_alias = {_toml_val(b.model_alias)}",
-        f"max_context = {_toml_val(b.max_context)}",
-        f"max_running = {_toml_val(b.max_running)}",
-        f"kv = {_toml_val(b.kv)}",
-        f"kv_resident = {_toml_val(b.kv_resident)}",
-        f"vision = {_toml_val(b.vision)}",
-        f"spec = {_toml_val(b.spec)}",
-        f"draft_experts = {_toml_val(b.draft_experts)}",
-        f"routing_mode = {_toml_val(b.routing_mode)}",
-        f"pool_workers = {_toml_val(b.pool_workers)}",
-        f"engram_cache_mib = {_toml_val(b.engram_cache_mib)}",
-        f"conv_cache_mib = {_toml_val(b.conv_cache_mib)}",
-        f"vram_reserve_mib = {_toml_val(b.vram_reserve_mib)}",
-        f"resident_budget_gib = {_toml_val(b.resident_budget_gib)}",
-        f"answer_room = {_toml_val(b.answer_room)}",
-        f"uncensor = {_toml_val(b.uncensor)}",
-        f"uncensor_scale = {_toml_val(b.uncensor_scale)}",
-        f"effort = {_toml_val(b.effort)}",
-        f"workers = {_toml_val(b.workers)}",
-        "",
-        "[basalt.sampling]",
-    ]
-    samp_fields = (
-        ("temperature", s.temperature),
-        ("top_p", s.top_p),
-        ("top_k", s.top_k),
-        ("min_p", s.min_p),
-        ("presence_penalty", s.presence_penalty),
-    )
+    lines = ["# basalt-colab configuration (Basalt v0.12.0 on Colab G4: deepseek41 & mistral5-flash)", ""]
+    for header, obj in (("[colab]", cfg.colab), ("[proxy]", cfg.proxy), ("[basalt]", cfg.basalt)):
+        lines.append(header)
+        for f in dc_fields(obj):
+            if f.name == "sampling":
+                continue
+            lines.append(f"{f.name} = {_toml_val(getattr(obj, f.name))}")
+        lines.append("")
+    lines.append("[basalt.sampling]")
     has_samp = False
-    for k, v in samp_fields:
-        if v is not None:
-            lines.append(f"{k} = {_toml_val(v)}")
+    for f in dc_fields(cfg.basalt.sampling):
+        val = getattr(cfg.basalt.sampling, f.name)
+        if val is not None:
+            lines.append(f"{f.name} = {_toml_val(val)}")
             has_samp = True
     if not has_samp:
         lines.append("# temperature = 1.0")
@@ -1011,28 +943,12 @@ class BootOverrides:
             mr = None if raw.get("max_running") is None else int(raw["max_running"])
         except (TypeError, ValueError) as e:
             raise ConfigError(f"invalid boot override value: {e}") from e
-        return cls(
-            wait_gpu=wg,
-            wait_gpu_min=wgm,
-            alloc_backend=None if raw.get("alloc_backend") is None else str(raw["alloc_backend"]).strip(),
-            control_proxy=None if raw.get("control_proxy") is None else str(raw["control_proxy"]).strip(),
-            basalt_ref=None if raw.get("basalt_ref") is None else str(raw["basalt_ref"]).strip(),
-            model=None if raw.get("model") is None else str(raw["model"]).strip(),
-            quant=None if raw.get("quant") is None else str(raw["quant"]).strip(),
-            pack_url=None if raw.get("pack_url") is None else str(raw["pack_url"]).strip(),
-            kv_resident=None if raw.get("kv_resident") is None else str(raw["kv_resident"]).strip(),
-            uncensor_scale=us,
-            profile=None if raw.get("profile") is None else str(raw["profile"]).strip(),
-            routing_mode=None if raw.get("routing_mode") is None else str(raw["routing_mode"]).strip(),
-            max_running=mr,
-        )
+        str_keys = ("alloc_backend", "control_proxy", "basalt_ref", "model", "quant", "pack_url", "kv_resident", "profile", "routing_mode")
+        str_vals = {k: (None if raw.get(k) is None else str(raw[k]).strip()) for k in str_keys}
+        return cls(wait_gpu=wg, wait_gpu_min=wgm, uncensor_scale=us, max_running=mr, **str_vals)
 
     def to_dict(self) -> dict[str, Any]:
-        fields = (
-            "wait_gpu", "wait_gpu_min", "alloc_backend", "control_proxy", "basalt_ref", "model", "quant", "pack_url",
-            "kv_resident", "uncensor_scale", "profile", "routing_mode", "max_running",
-        )
-        return {k: getattr(self, k) for k in fields if getattr(self, k) is not None}
+        return {f.name: val for f in dc_fields(self) if (val := getattr(self, f.name)) is not None}
 
     def resolve_wait_gpu(self, cfg: Config) -> tuple[bool, float]:
         wait = cfg.colab.wait_gpu if self.wait_gpu is None else self.wait_gpu

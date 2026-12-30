@@ -244,10 +244,10 @@ class ControlProxyTests(unittest.TestCase):
             return 0, "OK"
 
         with (
-            mock.patch("basalt_colab.lifecycle.session_alive", side_effect=fake_session_alive),
-            mock.patch("basalt_colab.lifecycle.colab_run", side_effect=fake_colab_run),
-            mock.patch("basalt_colab.lifecycle.ensure_mcp_runtime_deleted", return_value=False) as m_mcp,
-            mock.patch("basalt_colab.lifecycle.colab_usage", return_value=(100.0, 12.35)) as m_usage,
+            mock.patch("basalt_colab.allocator.session_alive", side_effect=fake_session_alive),
+            mock.patch("basalt_colab.allocator.colab_run", side_effect=fake_colab_run),
+            mock.patch("basalt_colab.allocator.ensure_mcp_runtime_deleted", return_value=False) as m_mcp,
+            mock.patch("basalt_colab.allocator.colab_usage", return_value=(100.0, 12.35)) as m_usage,
         ):
             still, _, _ = lifecycle.stop_cloud(self.p, cfg, m, ledger, logger, sess, "down")
 

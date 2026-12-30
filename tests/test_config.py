@@ -748,21 +748,21 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertIsNone(colab.parse_colab_version("no version here"))
 
         # Verify google-colab-cli 0.8.1 (#308) actionable assign error strings map to the right retry classes
-        from basalt_colab import lifecycle
+        from basalt_colab import allocator, diagnostics
 
         msg_timeout = "[colab] Allocation request for G4 GPU timed out. Run `colab sessions` to check..."
         msg_502 = "[colab] Backend returned HTTP 502 while allocating G4 GPU. Otherwise, capacity..."
         msg_503 = "[colab] Backend returned HTTP 503 while allocating G4 GPU. Otherwise, capacity..."
         msg_412 = "[colab] Allocation refused (precondition failed). Run `colab stop` to free up a session."
         msg_400 = "[colab] Backend rejected accelerator 'G4'. You may not have quota or entitlement."
-        self.assertTrue(lifecycle.UNCERTAIN_ALLOC_ERR_RE.search(msg_timeout))
-        self.assertTrue(lifecycle.UNCERTAIN_ALLOC_ERR_RE.search(msg_502))
-        self.assertFalse(lifecycle.UNCERTAIN_ALLOC_ERR_RE.search(msg_503))
-        self.assertFalse(lifecycle.PERMANENT_ALLOC_ERR_RE.search(msg_503))
-        self.assertFalse(lifecycle.RATE_LIMIT_ALLOC_ERR_RE.search(msg_503))
-        self.assertTrue(lifecycle.RATE_LIMIT_ALLOC_ERR_RE.search(msg_412))
-        self.assertTrue(lifecycle.PRECONDITION_ALLOC_ERR_RE.search(msg_412))
-        self.assertTrue(lifecycle.PERMANENT_ALLOC_ERR_RE.search(msg_400))
+        self.assertTrue(diagnostics.UNCERTAIN_ALLOC_ERR_RE.search(msg_timeout))
+        self.assertTrue(diagnostics.UNCERTAIN_ALLOC_ERR_RE.search(msg_502))
+        self.assertFalse(diagnostics.UNCERTAIN_ALLOC_ERR_RE.search(msg_503))
+        self.assertFalse(diagnostics.PERMANENT_ALLOC_ERR_RE.search(msg_503))
+        self.assertFalse(diagnostics.RATE_LIMIT_ALLOC_ERR_RE.search(msg_503))
+        self.assertTrue(diagnostics.RATE_LIMIT_ALLOC_ERR_RE.search(msg_412))
+        self.assertTrue(diagnostics.PRECONDITION_ALLOC_ERR_RE.search(msg_412))
+        self.assertTrue(diagnostics.PERMANENT_ALLOC_ERR_RE.search(msg_400))
 
         long_503 = (
             "[colab] Creating runtime...\n"
@@ -771,7 +771,7 @@ class ConfigAndUnitTests(unittest.TestCase):
             "accept the Colab Terms of Service. Otherwise, capacity for this runtime may be "
             "temporarily unavailable; wait and retry, try another accelerator, or check `colab sessions`."
         )
-        brief = lifecycle.brief_alloc_error(long_503, 180)
+        brief = allocator.brief_alloc_error(long_503, 180)
         self.assertTrue(brief.startswith("[colab] Backend returned HTTP 503 while allocating G4."), brief)
         self.assertLessEqual(len(brief), 180)
 
@@ -1037,7 +1037,7 @@ class ConfigAndUnitTests(unittest.TestCase):
             self.assertNotIn("BASALT_ENGRAM_TAIL_FILE", serve_sh)
 
             # 6) lifecycle.STEPS matches ram+ram and hybrid multi-window timeline lines
-            from basalt_colab import clients, lifecycle
+            from basalt_colab import allocator, clients, diagnostics, lifecycle
             step_pats = {k: pat for k, pat, _ in lifecycle.STEPS}
             self.assertRegex("1s 00:00:01 stage0: selected fast local scratch /mnt/nvme/basalt_scratch", step_pats["stage0"])
             self.assertRegex("45s 00:00:45 engram finalize (avail=88.0 GiB): ram=82.94 GiB (2 win)", step_pats["engram_finalize"])
@@ -1046,28 +1046,28 @@ class ConfigAndUnitTests(unittest.TestCase):
             self.assertRegex("85s 00:01:25 engram tail delta done (/content/engram_tail.bin)", step_pats["engram_delta"])
 
             # Regression: random Colab notebook hashes containing hex status codes must NOT false-match
-            self.assertIsNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search(
+            self.assertIsNone(diagnostics.PERMANENT_ALLOC_ERR_RE.search(
                 "ColabRequestError: POST https://colab.research.google.com/tun/m/assign?nbh=9e66c08c_5bdd_4e29_ad50_403cfe4402db&accelerator=G4: Service Unavailable"
             ))
-            self.assertIsNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search("assign?nbh=dead_401a_411b: 503 Service Unavailable"))
-            self.assertIsNotNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search("HTTP 403 Forbidden"))
-            self.assertIsNotNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search("status 401: Unauthorized"))
-            self.assertIsNotNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search("POST /tun/m/assign: 411 Length Required"))
-            self.assertIsNotNone(lifecycle.PERMANENT_ALLOC_ERR_RE.search("Backend rejected accelerator 'G4'"))
-            self.assertIsNone(lifecycle.RATE_LIMIT_ALLOC_ERR_RE.search("assign?nbh=a412f_429b: 503 Service Unavailable"))
-            self.assertIsNotNone(lifecycle.RATE_LIMIT_ALLOC_ERR_RE.search("Allocation refused (precondition failed)"))
-            self.assertIsNotNone(lifecycle.RATE_LIMIT_ALLOC_ERR_RE.search("HTTP 429 Too Many Requests"))
-            self.assertIsNone(lifecycle.UNCERTAIN_ALLOC_ERR_RE.search("assign?nbh=a502f_504b: 503 Service Unavailable"))
-            self.assertIsNotNone(lifecycle.UNCERTAIN_ALLOC_ERR_RE.search("requests.exceptions.ReadTimeout: Read timed out."))
-            self.assertIsNotNone(lifecycle.UNCERTAIN_ALLOC_ERR_RE.search("HTTP 504 Gateway Timeout"))
-            self.assertIsNotNone(lifecycle.PRECONDITION_ALLOC_ERR_RE.search("HTTP 412 Precondition Failed"))
+            self.assertIsNone(diagnostics.PERMANENT_ALLOC_ERR_RE.search("assign?nbh=dead_401a_411b: 503 Service Unavailable"))
+            self.assertIsNotNone(diagnostics.PERMANENT_ALLOC_ERR_RE.search("HTTP 403 Forbidden"))
+            self.assertIsNotNone(diagnostics.PERMANENT_ALLOC_ERR_RE.search("status 401: Unauthorized"))
+            self.assertIsNotNone(diagnostics.PERMANENT_ALLOC_ERR_RE.search("POST /tun/m/assign: 411 Length Required"))
+            self.assertIsNotNone(diagnostics.PERMANENT_ALLOC_ERR_RE.search("Backend rejected accelerator 'G4'"))
+            self.assertIsNone(diagnostics.RATE_LIMIT_ALLOC_ERR_RE.search("assign?nbh=a412f_429b: 503 Service Unavailable"))
+            self.assertIsNotNone(diagnostics.RATE_LIMIT_ALLOC_ERR_RE.search("Allocation refused (precondition failed)"))
+            self.assertIsNotNone(diagnostics.RATE_LIMIT_ALLOC_ERR_RE.search("HTTP 429 Too Many Requests"))
+            self.assertIsNone(diagnostics.UNCERTAIN_ALLOC_ERR_RE.search("assign?nbh=a502f_504b: 503 Service Unavailable"))
+            self.assertIsNotNone(diagnostics.UNCERTAIN_ALLOC_ERR_RE.search("requests.exceptions.ReadTimeout: Read timed out."))
+            self.assertIsNotNone(diagnostics.UNCERTAIN_ALLOC_ERR_RE.search("HTTP 504 Gateway Timeout"))
+            self.assertIsNotNone(diagnostics.PRECONDITION_ALLOC_ERR_RE.search("HTTP 412 Precondition Failed"))
 
             # Server-hold-aware allocation pacing: >=25s server hold -> 3..6s rest; fast 503 -> 40..52s floor; 429/412 escalates 180..240s -> 300..420s
-            d_hold = lifecycle.alloc_retry_delay(3, 30.2, rate_limited=False, wait_gpu=True, delay_scale=1.0)
+            d_hold = allocator.alloc_retry_delay(3, 30.2, rate_limited=False, wait_gpu=True, delay_scale=1.0)
             self.assertTrue(3.0 <= d_hold <= 6.0, f"unexpected server-hold delay {d_hold}")
-            d_fast = lifecycle.alloc_retry_delay(3, 1.0, rate_limited=False, wait_gpu=True, delay_scale=1.0)
+            d_fast = allocator.alloc_retry_delay(3, 1.0, rate_limited=False, wait_gpu=True, delay_scale=1.0)
             self.assertTrue(40.0 <= d_fast <= 52.0, f"unexpected fast-503 delay {d_fast}")
-            d_rl1 = lifecycle.alloc_retry_delay(3, 2.0, rate_limited=True, wait_gpu=True, delay_scale=1.0, consecutive_rate_limits=1)
+            d_rl1 = allocator.alloc_retry_delay(3, 2.0, rate_limited=True, wait_gpu=True, delay_scale=1.0, consecutive_rate_limits=1)
             self.assertTrue(180.0 <= d_rl1 <= 240.0, f"unexpected 1st rate-limit cooldown {d_rl1}")
             d_rl2 = lifecycle.alloc_retry_delay(4, 2.0, rate_limited=True, wait_gpu=True, delay_scale=1.0, consecutive_rate_limits=2)
             self.assertTrue(300.0 <= d_rl2 <= 420.0, f"unexpected escalated rate-limit cooldown {d_rl2}")

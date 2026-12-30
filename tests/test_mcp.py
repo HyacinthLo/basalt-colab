@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from basalt_colab import cli, config, lifecycle, manifest, mcp
+from basalt_colab import allocator, cli, config, lifecycle, manifest, mcp
 from basalt_colab.colab import Logger, load_session
 from basalt_colab.paths import Paths
 from basalt_colab.usage import UsageLedger
@@ -388,11 +388,11 @@ class TestColabMcpAndRates(unittest.TestCase):
 
             with (
                 mock.patch.object(
-                    lifecycle,
+                    allocator,
                     "prepare_mcp_client",
                     side_effect=lambda p, c: mcp.prepare_mcp_client(p, c, bridge=bridge, client=client),
                 ),
-                mock.patch.object(lifecycle, "colab_run", return_value=(0, "CLI_TAKEOVER_OK\n")),
+                mock.patch.object(allocator, "colab_run", return_value=(0, "CLI_TAKEOVER_OK\n")),
                 mock.patch.object(mgr, "_sleep_cancelable", return_value=None),
             ):
                 ok = mgr._alloc_via_mcp(
@@ -459,10 +459,10 @@ class TestColabMcpAndRates(unittest.TestCase):
             # Dual teardown: even if `colab sessions` no longer shows the session, stop_cloud()
             # checks MCP list_runtimes and calls delete_runtime for runtimes/g4-ours (leaving other-user-g4 intact!)
             with (
-                mock.patch.object(lifecycle, "session_alive", return_value=False),
-                mock.patch.object(lifecycle, "colab_usage", return_value=(100.0, 0.0)),
+                mock.patch.object(allocator, "session_alive", return_value=False),
+                mock.patch.object(allocator, "colab_usage", return_value=(100.0, 0.0)),
                 mock.patch.object(
-                    lifecycle,
+                    allocator,
                     "ensure_mcp_runtime_deleted",
                     side_effect=lambda p, s_arg, lg: mcp.ensure_mcp_runtime_deleted(
                         p, s_arg, lg, client=client, bridge=bridge, retry_sleep_s=0.0
@@ -517,8 +517,8 @@ class TestColabMcpAndRates(unittest.TestCase):
             # 1) DEADLINE_EXCEEDED reconciled via list_runtimes -> succeeds!
             s1: dict[str, Any] = {"name": cfg.colab.session, "stages": {}, "t0": 100.0}
             with (
-                mock.patch.object(lifecycle, "prepare_mcp_client", return_value=(client, bridge, "proj-ok", 0)),
-                mock.patch.object(lifecycle, "colab_run", return_value=(0, "CLI_TAKEOVER_OK\n")),
+                mock.patch.object(allocator, "prepare_mcp_client", return_value=(client, bridge, "proj-ok", 0)),
+                mock.patch.object(allocator, "colab_run", return_value=(0, "CLI_TAKEOVER_OK\n")),
             ):
                 self.assertTrue(mgr._alloc_via_mcp(
                     cfg=cfg, session=cfg.colab.session, s=s1, alloc_backend="auto",
@@ -541,7 +541,7 @@ class TestColabMcpAndRates(unittest.TestCase):
                 }),
             ]
             s2: dict[str, Any] = {"name": cfg.colab.session, "stages": {}, "t0": 100.0}
-            with mock.patch.object(lifecycle, "prepare_mcp_client", return_value=(client, bridge, "proj-ok", 0)):
+            with mock.patch.object(allocator, "prepare_mcp_client", return_value=(client, bridge, "proj-ok", 0)):
                 with self.assertRaises(lifecycle.StartError) as ctx:
                     mgr._alloc_via_mcp(
                         cfg=cfg, session=cfg.colab.session, s=s2, alloc_backend="auto",
@@ -555,8 +555,8 @@ class TestColabMcpAndRates(unittest.TestCase):
             state.deleted_names.clear()
             s3: dict[str, Any] = {"name": cfg.colab.session, "stages": {}, "t0": 100.0}
             with (
-                mock.patch.object(lifecycle, "prepare_mcp_client", return_value=(client, bridge, "proj-ok", 0)),
-                mock.patch.object(lifecycle, "colab_run", return_value=(1, "session broken")),
+                mock.patch.object(allocator, "prepare_mcp_client", return_value=(client, bridge, "proj-ok", 0)),
+                mock.patch.object(allocator, "colab_run", return_value=(1, "session broken")),
             ):
                 with self.assertRaises(lifecycle.StartError):
                     mgr._alloc_via_mcp(
@@ -576,7 +576,7 @@ class TestColabMcpAndRates(unittest.TestCase):
         s: dict[str, Any] = {"name": cfg.colab.session, "stages": {}, "t0": 100.0}
 
         # auto mode falls back cleanly (returns False) when MCP is unavailable
-        with mock.patch.object(lifecycle, "prepare_mcp_client", side_effect=mcp.McpUnavailableError("no project")):
+        with mock.patch.object(allocator, "prepare_mcp_client", side_effect=mcp.McpUnavailableError("no project")):
             res = mgr._alloc_via_mcp(
                 cfg=cfg, session=cfg.colab.session, s=s, alloc_backend="auto",
                 wait_gpu=False, wait_limit_min=10.0, alloc_start=0.0, deadline=None,
@@ -585,7 +585,7 @@ class TestColabMcpAndRates(unittest.TestCase):
         self.assertFalse(res)
 
         # strict mcp mode raises StartError instead of falling back
-        with mock.patch.object(lifecycle, "prepare_mcp_client", side_effect=mcp.McpUnavailableError("no project")):
+        with mock.patch.object(allocator, "prepare_mcp_client", side_effect=mcp.McpUnavailableError("no project")):
             with self.assertRaises(lifecycle.StartError):
                 mgr._alloc_via_mcp(
                     cfg=cfg, session=cfg.colab.session, s=s, alloc_backend="mcp",

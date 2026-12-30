@@ -16,18 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from basalt_colab.clients import ClientEndpoint, all_client_bundles, opencode_config_dict
-from basalt_colab.colab import (
-    Logger,
-    check_control_proxy_tcp,
-    read_api_key,
-    read_bytes,
-    redact,
-    release_lock,
-    session_alive,
-    take_lock,
-    update_lock,
-    vm_logs,
-)
+from basalt_colab.colab import check_control_proxy_tcp, session_alive, vm_logs
 from basalt_colab.config import (
     BootOverrides,
     Config,
@@ -42,6 +31,7 @@ from basalt_colab.console import render_console_html
 from basalt_colab.lifecycle import UPSTREAM_TIMEOUT, Manager, VmState
 from basalt_colab.manifest import Manifest
 from basalt_colab.paths import IS_WIN, Paths, atomic_write_text
+from basalt_colab.proc import Logger, read_api_key, read_bytes, redact, release_lock, take_lock, update_lock
 from basalt_colab.usage import UsageLedger
 
 MAX_BODY = 64 << 20
@@ -190,7 +180,347 @@ class ProxyServer(ThreadingHTTPServer):
             self.mgr.logger.log(f"handler error: {e!r}", echo=False)
 
 
-class Handler(BaseHTTPRequestHandler):
+class _ControlPlaneMixin:
+    """/_control/* administration API (SSE status, clients, logs, config, hot-reload, lifecycle)."""
+
+    server: ProxyServer
+    wfile: Any
+    close_connection: bool
+
+    def authed(self) -> bool:
+        raise NotImplementedError
+
+    def client_gone(self) -> bool:
+        raise NotImplementedError
+
+    def chunk(self, data: bytes) -> None:
+        raise NotImplementedError
+
+    def send_json(self, code: int, obj: Any) -> None:
+        raise NotImplementedError
+
+    def start_chunked(self, ctype: str) -> None:
+        raise NotImplementedError
+
+    def fail(self, code: int, msg: str, sse: bool = False, obj: dict[str, Any] | None = None) -> None:
+        raise NotImplementedError
+
+    def _sync_lock_and_opencode(self) -> None:
+        mgr, paths = self.server.mgr, self.server.paths
+        update_lock(paths, {"cold_signature": mgr.cfg.cold_signature(), "engine_summary": mgr.cfg.describe_engine()})
+        try:
+            write_opencode_config(paths, mgr.cfg, self.server.server_port)
+        except OSError:
+            pass
+
+    def control(self, path: str, query: str, body: bytes | None) -> None:
+        if not self.authed():
+            return
+        qs = urllib.parse.parse_qs(query)
+        if path == "/_control/status":
+            return self.send_json(200, self.server.mgr.status())
+        if path == "/_control/events" and body is None:
+            return self._ctrl_events()
+        if path == "/_control/clients" and body is None:
+            return self._ctrl_clients()
+        if path == "/_control/usage":
+            days = int((qs.get("days") or ["30"])[0])
+            return self.send_json(200, self.server.mgr.usage_summary(days=days))
+        if path == "/_control/logs":
+            return self._ctrl_logs(include_vm=(qs.get("vm") or ["0"])[0] == "1")
+        if path == "/_control/config":
+            return self._ctrl_config(body)
+        if path == "/_control/reload" and body is not None:
+            return self._ctrl_reload(body)
+        if path in ("/_control/up", "/_control/down", "/_control/restart") and body is not None:
+            return self._ctrl_lifecycle(path, body)
+        return self.fail(404, "unknown control request", obj=error_obj(404, "unknown control request", "not_found_error"))
+
+    def _ctrl_events(self) -> None:
+        mgr = self.server.mgr
+        self.start_chunked("text/event-stream")
+        self.close_connection = True
+        try:
+            rev = mgr.event_rev()
+            st = mgr.status()
+            self.chunk(b"data: " + json.dumps(st).encode("utf-8") + b"\n\n")
+            while not mgr.closing:
+                if self.client_gone():
+                    break
+                active_mode = st["state"] != VmState.OFF
+                new_rev = mgr.wait_event(rev, timeout=1.0 if active_mode else 15.0)
+                if mgr.closing or self.client_gone():
+                    break
+                if new_rev == rev and not active_mode:
+                    self.chunk(b": ping\n\n")
+                    continue
+                rev = new_rev
+                st = mgr.status()
+                self.chunk(b"data: " + json.dumps(st).encode("utf-8") + b"\n\n")
+        except OSError:
+            pass
+        try:
+            self.wfile.write(b"0\r\n\r\n")
+        except OSError:
+            pass
+
+    def _ctrl_clients(self) -> None:
+        ep = ClientEndpoint.from_config(
+            self.server.mgr.cfg,
+            read_api_key(self.server.paths),
+            port=self.server.server_port,
+            paths=self.server.paths,
+        )
+        self.send_json(200, all_client_bundles(ep))
+
+    def _ctrl_logs(self, *, include_vm: bool) -> None:
+        mgr, paths = self.server.mgr, self.server.paths
+        raw = read_bytes(paths.log_file)
+        key = read_api_key(paths)
+        local_txt = redact(raw.decode("utf-8", "replace")[-6000:], key) if raw is not None else ""
+        vm_txt = ""
+        if include_vm and session_alive(mgr.cfg.colab.session):
+            _, out = vm_logs(mgr.cfg.colab.session)
+            vm_txt = redact(out, key)
+        self.send_json(200, {"local": local_txt, "vm": vm_txt})
+
+    def _ctrl_config(self, body: bytes | None) -> None:
+        mgr, paths = self.server.mgr, self.server.paths
+        if body is None:
+            with mgr.config_lock:
+                cur_rev = mgr.sync_config_rev()
+                meta = config_meta()
+                try:
+                    disk_cfg = load_config(paths, apply_env=False)
+                except (OSError, ConfigError) as e:
+                    raw_toml = ""
+                    try:
+                        if paths.config_file.is_file():
+                            raw_toml = paths.config_file.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        raw_toml = ""
+                    return self.send_json(400, {
+                        "error": error_obj(400, str(e), "config_error")["error"],
+                        "toml": raw_toml,
+                        "config_rev": cur_rev,
+                        "path": str(paths.config_file),
+                        "meta": meta,
+                    })
+            return self.send_json(200, {
+                "config": disk_cfg.to_dict(),
+                "toml": dump_toml(disk_cfg),
+                "config_rev": cur_rev,
+                "path": str(paths.config_file),
+                "meta": meta,
+            })
+        try:
+            payload = json.loads(body or b"{}")
+            if not isinstance(payload, dict):
+                raise ConfigError("request body must be a JSON object")
+            expected_rev = payload.get("expected_rev")
+            force_save = bool(payload.get("force", False))
+            conflict_resp: dict[str, Any] | None = None
+            with mgr.config_lock:
+                cur_rev = mgr.sync_config_rev()
+                prev_disk_err = False
+                try:
+                    prev_disk = load_config(paths, apply_env=False)
+                except (OSError, ConfigError):
+                    prev_disk = mgr.cfg
+                    prev_disk_err = True
+                if expected_rev is not None and not force_save:
+                    try:
+                        exp_int = int(expected_rev)
+                    except (TypeError, ValueError):
+                        exp_int = -1
+                    if exp_int != cur_rev:
+                        conflict_toml = dump_toml(prev_disk)
+                        if prev_disk_err and paths.config_file.is_file():
+                            try:
+                                conflict_toml = paths.config_file.read_text(encoding="utf-8", errors="replace")
+                            except OSError:
+                                pass
+                        conflict_resp = {
+                            "error": {
+                                "code": 409,
+                                "type": "conflict_error",
+                                "message": (
+                                    f"Config was updated on the server (current revision #{cur_rev}); "
+                                    "save rejected to avoid overwriting newer changes."
+                                ),
+                            },
+                            "config_rev": cur_rev,
+                            "config": prev_disk.to_dict(),
+                            "toml": conflict_toml,
+                        }
+                if conflict_resp is None:
+                    if "toml" in payload:
+                        new_cfg = parse_toml(str(payload["toml"]))
+                    elif "config" in payload:
+                        new_cfg = Config.from_dict(payload["config"])
+                    else:
+                        raise ConfigError("expected 'toml' or 'config' in request body")
+                    save_config(new_cfg, paths)
+                    hot, cold = mgr.reload_config(new_cfg, prev_cfg=prev_disk)
+                    self._sync_lock_and_opencode()
+                    new_rev = mgr.sync_config_rev(force_bump=True)
+                    with mgr.cond:
+                        applied = mgr.cfg.hot_snapshot()
+            if conflict_resp is not None:
+                return self.send_json(409, conflict_resp)
+            mgr.logger.log(f"config saved: hot={hot} cold={cold}", echo=False)
+            self.send_json(200, {
+                "applied": applied,
+                "toml": dump_toml(new_cfg),
+                "config": new_cfg.to_dict(),
+                "config_rev": new_rev,
+                "hot_changed": hot,
+                "cold_changed": cold,
+                "restart_required": bool(cold),
+            })
+        except (ValueError, ConfigError) as e:
+            self.fail(400, str(e), obj=error_obj(400, str(e), "invalid_request_error"))
+
+    def _ctrl_reload(self, body: bytes) -> None:
+        mgr, paths = self.server.mgr, self.server.paths
+        try:
+            payload = json.loads(body or b"{}")
+            with mgr.config_lock:
+                new_cfg = load_config(paths, apply_env=False)
+                if isinstance(payload, dict) and payload:
+                    new_cfg = new_cfg.overlay_hot_dict(payload)
+                hot, cold = mgr.reload_config(new_cfg)
+                self._sync_lock_and_opencode()
+                cur_rev = mgr.sync_config_rev()
+                with mgr.cond:
+                    applied = mgr.cfg.hot_snapshot()
+            self.send_json(200, {
+                "applied": applied,
+                "config_rev": cur_rev,
+                "hot_changed": hot,
+                "cold_changed": cold,
+                "restart_required": bool(cold),
+            })
+        except (ValueError, ConfigError) as e:
+            self.fail(400, str(e), obj=error_obj(400, str(e), "invalid_request_error"))
+
+    def _ctrl_lifecycle(self, path: str, body: bytes) -> None:
+        mgr, paths = self.server.mgr, self.server.paths
+        try:
+            opts = json.loads(body or b"{}")
+        except ValueError:
+            opts = {}
+        if not isinstance(opts, dict):
+            opts = {}
+        self.start_chunked("text/plain; charset=utf-8")
+
+        def say(text: str) -> None:
+            self.chunk((text + "\n").encode())
+
+        held_restart = False
+        try:
+            if path == "/_control/restart":
+                if not mgr.try_begin_restart():
+                    say("ALREADY_RESTARTING")
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
+                held_restart = True
+                try:
+                    pre_ov = BootOverrides.from_dict(opts)
+                    with mgr.config_lock:
+                        pre_cfg = load_config(paths, apply_env=True)
+                    pre_proxy = pre_ov.resolve_control_proxy(pre_cfg)
+                except (OSError, ConfigError) as e:
+                    say(f"FAILED {mgr.redact_text(str(e))}")
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
+                if pre_proxy:
+                    ok_p, _, err_p = check_control_proxy_tcp(pre_proxy, timeout=3.0)
+                    if not ok_p:
+                        say(f"FAILED {mgr.redact_text(f'control_proxy unreachable ({pre_proxy}): {err_p}')}")
+                        self.wfile.write(b"0\r\n\r\n")
+                        return
+                if mgr.state is not VmState.OFF or paths.session_file.exists():
+                    mgr.pop_last_stopped()
+                    mgr.request_stop("restart")
+                    still = mgr.wait_off(lambda n: say(f"wait {n} stopping current G4 for restart"), every=1)
+                    if still:
+                        say("FAILED could not stop running G4 session before restart")
+                        self.wfile.write(b"0\r\n\r\n")
+                        return
+                try:
+                    with mgr.config_lock:
+                        fresh_cfg = load_config(paths, apply_env=True)
+                        mgr.reload_config(fresh_cfg)
+                        self._sync_lock_and_opencode()
+                        mgr.sync_config_rev()
+                except (OSError, ConfigError) as e:
+                    say(f"FAILED config reload error: {e}")
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
+                path = "/_control/up"
+
+            if path == "/_control/up":
+                try:
+                    overrides = BootOverrides.from_dict(opts)
+                except ConfigError as e:
+                    say(f"FAILED {e}")
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
+                if_off = bool(opts.get("if_off")) and not held_restart
+                with mgr.cond:
+                    joined = mgr.state is VmState.STARTING
+                    t0, sent = (mgr.begun if joined else time.time()), [0 if joined else len(mgr.steps)]
+
+                def emit_steps() -> None:
+                    done = mgr.steps
+                    sent[0] = 0 if sent[0] > len(done) else sent[0]
+                    for _, at, label in done[sent[0]:]:
+                        if label:
+                            say(f"step {max(0, int(at - t0))} {label}")
+                    sent[0] = len(done)
+
+                def tick(n: int) -> None:
+                    emit_steps()
+                    say(f"wait {n} {mgr.activity()}")
+
+                err = mgr.acquire(
+                    tick,
+                    every=1,
+                    explicit=True,
+                    overrides=overrides,
+                    if_off=if_off,
+                    from_restart=held_restart,
+                )
+                if err and (err == "ALREADY_RESTARTING" or err.startswith("ALREADY_ACTIVE ")):
+                    say(err)
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
+                if not err:
+                    mgr.leave(served=0)
+                    emit_steps()
+                    self._sync_lock_and_opencode()
+                say(f"FAILED {mgr.redact_text(err)}" if err else f"READY {int(time.time() - t0)}")
+                self.wfile.write(b"0\r\n\r\n")
+                return
+
+            mgr.pop_last_stopped()
+            mgr.request_stop("down")
+            still = mgr.wait_off(lambda n: say(f"wait {n} stopping the GPU"), every=1)
+            cu, ran = mgr.pop_last_stopped()
+            say("STILL" if still else f"STOPPED {cu} {ran}")
+            self.wfile.write(b"0\r\n\r\n")
+            if opts.get("exit"):
+                self.close_connection = True
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+        except OSError:
+            self.close_connection = True
+        finally:
+            if held_restart:
+                mgr.end_restart()
+
+
+class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 900
     disable_nagle_algorithm = True
@@ -570,319 +900,6 @@ class Handler(BaseHTTPRequestHandler):
         if chunked:
             self.wfile.write(b"0\r\n\r\n")
 
-    def _sync_lock_and_opencode(self) -> None:
-        mgr, paths = self.server.mgr, self.server.paths
-        update_lock(paths, {"cold_signature": mgr.cfg.cold_signature(), "engine_summary": mgr.cfg.describe_engine()})
-        try:
-            write_opencode_config(paths, mgr.cfg, self.server.server_port)
-        except OSError:
-            pass
-
-    def control(self, path: str, query: str, body: bytes | None) -> None:
-        if not self.authed():
-            return
-        qs = urllib.parse.parse_qs(query)
-        if path == "/_control/status":
-            return self.send_json(200, self.server.mgr.status())
-        if path == "/_control/events" and body is None:
-            return self._ctrl_events()
-        if path == "/_control/clients" and body is None:
-            return self._ctrl_clients()
-        if path == "/_control/usage":
-            days = int((qs.get("days") or ["30"])[0])
-            return self.send_json(200, self.server.mgr.usage_summary(days=days))
-        if path == "/_control/logs":
-            return self._ctrl_logs(include_vm=(qs.get("vm") or ["0"])[0] == "1")
-        if path == "/_control/config":
-            return self._ctrl_config(body)
-        if path == "/_control/reload" and body is not None:
-            return self._ctrl_reload(body)
-        if path in ("/_control/up", "/_control/down", "/_control/restart") and body is not None:
-            return self._ctrl_lifecycle(path, body)
-        return self.fail(404, "unknown control request", obj=error_obj(404, "unknown control request", "not_found_error"))
-
-    def _ctrl_events(self) -> None:
-        mgr = self.server.mgr
-        self.start_chunked("text/event-stream")
-        self.close_connection = True
-        try:
-            rev = mgr.event_rev()
-            st = mgr.status()
-            self.chunk(b"data: " + json.dumps(st).encode("utf-8") + b"\n\n")
-            while not mgr.closing:
-                if self.client_gone():
-                    break
-                active_mode = st["state"] != VmState.OFF
-                new_rev = mgr.wait_event(rev, timeout=1.0 if active_mode else 15.0)
-                if mgr.closing or self.client_gone():
-                    break
-                if new_rev == rev and not active_mode:
-                    self.chunk(b": ping\n\n")
-                    continue
-                rev = new_rev
-                st = mgr.status()
-                self.chunk(b"data: " + json.dumps(st).encode("utf-8") + b"\n\n")
-        except OSError:
-            pass
-        try:
-            self.wfile.write(b"0\r\n\r\n")
-        except OSError:
-            pass
-
-    def _ctrl_clients(self) -> None:
-        ep = ClientEndpoint.from_config(
-            self.server.mgr.cfg,
-            read_api_key(self.server.paths),
-            port=self.server.server_port,
-            paths=self.server.paths,
-        )
-        self.send_json(200, all_client_bundles(ep))
-
-    def _ctrl_logs(self, *, include_vm: bool) -> None:
-        mgr, paths = self.server.mgr, self.server.paths
-        raw = read_bytes(paths.log_file)
-        key = read_api_key(paths)
-        local_txt = redact(raw.decode("utf-8", "replace")[-6000:], key) if raw is not None else ""
-        vm_txt = ""
-        if include_vm and session_alive(mgr.cfg.colab.session):
-            _, out = vm_logs(mgr.cfg.colab.session)
-            vm_txt = redact(out, key)
-        self.send_json(200, {"local": local_txt, "vm": vm_txt})
-
-    def _ctrl_config(self, body: bytes | None) -> None:
-        mgr, paths = self.server.mgr, self.server.paths
-        if body is None:
-            with mgr.config_lock:
-                cur_rev = mgr.sync_config_rev()
-                meta = config_meta()
-                try:
-                    disk_cfg = load_config(paths, apply_env=False)
-                except (OSError, ConfigError) as e:
-                    raw_toml = ""
-                    try:
-                        if paths.config_file.is_file():
-                            raw_toml = paths.config_file.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
-                        raw_toml = ""
-                    return self.send_json(400, {
-                        "error": error_obj(400, str(e), "config_error")["error"],
-                        "toml": raw_toml,
-                        "config_rev": cur_rev,
-                        "path": str(paths.config_file),
-                        "meta": meta,
-                    })
-            return self.send_json(200, {
-                "config": disk_cfg.to_dict(),
-                "toml": dump_toml(disk_cfg),
-                "config_rev": cur_rev,
-                "path": str(paths.config_file),
-                "meta": meta,
-            })
-        try:
-            payload = json.loads(body or b"{}")
-            if not isinstance(payload, dict):
-                raise ConfigError("request body must be a JSON object")
-            expected_rev = payload.get("expected_rev")
-            force_save = bool(payload.get("force", False))
-            conflict_resp: dict[str, Any] | None = None
-            with mgr.config_lock:
-                cur_rev = mgr.sync_config_rev()
-                prev_disk_err = False
-                try:
-                    prev_disk = load_config(paths, apply_env=False)
-                except (OSError, ConfigError):
-                    prev_disk = mgr.cfg
-                    prev_disk_err = True
-                if expected_rev is not None and not force_save:
-                    try:
-                        exp_int = int(expected_rev)
-                    except (TypeError, ValueError):
-                        exp_int = -1
-                    if exp_int != cur_rev:
-                        conflict_toml = dump_toml(prev_disk)
-                        if prev_disk_err and paths.config_file.is_file():
-                            try:
-                                conflict_toml = paths.config_file.read_text(encoding="utf-8", errors="replace")
-                            except OSError:
-                                pass
-                        conflict_resp = {
-                            "error": {
-                                "code": 409,
-                                "type": "conflict_error",
-                                "message": (
-                                    f"Config was updated on the server (current revision #{cur_rev}); "
-                                    "save rejected to avoid overwriting newer changes."
-                                ),
-                            },
-                            "config_rev": cur_rev,
-                            "config": prev_disk.to_dict(),
-                            "toml": conflict_toml,
-                        }
-                if conflict_resp is None:
-                    if "toml" in payload:
-                        new_cfg = parse_toml(str(payload["toml"]))
-                    elif "config" in payload:
-                        new_cfg = Config.from_dict(payload["config"])
-                    else:
-                        raise ConfigError("expected 'toml' or 'config' in request body")
-                    save_config(new_cfg, paths)
-                    hot, cold = mgr.reload_config(new_cfg, prev_cfg=prev_disk)
-                    self._sync_lock_and_opencode()
-                    new_rev = mgr.sync_config_rev(force_bump=True)
-                    with mgr.cond:
-                        applied = mgr.cfg.hot_snapshot()
-            if conflict_resp is not None:
-                return self.send_json(409, conflict_resp)
-            mgr.logger.log(f"config saved: hot={hot} cold={cold}", echo=False)
-            self.send_json(200, {
-                "applied": applied,
-                "toml": dump_toml(new_cfg),
-                "config": new_cfg.to_dict(),
-                "config_rev": new_rev,
-                "hot_changed": hot,
-                "cold_changed": cold,
-                "restart_required": bool(cold),
-            })
-        except (ValueError, ConfigError) as e:
-            self.fail(400, str(e), obj=error_obj(400, str(e), "invalid_request_error"))
-
-    def _ctrl_reload(self, body: bytes) -> None:
-        mgr, paths = self.server.mgr, self.server.paths
-        try:
-            payload = json.loads(body or b"{}")
-            with mgr.config_lock:
-                new_cfg = load_config(paths, apply_env=False)
-                if isinstance(payload, dict) and payload:
-                    new_cfg = new_cfg.overlay_hot_dict(payload)
-                hot, cold = mgr.reload_config(new_cfg)
-                self._sync_lock_and_opencode()
-                cur_rev = mgr.sync_config_rev()
-                with mgr.cond:
-                    applied = mgr.cfg.hot_snapshot()
-            self.send_json(200, {
-                "applied": applied,
-                "config_rev": cur_rev,
-                "hot_changed": hot,
-                "cold_changed": cold,
-                "restart_required": bool(cold),
-            })
-        except (ValueError, ConfigError) as e:
-            self.fail(400, str(e), obj=error_obj(400, str(e), "invalid_request_error"))
-
-    def _ctrl_lifecycle(self, path: str, body: bytes) -> None:
-        mgr, paths = self.server.mgr, self.server.paths
-        try:
-            opts = json.loads(body or b"{}")
-        except ValueError:
-            opts = {}
-        if not isinstance(opts, dict):
-            opts = {}
-        self.start_chunked("text/plain; charset=utf-8")
-
-        def say(text: str) -> None:
-            self.chunk((text + "\n").encode())
-
-        held_restart = False
-        try:
-            if path == "/_control/restart":
-                if not mgr.try_begin_restart():
-                    say("ALREADY_RESTARTING")
-                    self.wfile.write(b"0\r\n\r\n")
-                    return
-                held_restart = True
-                try:
-                    pre_ov = BootOverrides.from_dict(opts)
-                    with mgr.config_lock:
-                        pre_cfg = load_config(paths, apply_env=True)
-                    pre_proxy = pre_ov.resolve_control_proxy(pre_cfg)
-                except (OSError, ConfigError) as e:
-                    say(f"FAILED {mgr.redact_text(str(e))}")
-                    self.wfile.write(b"0\r\n\r\n")
-                    return
-                if pre_proxy:
-                    ok_p, _, err_p = check_control_proxy_tcp(pre_proxy, timeout=3.0)
-                    if not ok_p:
-                        say(f"FAILED {mgr.redact_text(f'control_proxy unreachable ({pre_proxy}): {err_p}')}")
-                        self.wfile.write(b"0\r\n\r\n")
-                        return
-                if mgr.state is not VmState.OFF or paths.session_file.exists():
-                    mgr.pop_last_stopped()
-                    mgr.request_stop("restart")
-                    still = mgr.wait_off(lambda n: say(f"wait {n} stopping current G4 for restart"), every=1)
-                    if still:
-                        say("FAILED could not stop running G4 session before restart")
-                        self.wfile.write(b"0\r\n\r\n")
-                        return
-                try:
-                    with mgr.config_lock:
-                        fresh_cfg = load_config(paths, apply_env=True)
-                        mgr.reload_config(fresh_cfg)
-                        self._sync_lock_and_opencode()
-                        mgr.sync_config_rev()
-                except (OSError, ConfigError) as e:
-                    say(f"FAILED config reload error: {e}")
-                    self.wfile.write(b"0\r\n\r\n")
-                    return
-                path = "/_control/up"
-
-            if path == "/_control/up":
-                try:
-                    overrides = BootOverrides.from_dict(opts)
-                except ConfigError as e:
-                    say(f"FAILED {e}")
-                    self.wfile.write(b"0\r\n\r\n")
-                    return
-                if_off = bool(opts.get("if_off")) and not held_restart
-                with mgr.cond:
-                    joined = mgr.state is VmState.STARTING
-                    t0, sent = (mgr.begun if joined else time.time()), [0 if joined else len(mgr.steps)]
-
-                def emit_steps() -> None:
-                    done = mgr.steps
-                    sent[0] = 0 if sent[0] > len(done) else sent[0]
-                    for _, at, label in done[sent[0]:]:
-                        if label:
-                            say(f"step {max(0, int(at - t0))} {label}")
-                    sent[0] = len(done)
-
-                def tick(n: int) -> None:
-                    emit_steps()
-                    say(f"wait {n} {mgr.activity()}")
-
-                err = mgr.acquire(
-                    tick,
-                    every=1,
-                    explicit=True,
-                    overrides=overrides,
-                    if_off=if_off,
-                    from_restart=held_restart,
-                )
-                if err and (err == "ALREADY_RESTARTING" or err.startswith("ALREADY_ACTIVE ")):
-                    say(err)
-                    self.wfile.write(b"0\r\n\r\n")
-                    return
-                if not err:
-                    mgr.leave(served=0)
-                    emit_steps()
-                    self._sync_lock_and_opencode()
-                say(f"FAILED {mgr.redact_text(err)}" if err else f"READY {int(time.time() - t0)}")
-                self.wfile.write(b"0\r\n\r\n")
-                return
-
-            mgr.pop_last_stopped()
-            mgr.request_stop("down")
-            still = mgr.wait_off(lambda n: say(f"wait {n} stopping the GPU"), every=1)
-            cu, ran = mgr.pop_last_stopped()
-            say("STILL" if still else f"STOPPED {cu} {ran}")
-            self.wfile.write(b"0\r\n\r\n")
-            if opts.get("exit"):
-                self.close_connection = True
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
-        except OSError:
-            self.close_connection = True
-        finally:
-            if held_restart:
-                mgr.end_restart()
 
 
 def _interrupt(signum: int, frame: Any) -> None:
