@@ -1,13 +1,10 @@
-// In-place rank-1/rank-2 directional ablation (W' = W - s * Q * (Q^T * W)) on GGUF/Basalt tensors.
+// Standalone in-place rank-1/rank-2 directional ablation (W' = W - s * Q * (Q^T * W)) on Basalt tensors.
 // Uses original block scales + unbiased stochastic rounding for Q6_K, Q5_K, and Q8_0 so small low-rank edits
-// are not erased by round-to-nearest quantization while preserving Unsloth's imatrix-calibrated block scales.
+// are not erased by round-to-nearest quantization while preserving imatrix-calibrated block scales.
 // Supports native BF16 (round-to-nearest-even) and Basalt block_mxfp8 (dynamic UE8M0 sub-block scale +
-// unbiased stochastic rounding on the OCP FP8 E4M3 grid) for Mistral 5 Flash.
+// unbiased stochastic rounding on the OCP FP8 E4M3 grid) for DeepSeek-V4.1-Flash and Mistral 5 Flash.
 // Usage: abliterate Q_BIN PLAN_TXT
 #define _FILE_OFFSET_BITS 64
-#ifndef ABLITERATE_STANDALONE
-#include "ggml.h"
-#endif
 
 #include <math.h>
 #include <stdint.h>
@@ -19,7 +16,6 @@
 #include <omp.h>
 #endif
 
-#ifdef ABLITERATE_STANDALONE
 enum ggml_type {
     GGML_TYPE_F32   = 0,
     GGML_TYPE_Q8_0  = 8,
@@ -53,12 +49,13 @@ static inline float ggml_fp16_to_fp32(uint16_t h) {
     return out;
 }
 
-static inline int ggml_quantize_requires_imatrix(enum ggml_type type) {
-    return !(type == GGML_TYPE_F32 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K ||
-             type == GGML_TYPE_Q6_K || type == GGML_TYPE_BF16 || type == GGML_TYPE_MXFP8);
+static inline int is_supported_type(enum ggml_type type) {
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K ||
+           type == GGML_TYPE_Q6_K || type == GGML_TYPE_BF16 || type == GGML_TYPE_MXFP8;
 }
 
 static inline size_t ggml_row_size(enum ggml_type type, int64_t ne0) {
+    if (ne0 <= 0) return 0;
     switch (type) {
         case GGML_TYPE_F32:   return (size_t) ne0 * sizeof(float);
         case GGML_TYPE_Q8_0:  return (ne0 % 32 == 0)  ? (size_t) (ne0 / 32)  * 34  : 0;
@@ -81,7 +78,6 @@ static inline const char * ggml_type_name(enum ggml_type type) {
         default: return "unknown";
     }
 }
-#endif
 
 static inline float bf16_to_fp32(uint16_t h) {
     uint32_t bits = ((uint32_t) h) << 16;
@@ -164,7 +160,6 @@ static inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t * d, uint8
     }
 }
 
-#ifdef ABLITERATE_STANDALONE
 static void dequant_row_q8_0(const uint8_t * src, float * dst, int64_t ne0) {
     const int64_t nb = ne0 / 32;
     for (int64_t i = 0; i < nb; i++) {
@@ -247,7 +242,6 @@ static void dequant_row_mxfp8(const uint8_t * src, float * dst, int64_t ne0) {
         }
     }
 }
-#endif
 
 static void requant_row_bf16_rne(const float * src, uint8_t * dst, int64_t ne0) {
     for (int64_t j = 0; j < ne0; j++) {
@@ -403,12 +397,15 @@ static void requant_row_q6_K_stoch(const float * src, uint8_t * dst, int64_t ne0
     }
 }
 
-static void dequant_matrix(enum ggml_type type, const uint8_t * raw, float * W, int64_t ne0, int64_t ne1, size_t row_bytes) {
+static int dequant_matrix(enum ggml_type type, const uint8_t * raw, float * W, int64_t ne0, int64_t ne1, size_t row_bytes) {
     if (type == GGML_TYPE_F32) {
         memcpy(W, raw, (size_t) ne1 * row_bytes);
-        return;
+        return 0;
     }
-#ifdef ABLITERATE_STANDALONE
+    if (!is_supported_type(type)) {
+        fprintf(stderr, "abliterate: unsupported type %d\n", (int) type);
+        return -1;
+    }
     #pragma omp parallel for schedule(static)
     for (int64_t r = 0; r < ne1; r++) {
         const uint8_t * src = raw + (size_t) r * row_bytes;
@@ -418,34 +415,30 @@ static void dequant_matrix(enum ggml_type type, const uint8_t * raw, float * W, 
         else if (type == GGML_TYPE_Q6_K) dequant_row_q6_K(src, dst, ne0);
         else if (type == GGML_TYPE_BF16) dequant_row_bf16(src, dst, ne0);
         else if (type == GGML_TYPE_MXFP8) dequant_row_mxfp8(src, dst, ne0);
-        else { fprintf(stderr, "abliterate: unsupported standalone type %d\n", (int) type); exit(1); }
     }
-#else
-    const struct ggml_type_traits * tr = ggml_get_type_traits(type);
-    if (!tr || !tr->to_float) {
-        fprintf(stderr, "abliterate: no to_float for ggml_type %d\n", (int) type);
-        exit(1);
-    }
-    #pragma omp parallel for schedule(static)
-    for (int64_t r = 0; r < ne1; r++) {
-        tr->to_float(raw + (size_t) r * row_bytes, W + (size_t) r * (size_t) ne0, ne0);
-    }
-#endif
+    return 0;
 }
 
-static double project_qt_w(const double * q0, const double * q1, int has_q1, const float * W, int64_t ne0, int64_t ne1, double * P0, double * P1) {
+static int project_qt_w(
+    const double * q0, const double * q1, int has_q1,
+    const float * W, int64_t ne0, int64_t ne1,
+    double * P0, double * P1, double * out_norm
+) {
     memset(P0, 0, (size_t) ne0 * sizeof(double));
     memset(P1, 0, (size_t) ne0 * sizeof(double));
+    int omp_oom = 0;
     #pragma omp parallel
     {
         double * l0 = (double *) calloc((size_t) ne0, sizeof(double));
         double * l1 = has_q1 ? (double *) calloc((size_t) ne0, sizeof(double)) : NULL;
-        if (!l0 || (has_q1 && !l1)) {
-            fprintf(stderr, "abliterate: out of memory\n");
-            exit(1);
+        int ok = (l0 != NULL && (!has_q1 || l1 != NULL));
+        if (!ok) {
+            #pragma omp atomic write
+            omp_oom = 1;
         }
         #pragma omp for schedule(static)
         for (int64_t r = 0; r < ne1; r++) {
+            if (!ok) continue;
             const double a0 = q0[r];
             const float * row = W + (size_t) r * (size_t) ne0;
             if (has_q1) {
@@ -461,21 +454,27 @@ static double project_qt_w(const double * q0, const double * q1, int has_q1, con
                 }
             }
         }
-        #pragma omp critical
-        {
-            if (has_q1) {
-                for (int64_t c = 0; c < ne0; c++) {
-                    P0[c] += l0[c];
-                    P1[c] += l1[c];
-                }
-            } else {
-                for (int64_t c = 0; c < ne0; c++) {
-                    P0[c] += l0[c];
+        if (ok) {
+            #pragma omp critical
+            {
+                if (has_q1) {
+                    for (int64_t c = 0; c < ne0; c++) {
+                        P0[c] += l0[c];
+                        P1[c] += l1[c];
+                    }
+                } else {
+                    for (int64_t c = 0; c < ne0; c++) {
+                        P0[c] += l0[c];
+                    }
                 }
             }
         }
         free(l0);
         free(l1);
+    }
+    if (omp_oom) {
+        fprintf(stderr, "abliterate: out of memory in OpenMP projection\n");
+        return -1;
     }
     double norm2 = 0.0;
     if (has_q1) {
@@ -487,7 +486,8 @@ static double project_qt_w(const double * q0, const double * q1, int has_q1, con
             norm2 += P0[c] * P0[c];
         }
     }
-    return sqrt(norm2);
+    *out_norm = sqrt(norm2);
+    return 0;
 }
 
 int main(int argc, char ** argv) {
@@ -514,6 +514,8 @@ int main(int argc, char ** argv) {
     if (!q0 || !q1 || fread(q0, sizeof(double), (size_t) dim, fq) != (size_t) dim ||
         fread(q1, sizeof(double), (size_t) dim, fq) != (size_t) dim) {
         fprintf(stderr, "abliterate: failed to read Q vectors\n");
+        free(q0);
+        free(q1);
         fclose(fq);
         return 1;
     }
@@ -530,6 +532,8 @@ int main(int argc, char ** argv) {
     FILE * fp = fopen(argv[2], "r");
     if (!fp) {
         perror(argv[2]);
+        free(q0);
+        free(q1);
         return 1;
     }
 
@@ -537,6 +541,11 @@ int main(int argc, char ** argv) {
     int count = 0;
     size_t total_bytes = 0;
     double max_err = 0.0;
+    int rc = 0;
+
+    // Reuse FILE* across consecutive tensors residing in the same target file (avoids 64-80 open/close cycles).
+    FILE * fs = NULL;
+    char open_path[2048] = {0};
 
     while (fgets(line, sizeof(line), fp)) {
         if (line[0] == '\0' || line[0] == '\n' || line[0] == '#') {
@@ -549,22 +558,48 @@ int main(int argc, char ** argv) {
         if (sscanf(line, "%2047[^\t]\t%255[^\t]\t%d\t%lld\t%lld\t%lld\t%lld\t%lf",
                    path, name, &gtype, &ne0, &ne1, &off, &nbytes, &scale) != 8) {
             fprintf(stderr, "abliterate: malformed plan line: %s", line);
-            return 1;
+            rc = 1;
+            break;
         }
-        if (ne1 != dim) {
-            fprintf(stderr, "abliterate: %s ne1=%lld != Q dim=%lld\n", name, ne1, (long long) dim);
-            return 1;
+        if (ne0 <= 0 || ne0 > 1048576 || ne1 != dim || off < 0 || nbytes <= 0 || !isfinite(scale)) {
+            fprintf(stderr, "abliterate: invalid tensor bounds for %s (ne0=%lld ne1=%lld dim=%lld off=%lld nbytes=%lld scale=%g)\n",
+                    name, ne0, ne1, (long long) dim, off, nbytes, scale);
+            rc = 1;
+            break;
         }
         enum ggml_type type = (enum ggml_type) gtype;
-        if (ggml_quantize_requires_imatrix(type)) {
-            fprintf(stderr, "abliterate: %s uses type %d which requires an imatrix\n", name, gtype);
-            return 1;
+        if (!is_supported_type(type)) {
+            fprintf(stderr, "abliterate: %s uses unsupported type %d\n", name, gtype);
+            rc = 1;
+            break;
         }
         size_t row_bytes = ggml_row_size(type, ne0);
         if (row_bytes == 0 || (size_t) ne1 * row_bytes != (size_t) nbytes) {
             fprintf(stderr, "abliterate: %s size mismatch: ne1*row_bytes=%zu != nbytes=%lld\n",
                     name, (size_t) ne1 * row_bytes, nbytes);
-            return 1;
+            rc = 1;
+            break;
+        }
+
+        if (!fs || strcmp(open_path, path) != 0) {
+            if (fs) {
+                if (fflush(fs) != 0) {
+                    fprintf(stderr, "abliterate: flush failed for %s\n", open_path);
+                    fclose(fs);
+                    fs = NULL;
+                    rc = 1;
+                    break;
+                }
+                fclose(fs);
+                fs = NULL;
+            }
+            fs = fopen(path, "r+b");
+            if (!fs) {
+                perror(path);
+                rc = 1;
+                break;
+            }
+            snprintf(open_path, sizeof(open_path), "%s", path);
         }
 
         uint8_t * raw_in  = (uint8_t *) malloc((size_t) nbytes);
@@ -574,22 +609,25 @@ int main(int argc, char ** argv) {
         double  * P1      = (double  *) malloc((size_t) ne0 * sizeof(double));
         if (!raw_in || !raw_out || !W || !P0 || !P1) {
             fprintf(stderr, "abliterate: out of memory for %s\n", name);
-            return 1;
+            free(raw_in); free(raw_out); free(W); free(P0); free(P1);
+            rc = 1;
+            break;
         }
 
-        FILE * fs = fopen(path, "r+b");
-        if (!fs) {
-            perror(path);
-            return 1;
-        }
         if (fseeko(fs, (off_t) off, SEEK_SET) != 0 || fread(raw_in, 1, (size_t) nbytes, fs) != (size_t) nbytes) {
             fprintf(stderr, "abliterate: read failed for %s at %lld\n", name, off);
-            fclose(fs);
-            return 1;
+            free(raw_in); free(raw_out); free(W); free(P0); free(P1);
+            rc = 1;
+            break;
         }
 
-        dequant_matrix(type, raw_in, W, ne0, ne1, row_bytes);
-        const double norm_before = project_qt_w(q0, q1, has_q1, W, ne0, ne1, P0, P1);
+        double norm_before = 0.0;
+        if (dequant_matrix(type, raw_in, W, ne0, ne1, row_bytes) != 0 ||
+            project_qt_w(q0, q1, has_q1, W, ne0, ne1, P0, P1, &norm_before) != 0) {
+            free(raw_in); free(raw_out); free(W); free(P0); free(P1);
+            rc = 1;
+            break;
+        }
 
         #pragma omp parallel for schedule(static)
         for (int64_t r = 0; r < ne1; r++) {
@@ -638,40 +676,24 @@ int main(int argc, char ** argv) {
                 uint8_t * row_out = raw_out + (size_t) r * row_bytes;
                 requant_row_mxfp8_stoch(row_w, row_out, ne0, &rng);
             }
-        } else if (type == GGML_TYPE_F32) {
-            memcpy(raw_out, W, (size_t) nbytes);
         } else {
-#ifdef ABLITERATE_STANDALONE
-            fprintf(stderr, "abliterate: unsupported standalone type %d on %s\n", (int) type, name);
-            fclose(fs);
-            return 1;
-#else
-            ggml_quantize_init(type);
-            int qerr = 0;
-            #pragma omp parallel for schedule(static) reduction(|:qerr)
-            for (int64_t r = 0; r < ne1; r++) {
-                size_t got = ggml_quantize_chunk(type, W, raw_out, r * ne0, 1, ne0, NULL);
-                if (got != row_bytes) {
-                    qerr = 1;
-                }
-            }
-            if (qerr) {
-                fprintf(stderr, "abliterate: ggml_quantize_chunk failed on %s\n", name);
-                fclose(fs);
-                return 1;
-            }
-#endif
+            memcpy(raw_out, W, (size_t) nbytes);
         }
 
-        if (fseeko(fs, (off_t) off, SEEK_SET) != 0 || fwrite(raw_out, 1, (size_t) nbytes, fs) != (size_t) nbytes || fflush(fs) != 0) {
+        if (fseeko(fs, (off_t) off, SEEK_SET) != 0 || fwrite(raw_out, 1, (size_t) nbytes, fs) != (size_t) nbytes) {
             fprintf(stderr, "abliterate: write failed for %s at %lld\n", name, off);
-            fclose(fs);
-            return 1;
+            free(raw_in); free(raw_out); free(W); free(P0); free(P1);
+            rc = 1;
+            break;
         }
-        fclose(fs);
 
-        dequant_matrix(type, raw_out, W, ne0, ne1, row_bytes);
-        const double norm_after = project_qt_w(q0, q1, has_q1, W, ne0, ne1, P0, P1);
+        double norm_after = 0.0;
+        if (dequant_matrix(type, raw_out, W, ne0, ne1, row_bytes) != 0 ||
+            project_qt_w(q0, q1, has_q1, W, ne0, ne1, P0, P1, &norm_after) != 0) {
+            free(raw_in); free(raw_out); free(W); free(P0); free(P1);
+            rc = 1;
+            break;
+        }
         const double target = fabs(1.0 - scale);
         const double actual = norm_before > 0.0 ? norm_after / norm_before : 0.0;
         const double err = fabs(actual - target);
@@ -691,12 +713,17 @@ int main(int argc, char ** argv) {
         total_bytes += (size_t) nbytes;
     }
 
+    if (fs) {
+        if (rc == 0 && fflush(fs) != 0) {
+            fprintf(stderr, "abliterate: final flush failed for %s\n", open_path);
+            rc = 1;
+        }
+        fclose(fs);
+    }
     fclose(fp);
-#ifndef ABLITERATE_STANDALONE
-    ggml_quantize_free();
-#endif
     free(q0);
     free(q1);
+    if (rc != 0) return rc;
     printf("abliterate done: %d tensors, %zu bytes, max_ratio_err=%.4f\n", count, total_bytes, max_err);
     return count > 0 ? 0 : 1;
 }

@@ -149,6 +149,7 @@ jobs:
           mkdir -p /tmp/dist/bin
           cp /tmp/basalt/bin/basalt /tmp/dist/bin/basalt
           gcc -O3 -Wall -Wextra -Werror -fopenmp -DABLITERATE_STANDALONE basalt_colab/vm/abliterate.c -lm -o /tmp/dist/abliterate
+          sha256sum basalt_colab/vm/abliterate.c | awk '{print $1}' > /tmp/dist/abliterate.c.sha256
           strip /tmp/dist/bin/basalt /tmp/dist/abliterate || true
 
       - name: Artifact smoke gate (verify symbols, CLI & abliterate)
@@ -158,15 +159,14 @@ jobs:
           AB=/tmp/dist/abliterate
           test -x "$BIN"
           test -x "$AB"
+          test -s /tmp/dist/abliterate.c.sha256
 
           # Verify Basalt binary embeds all required Colab G4 patch symbols
           for sym in \
-            BASALT_ENGRAM_TAIL_FILE \
             BASALT_ENGRAM_MMAP \
             BASALT_ENGRAM_CACHE_MIB \
             BASALT_ENGRAM_LAZY_OPEN \
-            BASALT_ENGRAM_INFLIGHT \
-            BASALT_WAVE_FETCH_CMD; do
+            BASALT_ENGRAM_INFLIGHT; do
             grep -a -q "$sym" "$BIN" || { echo "MISSING patch symbol: $sym" >&2; exit 1; }
           done
 
@@ -246,7 +246,7 @@ jobs:
         id: pkg
         run: |
           NAME="basalt-${{ steps.meta.outputs.tag }}-sm120-linux-x64.tar.gz"
-          tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner -cf - -C /tmp/dist bin/basalt abliterate | gzip -n > "/tmp/$NAME"
+          tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner -cf - -C /tmp/dist bin/basalt abliterate abliterate.c.sha256 | gzip -n > "/tmp/$NAME"
           SHA=$(sha256sum "/tmp/$NAME" | awk '{print $1}')
           echo "$SHA  $NAME" > "/tmp/$NAME.sha256"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"

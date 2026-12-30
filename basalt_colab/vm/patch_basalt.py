@@ -7,27 +7,22 @@ All patches except parallel cudaHostRegister are inert unless gated by their
 BASALT_* environment variables, so a single `-DBASALT_MODELS=deepseek41,mistral5`
 binary serves both DeepSeek-V4.1-Flash and Mistral 5 Flash cleanly.
 
-Note: Basalt v0.6.0 upstreamed O_DIRECT->EINVAL tmpfs fallback (#835) and alloc_ram
-MADV_HUGEPAGE (#834). Remaining patches enable zero-SSD-expert ~90s boot and
-multi-window lazy Engram on Colab G4:
+Patches:
   1. src/models/deepseek41/model.cpp (BASALT_COLAB_ENGRAM_ENV):
      BASALT_ENGRAM_FILE separate path at offset 0, BASALT_ENGRAM_CACHE_MIB (0..4096 MiB),
      and BASALT_ENGRAM_INFLIGHT (1..1024, default 256).
-  2. src/platform/direct_file_posix.cpp (BASALT_COLAB_ENGRAM_SPLIT):
-     Legacy split head+tail file support when BASALT_ENGRAM_TAIL_FILE is set.
-  3a. src/core/expert_tier.cpp (BASALT_COLAB_PUNCH_ON_READ):
+  2. src/core/expert_tier.cpp (BASALT_COLAB_PUNCH_ON_READ):
      Credits punchable tmpfs backbone blocks (st_blocks*512 minus 2 GiB) into HostMemory
      in read_usable() and fails fast if experts spill to file while BASALT_PUNCH_FILE is active.
-  3b. src/core/loader.cpp (BASALT_COLAB_PUNCH_ON_READ + BASALT_COLAB_WAVE_FETCH):
-     Two-wave barriered execution + inward-4K FALLOC_FL_PUNCH_HOLE on BASALT_PUNCH_FILE.
-     When BASALT_WAVE_FETCH_CMD + BASALT_EXPERTS_RANGE are opted in (dormant by default),
-     clips spans strictly to [experts_lo, experts_hi) and streams Wave 2 RAM experts in
-     bounded ascending-offset micro-waves (fetch -> load -> punch, 0 bytes backbone on SSD).
+  3. src/core/loader.cpp (BASALT_COLAB_PUNCH_ON_READ):
+     Two-wave barriered execution (Wave 1 VRAM -> punch, Wave 2 RAM -> punch) with
+     inward-4K FALLOC_FL_PUNCH_HOLE on BASALT_PUNCH_FILE.
   4. serve/service_load.py (BASALT_COLAB_PUNCH_GUARD):
      Refuses unload and engine respawn once BASALT_PUNCH_FILE has punched tmpfs weights.
   5. src/ngram/ple_reader.cpp (BASALT_COLAB_ENGRAM_MMAP):
-     Zero-copy mmap(), BASALT_ENGRAM_LAZY_OPEN=1, multi-window BASALT_ENGRAM_LAYOUT
-     (ram + logical full-size sparse ssd), and unified RowCache::insert() cache_skip filter.
+     Zero-copy mmap() (skipping redundant DirectFile/io_uring when full-table mmap succeeds),
+     BASALT_ENGRAM_LAZY_OPEN=1, multi-window BASALT_ENGRAM_LAYOUT (ram + sparse ssd), and
+     unified RowCache::insert() cache_skip filter.
   6. src/core/ram_load.cpp (BASALT_COLAB_RAM_PARALLEL_PIN):
      4-thread parallel cudaHostRegister across layer spans when unlimited.
 
@@ -56,16 +51,13 @@ def patch_file(src_dir, rel, marker, edits):
                 f'omit --basalt-ref to use the pinned manifest or update patch_basalt.py.'
             )
         text = text.replace(old, new, 1)
-    open(path, 'w', encoding='utf-8').write(text)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(text)
     print(f'patched {rel} ({marker})')
 
 
-def main():
-    if len(sys.argv) != 2:
-        sys.exit('usage: python3 patch_basalt.py BASALT_SRC_DIR')
-    src = sys.argv[1]
-
-    # 1. Separate Engram file + configurable RowCache MiB (0..4096) & inflight depth (1..1024)
+def patch_deepseek41_model(src):
+    """Separate Engram file + configurable RowCache MiB (0..4096) & inflight depth (1..1024)."""
     patch_file(
         src,
         'src/models/deepseek41/model.cpp',
@@ -95,8 +87,7 @@ def main():
                 '''    if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
         const EngramInfo& e = pack_.engram;
-        // BASALT_COLAB_ENGRAM_ENV + BASALT_COLAB_ENGRAM_TAIL_CACHE:
-        // separate Engram path at offset 0, RowCache size in MiB (0..4096), and inflight depth (1..1024).
+        // BASALT_COLAB_ENGRAM_ENV: separate Engram path at offset 0, RowCache MiB (0..4096), inflight depth (1..1024).
         const char* engram_env = std::getenv("BASALT_ENGRAM_FILE");
         const std::string engram_path = (engram_env && *engram_env) ? std::string(engram_env) : e.path;
         const uint64_t engram_off = (engram_env && *engram_env) ? 0ull : e.file_offset;
@@ -138,102 +129,9 @@ def main():
         ],
     )
 
-    # 2. DirectFile legacy split Engram tail support (BASALT_COLAB_ENGRAM_SPLIT)
-    #    (O_DIRECT -> EINVAL tmpfs fallback is native in Basalt v0.6.0 via #835;
-    #     POSIX backend moved to src/platform/direct_file_posix.cpp in v0.12.0)
-    patch_file(
-        src,
-        'src/platform/direct_file_posix.cpp',
-        'BASALT_COLAB_ENGRAM_SPLIT',
-        [
-            (
-                '''struct DirectFile::Impl {
-    int fd = -1;
-    bool no_buffering = false;
-    bool writable = false;
-    std::atomic<uint64_t> size{0};''',
-                '''struct DirectFile::Impl {
-    int fd = -1;
-    int fd2 = -1; // BASALT_COLAB_ENGRAM_SPLIT: optional legacy tail file for split Engram
-    uint64_t split_bytes = 0;
-    bool no_buffering = false;
-    bool writable = false;
-    std::atomic<uint64_t> size{0};''',
-            ),
-            (
-                '''                const ssize_t got = pread(fd, dst + total, p.length - total, (off_t) (p.offset + total));''',
-                '''                const uint64_t cur_off = p.offset + total;
-                const bool in_tail = (fd2 >= 0 && cur_off >= split_bytes);
-                const ssize_t got = pread(in_tail ? fd2 : fd, dst + total, p.length - total,
-                                          (off_t) (in_tail ? cur_off - split_bytes : cur_off));''',
-            ),
-            (
-                '''    if (impl_->fd < 0) {
-        impl_->no_buffering = false;
-        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";
-        return false;
-    }
-    return finish_open(path, err, workers);''',
-                '''    if (impl_->fd < 0) {
-        impl_->no_buffering = false;
-        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";
-        return false;
-    }
-    const char* eng_head = std::getenv("BASALT_ENGRAM_FILE");
-    const char* eng_tail = std::getenv("BASALT_ENGRAM_TAIL_FILE");
-    if (eng_head && *eng_head && eng_tail && *eng_tail && path == eng_head) {
-        impl_->fd2 = ::open(eng_tail, O_RDONLY | O_DIRECT | O_CLOEXEC);
-        if (impl_->fd2 < 0 && errno == EINVAL) {
-            impl_->fd2 = ::open(eng_tail, O_RDONLY | O_CLOEXEC);
-        }
-        if (impl_->fd2 < 0) {
-            err = "DirectFile: cannot open split tail " + std::string(eng_tail);
-            close();
-            return false;
-        }
-    }
-    return finish_open(path, err, workers);''',
-            ),
-            (
-                '''    if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
-    impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
-#if defined(BASALT_HAS_IO_URING)
-    if (impl_->uring.init(512)) return true;
-#endif''',
-                '''    if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
-    uint64_t total_sz = (uint64_t) st.st_size;
-    if (impl_->fd2 >= 0) {
-        struct stat st2{};
-        if (fstat(impl_->fd2, &st2) != 0) { err = "DirectFile: cannot size split tail"; close(); return false; }
-        if (total_sz % alignment() != 0) { err = "DirectFile: split head size must be page-aligned"; close(); return false; }
-        impl_->split_bytes = total_sz;
-        total_sz += (uint64_t) st2.st_size;
-    }
-    impl_->size.store(total_sz, std::memory_order_release);
-#if defined(BASALT_HAS_IO_URING)
-    if (impl_->fd2 < 0 && impl_->uring.init(512)) return true;
-#endif''',
-            ),
-            (
-                '''    if (impl_->fd >= 0) ::close(impl_->fd);
-    impl_->fd = -1;
-    impl_->no_buffering = false;
-    impl_->writable = false;
-    impl_->size.store(0, std::memory_order_release);''',
-                '''    if (impl_->fd >= 0) ::close(impl_->fd);
-    if (impl_->fd2 >= 0) ::close(impl_->fd2);
-    impl_->fd = -1;
-    impl_->fd2 = -1;
-    impl_->split_bytes = 0;
-    impl_->no_buffering = false;
-    impl_->writable = false;
-    impl_->size.store(0, std::memory_order_release);''',
-            ),
-        ],
-    )
 
-    # 3a. ExpertTier: credit punchable tmpfs backbone bytes into HostMemory when BASALT_PUNCH_FILE is active,
-    #     and fail fast if any experts spill to file while BASALT_PUNCH_FILE is active (would read punched zeros).
+def patch_expert_tier(src):
+    """Credit punchable tmpfs backbone blocks into HostMemory and fail fast if experts spill to file."""
     patch_file(
         src,
         'src/core/expert_tier.cpp',
@@ -295,8 +193,9 @@ def main():
         ],
     )
 
-    # 3b. Loader: two-wave barriered execution + inward-4K fallocate(PUNCH_HOLE) + Stage 1 Micro-Wave
-    #     (BASALT_COLAB_PUNCH_ON_READ + BASALT_COLAB_WAVE_FETCH; wave hook dormant unless BASALT_WAVE_FETCH_CMD is set)
+
+def patch_loader(src):
+    """Two-wave barriered execution + inward-4K fallocate(PUNCH_HOLE) on BASALT_PUNCH_FILE."""
     patch_file(
         src,
         'src/core/loader.cpp',
@@ -304,22 +203,16 @@ def main():
         [
             (
                 '#include <cstring>',
-                '#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#include <fstream>\n#ifdef __linux__\n#include <fcntl.h>\n#include <sys/stat.h>\n#include <sys/wait.h>\n#include <unistd.h>\n#endif',
+                '#include <cstdio>\n#include <cstdlib>\n#include <cstring>\n#ifdef __linux__\n#include <fcntl.h>\n#include <sys/stat.h>\n#include <unistd.h>\n#endif',
             ),
             (
                 '''    const size_t device_tasks = rounds[0].size();
     rounds[0].insert(rounds[0].end(), host_reads.begin(), host_reads.end());
     const int n_workers = (int) std::min<size_t>((size_t) m.threads, std::max(rounds[0].size(), rounds[1].size()));''',
-                '''    // BASALT_COLAB_PUNCH_ON_READ + BASALT_COLAB_WAVE_FETCH:
-    // When punching a tmpfs model file on read, run Wave 1 (VRAM) -> punch, then Wave 2 (RAM) -> punch.
-    // When BASALT_WAVE_FETCH_CMD + BASALT_EXPERTS_RANGE are also set (Stage 1 micro-wave, opt-in), stream ONLY
-    // [experts_lo, experts_hi) on demand (never touching pre-fetched dense), sorting Wave 2 by ascending
-    // file offset and executing in bounded micro-waves (0 bytes backbone on SSD).
+                '''    // BASALT_COLAB_PUNCH_ON_READ: when punching a tmpfs model file on read, run
+    // Wave 1 (VRAM) -> punch, then Wave 2 (RAM) -> punch.
     int punch_fd = -1;
     std::vector<bool> file_is_punch(handles.size(), false);
-    std::string wave_fetch_cmd;
-    uint64_t experts_lo = 0, experts_hi = 0;
-    uint64_t wave_chunk_bytes = 12ull << 30;
 #ifdef __linux__
     if (const char* pf = std::getenv("BASALT_PUNCH_FILE"); pf && *pf) {
         struct stat target_st{};
@@ -337,25 +230,6 @@ def main():
             if (any_match) {
                 punch_fd = ::open(pf, O_RDWR | O_CLOEXEC);
                 if (punch_fd >= 0) early_ram = 0;
-            }
-        }
-    }
-    if (punch_fd >= 0) {
-        const char* wf = std::getenv("BASALT_WAVE_FETCH_CMD");
-        const char* er = std::getenv("BASALT_EXPERTS_RANGE");
-        if (wf && *wf && er && *er) {
-            unsigned long long elo = 0, ehi = 0;
-            if (std::sscanf(er, "%llu:%llu", &elo, &ehi) == 2 && ehi > elo) {
-                wave_fetch_cmd = wf;
-                experts_lo = (uint64_t) elo;
-                experts_hi = (uint64_t) ehi;
-            }
-        }
-        if (const char* cg = std::getenv("BASALT_WAVE_CHUNK_GIB"); cg && *cg) {
-            char* endp = nullptr;
-            const long long v = std::strtoll(cg, &endp, 10);
-            if (endp != cg && v >= 4) {
-                wave_chunk_bytes = (uint64_t) std::min<long long>(v, 64ll) << 30;
             }
         }
     }
@@ -413,95 +287,23 @@ def main():
     };
 #ifdef __linux__
     using Span = std::pair<uint64_t, uint64_t>;
-    auto merge_spans = [](std::vector<Span>& sp) {
-        if (sp.empty()) return;
-        std::sort(sp.begin(), sp.end());
-        size_t w = 0;
-        for (size_t i = 1; i < sp.size(); ++i) {
-            if (sp[i].first <= sp[w].second) sp[w].second = std::max(sp[w].second, sp[i].second);
-            else sp[++w] = sp[i];
-        }
-        sp.resize(w + 1);
-    };
-    auto collect_spans = [&](const std::vector<Task>& wave, size_t from = 0, size_t to = SIZE_MAX) {
+    auto collect_spans = [&](const std::vector<Task>& wave) {
         std::vector<Span> sp;
-        const size_t end = std::min(to, wave.size());
-        for (size_t i = from; i < end; ++i) {
-            const Task& t = wave[i];
+        for (const Task& t : wave) {
             const LoadItem& it = items[t.item];
             if (it.from == nullptr && it.file >= 0 && file_is_punch[(size_t) it.file] && t.len > 0)
                 sp.emplace_back(it.off + t.off, it.off + t.off + t.len);
         }
-        merge_spans(sp);
+        if (!sp.empty()) {
+            std::sort(sp.begin(), sp.end());
+            size_t w = 0;
+            for (size_t i = 1; i < sp.size(); ++i) {
+                if (sp[i].first <= sp[w].second) sp[w].second = std::max(sp[w].second, sp[i].second);
+                else sp[++w] = sp[i];
+            }
+            sp.resize(w + 1);
+        }
         return sp;
-    };
-    auto clip_spans = [&](const std::vector<Span>& sp, uint64_t lo, uint64_t hi) {
-        std::vector<Span> out;
-        for (auto [a, b] : sp) {
-            const uint64_t ca = std::max(a, lo);
-            const uint64_t cb = std::min(b, hi);
-            if (cb > ca) out.emplace_back(ca, cb);
-        }
-        merge_spans(out);
-        return out;
-    };
-    auto invoke_wave_fetch = [&](const std::vector<Span>& sp, const std::string& tag) {
-        if (wave_fetch_cmd.empty() || sp.empty() || failed.load()) return;
-        const std::string jpath = "/tmp/basalt_wave_" + std::to_string((long long) ::getpid()) + "_" + tag + ".json";
-        {
-            std::ofstream out(jpath);
-            if (!out.is_open()) {
-                fail("BASALT_WAVE_FETCH_CMD: cannot write spans JSON " + jpath);
-                return;
-            }
-            out << "[";
-            for (size_t i = 0; i < sp.size(); ++i) {
-                if (i > 0) out << ",";
-                out << "[" << sp[i].first << "," << sp[i].second << "]";
-            }
-            out << "]\\n";
-        }
-        uint64_t total_b = 0;
-        for (auto [a, b] : sp) total_b += (b - a);
-        basalt::log::info("basalt loader", "wave fetch (%s): %.2f GiB across %zu span(s)",
-                          tag.c_str(), (double) total_b / 1073741824.0, sp.size());
-        const pid_t pid = ::fork();
-        if (pid < 0) {
-            (void) ::unlink(jpath.c_str());
-            fail("BASALT_WAVE_FETCH_CMD: fork failed");
-            return;
-        }
-        if (pid == 0) {
-            if (::access(wave_fetch_cmd.c_str(), X_OK) == 0) {
-                char* argv[] = {
-                    const_cast<char*>(wave_fetch_cmd.c_str()),
-                    const_cast<char*>(jpath.c_str()),
-                    const_cast<char*>(tag.c_str()),
-                    nullptr,
-                };
-                ::execv(wave_fetch_cmd.c_str(), argv);
-            } else {
-                char bash_bin[] = "/bin/bash";
-                char* argv[] = {
-                    bash_bin,
-                    const_cast<char*>(wave_fetch_cmd.c_str()),
-                    const_cast<char*>(jpath.c_str()),
-                    const_cast<char*>(tag.c_str()),
-                    nullptr,
-                };
-                ::execv(bash_bin, argv);
-            }
-            ::_exit(127);
-        }
-        int status = 0;
-        while (::waitpid(pid, &status, 0) < 0) {
-            if (errno != EINTR) { status = 1; break; }
-        }
-        (void) ::unlink(jpath.c_str());
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            fail("BASALT_WAVE_FETCH_CMD failed (" + tag + ", rc=" +
-                 std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")");
-        }
     };
     auto punch_spans = [&](const std::vector<Span>& sp, const std::vector<Span>& keep, const char* tag) {
         if (punch_fd < 0 || sp.empty()) return;
@@ -532,12 +334,6 @@ def main():
     };
 #endif
 
-#ifdef __linux__
-    if (punch_fd >= 0 && !wave_fetch_cmd.empty() && !failed.load()) {
-        const auto dev_fetch = clip_spans(collect_spans(rounds[0]), experts_lo, experts_hi);
-        invoke_wave_fetch(dev_fetch, "wave1");
-    }
-#endif
     run_wave(rounds[0]);
 #ifdef __linux__
     if (punch_fd >= 0 && !failed.load()) {
@@ -549,42 +345,8 @@ def main():
             basalt::log::info("basalt loader", "the cards' share is read (%.2f GiB in %.1f s); RAM next",
                               (double) device_bytes / 1073741824.0,
                               std::chrono::duration<double>(std::chrono::steady_clock::now() - run_t0).count());
-            if (!wave_fetch_cmd.empty()) {
-                // Sort RAM expert reads by ascending file byte offset so micro-waves coalesce HTTP ranges
-                // and keep punched byte intervals strictly monotonic.
-                std::stable_sort(punch_host_wave.begin(), punch_host_wave.end(), [&](const Task& a, const Task& b) {
-                    const uint64_t oa = items[a.item].off + a.off;
-                    const uint64_t ob = items[b.item].off + b.off;
-                    return oa < ob;
-                });
-                size_t pos = 0;
-                size_t wave_idx = 0;
-                while (pos < punch_host_wave.size() && !failed.load()) {
-                    size_t end = pos;
-                    uint64_t acc = 0;
-                    while (end < punch_host_wave.size()) {
-                        const uint64_t len = punch_host_wave[end].len;
-                        if (end > pos && acc + len > wave_chunk_bytes) break;
-                        acc += len;
-                        ++end;
-                    }
-                    std::vector<Task> sub_wave(punch_host_wave.begin() + (ptrdiff_t) pos,
-                                               punch_host_wave.begin() + (ptrdiff_t) end);
-                    const auto sub_sp = collect_spans(sub_wave);
-                    const auto sub_fetch = clip_spans(sub_sp, experts_lo, experts_hi);
-                    invoke_wave_fetch(sub_fetch, "wave2_" + std::to_string(wave_idx));
-                    run_wave(sub_wave);
-                    if (!failed.load()) {
-                        const auto future_sp = collect_spans(punch_host_wave, end);
-                        punch_spans(sub_sp, future_sp, "after-ram-wave");
-                    }
-                    pos = end;
-                    ++wave_idx;
-                }
-            } else {
-                run_wave(punch_host_wave);
-                if (!failed.load()) punch_spans(host_sp, {}, "after-ram");
-            }
+            run_wave(punch_host_wave);
+            if (!failed.load()) punch_spans(host_sp, {}, "after-ram");
         } else {
             const auto all_sp = collect_spans(rounds[0]);
             punch_spans(all_sp, {}, "after-reads");
@@ -604,7 +366,9 @@ def main():
         ],
     )
 
-    # 4. Serve guard: refuse unload and refuse engine respawn after BASALT_PUNCH_FILE punched the tmpfs pack
+
+def patch_service_load(src):
+    """Refuse unload and engine respawn once BASALT_PUNCH_FILE punched the tmpfs pack."""
     patch_file(
         src,
         'serve/service_load.py',
@@ -650,7 +414,9 @@ def main():
         ],
     )
 
-    # 5. PleReader RAM zero-copy mmap(), multi-window RAM+sparse-SSD layout, lazy open, and RowCache skip filter
+
+def patch_ple_reader(src):
+    """PleReader zero-copy mmap(), lazy open, multi-window RAM+SSD layout, and RowCache skip filter."""
     patch_file(
         src,
         'src/ngram/ple_reader.cpp',
@@ -689,7 +455,7 @@ def main():
         uint64_t len = 0;
     };
     DirectFile file;
-    const uint8_t* mmap_head = nullptr;   // BASALT_COLAB_ENGRAM_MMAP: legacy prefix tmpfs Engram head
+    const uint8_t* mmap_head = nullptr;   // BASALT_COLAB_ENGRAM_MMAP: full-table tmpfs mmap
     uint64_t mmap_head_bytes = 0;
     std::vector<RamWindow> ram_windows;   // multi-window RAM mmap regions [lo, hi)
     bool lazy_pending = false;            // BASALT_ENGRAM_LAZY_OPEN: defer file/mmap until first issue()
@@ -808,14 +574,8 @@ def main():
         if (layout_env && *layout_env) impl_->layout_path = layout_env;
         impl_->lazy_pending = true;
     } else {
-        if (!impl_->file.open(path, err, 0, platform::FileCache::BypassOnLinux, backing_fd)) return false;
-        const uint64_t fsize = impl_->file.size();
-        if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
-            err = "PleReader: the table extends past the end of " + path;
-            close();
-            return false;
-        }
 #ifdef __linux__
+        // Map full tmpfs table directly and skip redundant DirectFile + 512-entry io_uring init when covered.
         {
             const char* mm_env = std::getenv("BASALT_ENGRAM_MMAP");
             const bool want_mm = (table_offset == 0) &&
@@ -825,17 +585,29 @@ def main():
                 const int mfd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
                 struct stat mst{};
                 if (mfd >= 0 && ::fstat(mfd, &mst) == 0 && mst.st_size > 0) {
-                    void* mp = ::mmap(nullptr, (size_t) mst.st_size, PROT_READ, MAP_SHARED, mfd, 0);
-                    if (mp != MAP_FAILED) {
-                        impl_->mmap_head = (const uint8_t*) mp;
-                        impl_->mmap_head_bytes = (uint64_t) mst.st_size;
-                        (void) ::madvise(mp, (size_t) mst.st_size, MADV_RANDOM);
+                    const uint64_t fsize = (uint64_t) mst.st_size;
+                    if (n_rows <= fsize / (uint64_t) row_bytes) {
+                        void* mp = ::mmap(nullptr, (size_t) fsize, PROT_READ, MAP_SHARED, mfd, 0);
+                        if (mp != MAP_FAILED) {
+                            impl_->mmap_head = (const uint8_t*) mp;
+                            impl_->mmap_head_bytes = fsize;
+                            (void) ::madvise(mp, (size_t) fsize, MADV_RANDOM);
+                        }
                     }
                 }
                 if (mfd >= 0) ::close(mfd);
             }
         }
 #endif
+        if (impl_->mmap_head == nullptr) {
+            if (!impl_->file.open(path, err, 0, platform::FileCache::BypassOnLinux, backing_fd)) return false;
+            const uint64_t fsize = impl_->file.size();
+            if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
+                err = "PleReader: the table extends past the end of " + path;
+                close();
+                return false;
+            }
+        }
     }''',
             ),
             (
@@ -851,7 +623,7 @@ def main():
             ),
             (
                 '''bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(); }''',
-                '''bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open() || impl_->lazy_pending || !impl_->ram_windows.empty(); }''',
+                '''bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open() || impl_->lazy_pending || impl_->mmap_head != nullptr || !impl_->ram_windows.empty(); }''',
             ),
             (
                 '''    const uint32_t rb = m.row_bytes;
@@ -916,8 +688,9 @@ def main():
         ],
     )
 
-    # 6. Parallel cudaHostRegister across layer spans (BASALT_COLAB_RAM_PARALLEL_PIN)
-    #    (MADV_HUGEPAGE on alloc_ram is native in Basalt v0.6.0 via #834)
+
+def patch_ram_load(src):
+    """4-thread parallel cudaHostRegister across layer spans when unlimited."""
     patch_file(
         src,
         'src/core/ram_load.cpp',
@@ -977,6 +750,24 @@ def main():
             ),
         ],
     )
+
+
+PATCHES = (
+    patch_deepseek41_model,
+    patch_expert_tier,
+    patch_loader,
+    patch_service_load,
+    patch_ple_reader,
+    patch_ram_load,
+)
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit('usage: python3 patch_basalt.py BASALT_SRC_DIR')
+    src = sys.argv[1]
+    for fn in PATCHES:
+        fn(src)
 
 
 if __name__ == '__main__':

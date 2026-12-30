@@ -871,6 +871,9 @@ class ConfigAndUnitTests(unittest.TestCase):
         if wf_path.is_file():
             wf_txt = wf_path.read_text(encoding="utf-8")
             self.assertIn('";".join(', wf_txt)
+            self.assertIn("abliterate.c.sha256", wf_txt)
+            self.assertNotIn("BASALT_ENGRAM_TAIL_FILE", wf_txt)
+            self.assertNotIn("BASALT_WAVE_FETCH_CMD", wf_txt)
             for sym in required_syms:
                 self.assertIn(sym, wf_txt)
 
