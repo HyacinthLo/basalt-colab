@@ -97,7 +97,7 @@ USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash on Google Colab G
 usage: basalt-colab COMMAND [options]
   up [opts]                            start G4 (~1.5-2 min for DS4.1), print endpoints & live status
      -d, --detach, --no-watch          return immediately after G4 is ready (skip watch view)
-     --model M                         deepseek41 (default) | mistral5-flash (experimental, zero-patch PR #4503)
+     --model M                         deepseek41 (default) | mistral5-flash (experimental, zero-patch fork/mistral5-flash)
      --quant Q                         ud-iq1_m (default) | ud-iq2_xxs | 1017-ud-iq1_m | mxfp4 (mistral5-flash) | custom
      --pack-url URL                    override .basalt URL (required for custom)
      --profile P                       exact (default, lossless) | solo (1 slot, 400M res) | balanced (opt-in lossy)
@@ -1195,7 +1195,7 @@ def _ask_effort_type(raw: str) -> str:
 
 def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-d", "--detach", "--no-watch", dest="detach", action="store_true", help="return immediately after G4 is ready")
-    p.add_argument("--model", help="deepseek41 (default) | mistral5-flash (experimental, zero-patch PR #4503)")
+    p.add_argument("--model", help="deepseek41 (default) | mistral5-flash (experimental, zero-patch fork/mistral5-flash)")
     p.add_argument("--quant", help="ud-iq1_m (1214 default) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | mxfp4 | custom")
     p.add_argument("--pack-url", dest="pack_url", help="override .basalt URL (required for custom)")
     p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")

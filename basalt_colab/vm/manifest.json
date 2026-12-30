@@ -42,20 +42,20 @@
   "models": {
     "mistral5-flash": {
       "experimental": true,
-      "basalt_repo": "https://github.com/jesdga95/basalt.git",
-      "basalt_ref": "pull/4503/head",
-      "basalt_commit": "43556f0b15126a75cd69c96303dd13a91f09f3f6",
+      "basalt_repo": "https://github.com/HyacinthLo/basalt.git",
+      "basalt_ref": "fork/mistral5-flash",
+      "basalt_commit": "7c9e9c9585a38920315cea5dbb75a4dfceb5a6ad",
       "basalt_models": "mistral5",
       "zero_patch": true,
-      "prebuilt_url": "https://github.com/HyacinthLo/basalt-colab/releases/download/prebuilt-mistral5-43556f0b1/basalt-mistral5-43556f0b1-sm120-linux-x64.tar.gz",
-      "prebuilt_sha256": "8590945e3ba3e253b31866854748db3bd5ede288f6c177917aa383732fdd7e59",
+      "prebuilt_url": "",
+      "prebuilt_sha256": "",
       "pack_url": "https://huggingface.co/artifact882/Mistral-5-Flash-Basalt/resolve/main/Mistral-5-Flash-Preview-MXFP4.basalt",
       "model_alias": "Mistral-5-Flash-Preview-MXFP4",
       "default_quant": "mxfp4",
       "default_spec": 4,
       "size_gb": 228,
-      "estimated_speed_tok_s": 85.6,
-      "description": "Experimental · Mistral 5 Flash 422B MXFP4 (upstream PR #4503 @ 43556f0b15, zero-patch vfile staging, Dynamic Vision, 100% VRAM+RAM resident, ~83-90 tok/s conv/prose)"
+      "estimated_speed_tok_s": 118.4,
+      "description": "Experimental · Mistral 5 Flash 422B MXFP4 (HyacinthLo/basalt fork/mistral5-flash @ 7c9e9c958, zero-patch vfile staging, Dynamic Vision, 100% VRAM+RAM resident, ~115-122 tok/s conv/prose, ~520-532 tok/s struct, 7.4-7.9K tok/s prefill)"
     }
   },
   "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",
