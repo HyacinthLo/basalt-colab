@@ -43,9 +43,9 @@ pip install --no-deps --no-build-isolation -e .
 Start your G4 endpoint (first run automatically installs `google-colab-cli==0.8.1` and walks through Google OAuth):
 
 ```bash
-basalt-colab up                         # default DeepSeek-V4.1-Flash 1214 STQ-1.75 v2 (168s boot, 148–183 tok/s, 4.8K cold prefill)
-basalt-colab up --quant ud-iq1_m        # DeepSeek-V4.1-Flash 1214 UD-IQ1_M (fast 88s boot, 168–208 tok/s)
-basalt-colab up --model mistral5-flash  # Mistral 5 Flash 422B MXFP4 (Host RAM KV + abliterated, ~119 tok/s)
+basalt-colab up                         # default DeepSeek-V4.1-Flash 1214 STQ-1.75 v2 (~100s boot, 148–196 tok/s, 4.8K cold prefill)
+basalt-colab up --quant ud-iq1_m        # DeepSeek-V4.1-Flash 1214 UD-IQ1_M (fast ~88s boot, 168–208 tok/s)
+basalt-colab up --model mistral5-flash  # Mistral 5 Flash 422B MXFP4 (~2.9–3.6m boot, Host RAM KV + abliterated, ~119 tok/s)
 basalt-colab console                    # open http://127.0.0.1:18080/_console (0 CU)
 basalt-colab connect dsh                # print config for dsh | claude | codex | opencode | openai
 basalt-colab down                       # stop G4 immediately (0 CU)
@@ -59,17 +59,17 @@ Measured on a single Google Colab G4 (**RTX PRO 6000 Blackwell 96 GB**, 176.9 Gi
 
 | Metric | `deepseek41` · `stq-1.75` *(default · 1214 STQ)*<sup>1</sup> | `deepseek41` · `ud-iq1_m` *(1214 fast boot)*<sup>2</sup> | `mistral5-flash` · `mxfp4` *(422B)*<sup>3</sup> |
 | --- | --- | --- | --- |
-| Pack size / storage | 300 GB (`v3`) · `ram+ram` (streaming `Q6_K→Q5_K` `125.9 GiB`, 0 SSD) | 260 GB (`v3`) · `ram+ram` (0 SSD I/O) | 228 GB (`v2`) · `ld_preload` vfile (`21.2 GiB` cache + HTTPS Range experts) |
+| Pack size / storage | 300 GB (`v3`) · `ram+ram` (streaming `Q6_K→Q5_K` `125.9 GiB`, 0 SSD) | 260 GB (`v3`) · `ram+ram` (0 SSD I/O) | 228 GB (`v2`) · `ld_preload` dual-stream (`experts`+`gguf`) + `1.9 GiB` RAM overlay |
 | Abliteration (default) | **1214** rank-2 (`80/80` `MXFP8`, max err `0.0023`) | **1214** rank-2 (`80/80` `Q8_0/Q5_K/Q6_K`, KL `0.052`) | **Mistral 5** rank-1 (`64/64` `MXFP8/BF16`, refusals `99→5`, KL `0.015`) |
 | KV cache (default) | Elastic FP8 KV in VRAM (`0.24 GiB @ 262K`) | Elastic FP8 KV in VRAM (`0.97 GiB @ 1M`) | **Host RAM KV** (`--kv-resident host`, FP8/INT8 up to `1M`) |
-| Cold start (`prebuilt`) | **168s** (`4s` abliterate, `8.8s` load, `77.6s @ 2.08 GB/s` transcode) | **88s** (`9s` prebuilt, `2s` abliterate, `10.7s` load) | ~10–15 min (`21.2 GiB` cache + `206 GiB` Range load + `~3s` abliterate) |
-| Decode speed | **148–183 tok/s** (code/JSON **173–183**, zh **120–150**) | **191.9 tok/s** codegen · **208.2 tok/s** tool calls | **~117–119 tok/s** conv/prose · **~532 tok/s** structured (`spec 4`) |
+| Cold start (`prebuilt`) | **`100s`** (`pfetch_c` `w=64` @ **3.7–4.2 GB/s** + Wave-2 Engram overlap, `9.5s` load) | **`88s`** (`9s` prebuilt, `2s` abliterate, `10.7s` load) | **`172s` (2m 52s)** (`6s` stage, `3s` overlay abliterate, `145s` stream load; **5.35× faster** vs `920s` baseline) |
+| Decode speed | **148–196 tok/s** (code/JSON **173–183**, zh **120–150**) | **191.9 tok/s** codegen · **208.2 tok/s** tool calls | **~102–119 tok/s** conv/prose · **~532 tok/s** structured (`spec 4`) |
 | Prefill / Vision | **4,829 tok/s** cold / **5,521 tok/s** warm 13.2K prefill (`0 ms` Engram I/O) | **178.6 tok/s** dynamic vision (`520 ms` encode) | **7.4–7.9K tok/s** prefill · in-engine dynamic vision |
 | APIs & Concurrency | Full OpenAI & Anthropic APIs (auto `Q4_K` RAM fallback at `≥512K` / multi-slot) | `/v1/{chat,completions,responses,messages}`, `159 tok/s` 2-stream | Full OpenAI & Anthropic APIs, pooled `max_running = 2..64` |
 
-<sub><sup>1</sup> Live Colab G4 paired A/B verified on Basalt `v0.12.0` + `florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt` (`1.750bpw-v2`, `0.0735` KLD / `93.11%` Top-1): `168s` VM boot (`84.4 GiB` VRAM [252/384 experts] + `37.5 GiB` RAM experts + `125.89 GiB` `Q5_K` Engram, `4.25 GiB` free RAM post-boot / `3.75 GiB` post-bench, `0` swap, `0` SSD). Versus raw `Q6_K` `ram+hybrid`, streaming `Q6_K→Q5_K` (`cos=0.9993` / `28.4 dB`, `2,079 MB/s` network-bound) cut 13.2K cold prefill from `12.40s` (`25,815` SSD reads) to `2.74s` (`4,829 tok/s`, `0 ms` Engram I/O, **4.53× faster**), 3.4K cold prefill from `7.55s` to `1.61s` (**4.70× faster**), and lifted decode by `+6.6%` to `+37.6%` across all 11 workloads (mean `160.6 tok/s`, code/JSON `173–183 tok/s`).</sub><br>
+<sub><sup>1</sup> Live Colab G4 verified on Basalt `v0.12.0` + `florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt` (`1.750bpw-v2`, `0.0735` KLD / `93.11%` Top-1). With `pfetch_c` (`libcurl`, `w=64, chunk=64M`, in-process `Q6_K→Q5_K` transcode) and Wave-2 Engram overlap: **`100s` VM boot** (`11s` prebuilt, `41.3s @ 3,362 MB/s` avg / `3,714 MB/s` peak backbone, `5s` abliterate + meta, `9.5s` load placing `84.4 GiB` VRAM + `37.5 GiB` RAM, `43.1s @ 3,743 MB/s` avg / **`4,188 MB/s` peak** Engram starting during Wave 2 so only `39s` remains after `weights loaded`, `4.1 GiB` free RAM, `0` swap, `0` SSD). Versus raw `Q6_K` `ram+hybrid`, streaming `Q6_K→Q5_K` (`cos=0.9993` / `28.4 dB`) cut 13.2K cold prefill from `12.40s` (`25,815` SSD reads) to `2.74s` (`4,829 tok/s`, **4.53× faster**), 3.4K cold prefill from `7.55s` to `1.61s` (**4.70× faster**), and lifted decode by `+6.6%` to `+37.6%` (mean `160.6 tok/s`, short-run R1 peak `196.3 tok/s`).</sub><br>
 <sub><sup>2</sup> Live Colab G4 E2E verified (`16/16` pass) on `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (`88s` VM boot, `9s` prebuilt + `uv.lock`, `2s` 80/80 abliterate, `10.7s` load placing `80.6 GiB` VRAM + `51.3 GiB` RAM, `model.basalt` punched to `1.6 GiB`, `191.9 tok/s` sustained 512-tok codegen, `208.2 tok/s` parallel tool calling, `167.5 tok/s` Anthropic `/v1/messages`, `178.6 tok/s` dynamic vision).</sub><br>
-<sub><sup>3</sup> Mistral 5 Flash 422B MXFP4 throughput from `HyacinthLo/basalt` `fork/mistral5-flash` (`v0.12.0` base) on 96 GB Blackwell with `--kv-resident host`; abliteration metrics (`99→6` chat / `99→5` think refusals, KL `0.015`) from `mrfakename/NemoChonk-Flash-422B-A24B-Preview-abliterated`.</sub>
+<sub><sup>3</sup> Live Colab G4 verified on `artifact882/Mistral-5-Flash-Basalt` (`MXFP4`, `227.62 GiB`) with `BASALT_LOADER_STREAM_ORDER=1`, dual-region `basalt_vfile.c` sliding-window prefetcher (`64×64 MiB`, auto preemption/resume, idle `munmap`), and compact `1.90 GiB` RAM abliteration overlay (reclaimed post-load): VM cold boot dropped from **`920s` (15m 20s)** baseline (`77s` stage + `824.9s` load @ ~`260 MB/s`) to **`216s`** (R1, `experts` @ `3,234 MB/s` avg / `3,658 MB/s` peak) and **`172s` (2m 52s, 5.35× faster)** in R3 even during an `1,850 MB/s` HF CDN window (`6s` stage, `3s` abliterate, `145.1s` load with `gguf` resuming in `14.5s @ 1,804 MB/s`, `18–20 GiB` free RAM, `0` swap, `923 MiB` free VRAM, `102.2–118.0 tok/s`, `ttft=0.2s`, `pcie=0.0%`). Structured/prefill numbers from `HyacinthLo/basalt` `fork/mistral5-flash`; abliteration metrics (`99→6` chat / `99→5` think refusals, KL `0.015`) from `mrfakename/NemoChonk-Flash-422B-A24B-Preview-abliterated`.</sub>
 
 ---
 
