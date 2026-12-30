@@ -146,6 +146,7 @@ STEPS = (
     ("flash_stage", r"flash staged \(", "Mistral 5 Flash staged (vfile/NVMe)"),
     ("build", r"basalt built", "Basalt built / ready"),
     ("abliterate", r"abliteration (?:applied|already applied)", "abliteration baked into weights"),
+    ("engram_meta", r"engram meta patched ", "Engram meta prepared for full-RAM transcode"),
     ("wave1", r"wave fetch wave1 done", "Wave 1 VRAM experts streamed"),
     ("loaded", r"weights loaded", "model loaded onto GPU + RAM"),
     ("pinned", r"pin: ", "backbone storage punched & reclaimed"),

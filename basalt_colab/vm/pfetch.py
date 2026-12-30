@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import queue
+import shlex
 import ssl
 import subprocess
 import sys
@@ -98,8 +99,18 @@ def main() -> None:
     total = 0
     for i, j in enumerate(jobs):
         s0 = j.get("src_off", 0)
-        for s in range(s0, s0 + j["size"], chunk):
-            q.put((i, s, min(s + chunk, s0 + j["size"])))
+        tc = j.get("transcode")
+        if tc:
+            if a.keepalive:
+                sys.exit("pfetch.py: --keepalive cannot be combined with streaming transcode jobs")
+            srb = int(tc["src_row_bytes"])
+            if srb <= 0 or j["size"] % srb != 0:
+                sys.exit(f"pfetch.py: transcode job size {j['size']} is not divisible by src_row_bytes {srb}")
+            j_chunk = max(srb, (chunk // srb) * srb)
+        else:
+            j_chunk = chunk
+        for s in range(s0, s0 + j["size"], j_chunk):
+            q.put((i, s, min(s + j_chunk, s0 + j["size"])))
         total += j["size"]
     done, errors = [0], []
     ssl_ctx = ssl.create_default_context() if a.keepalive else None
@@ -132,14 +143,37 @@ def main() -> None:
                 while _mem_avail_mib() < a.min_avail_mib:
                     time.sleep(0.2)
             j = jobs[i]
-            off = j.get("dest_off", 0) + s - j.get("src_off", 0)
+            tc = j.get("transcode")
+            if tc:
+                srb = int(tc["src_row_bytes"])
+                drb = int(tc["dst_row_bytes"])
+                row_off = (s - j.get("src_off", 0)) // srb
+                nrows = (e - s) // srb
+                off = j.get("dest_off", 0) + row_off * drb
+            else:
+                nrows = 0
+                off = j.get("dest_off", 0) + s - j.get("src_off", 0)
             for attempt in range(8):
                 u = url_of(i)
-                h = " -H @'%s'" % j["hdr"] if j.get("hdr") else ""
-                cmd = (
-                    "set -o pipefail; curl -sf --connect-timeout 20 --speed-limit 1000000 --speed-time 30%s -r %d-%d '%s' | "
-                    "dd of='%s' bs=4M seek=%d oflag=seek_bytes conv=notrunc status=none iflag=fullblock"
-                ) % (h, s, e - 1, u, j["dest"], off)
+                h = f" -H @{shlex.quote(j['hdr'])}" if j.get("hdr") else ""
+                curl_part = (
+                    f"curl -sf --connect-timeout 20 --speed-limit 1000000 --speed-time 30{h}"
+                    f" -r {s}-{e - 1} {shlex.quote(u)}"
+                )
+                if tc:
+                    sink = (
+                        f"{shlex.quote(str(tc['bin']))}"
+                        f" --mode {shlex.quote(str(tc['mode']))}"
+                        f" --rows {nrows}"
+                        f" --out {shlex.quote(j['dest'])}"
+                        f" --offset {off}"
+                    )
+                else:
+                    sink = (
+                        f"dd of={shlex.quote(j['dest'])} bs=4M seek={off}"
+                        f" oflag=seek_bytes conv=notrunc status=none iflag=fullblock"
+                    )
+                cmd = f"set -o pipefail; {curl_part} | {sink}"
                 rc = subprocess.run(["bash", "-c", cmd]).returncode
                 if rc == 0:
                     with lk:

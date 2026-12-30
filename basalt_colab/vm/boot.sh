@@ -301,13 +301,16 @@ PLAN_WAVE_ARGS=()
 [ "$ENABLE_WAVE" = 1 ] && PLAN_WAVE_ARGS=(--enable-wave)
 PLAN_OUT=$(python3 $V/basalt_jobs.py --plan --quant "$MODEL_QUANT" --url "$MODEL_URL" \
   --ssd-dir "$SSD_DIR" --ram-total-gib "$RAM_GIB" --disk-free-gib "$DISK_FREE_GIB" --vram-gib "$VRAM_GIB" \
-  --ram-budget "$RAM_BUDGET" "${PLAN_WAVE_ARGS[@]}" 2> $R/plan_err.txt) || {
+  --ram-budget "$RAM_BUDGET" --ctx "$CTX" --max-running "$MAX_RUNNING" \
+  --engram-transcode "${BASALT_ENGRAM_TRANSCODE:-auto}" "${PLAN_WAVE_ARGS[@]}" 2> $R/plan_err.txt) || {
   st "storage plan FAILED ($(tr '\n' ' ' < $R/plan_err.txt))"
   exit 1
 }
 eval "$PLAN_OUT"
 ENG_SPLIT_DESC="${ENGRAM_GIB}GiB"
-if [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
+if [ -n "${ENGRAM_TRANSCODE_MODE:-}" ]; then
+  ENG_SPLIT_DESC="${ENGRAM_GIB}GiB->${ENGRAM_DST_GIB}GiB(${ENGRAM_DST_TYPE} RAM)"
+elif [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
   ENG_SPLIT_DESC="$(python3 -c "print(f'{int($ENGRAM_HEAD_BYTES)/1073741824:.1f}GiB-RAM+{int($ENGRAM_TAIL_BYTES)/1073741824:.1f}GiB-SSD(lazy)')")"
 fi
 st "storage plan mode=$STAGE_MODE bb=${BACKBONE_GIB}GiB eng=${ENG_SPLIT_DESC} ram_budget=${RAM_BUDGET}GiB parallel_tail=${PARALLEL_TAIL} ssd_dir=$SSD_DIR (vm ram=${RAM_GIB}GiB disk=${DISK_FREE_GIB}GiB vram=${VRAM_GIB}GiB)"
@@ -355,10 +358,14 @@ os.ftruncate(f, int('$ENGRAM_TOTAL_SIZE'))
 os.close(f)
 "
 else
+  TC_JOB_ARGS=()
+  if [ -n "${ENGRAM_TRANSCODE_MODE:-}" ]; then
+    TC_JOB_ARGS=(--engram-transcode-mode "$ENGRAM_TRANSCODE_MODE" --engram-transcode-bin "$D/engram_transcode")
+  fi
   python3 $V/basalt_jobs.py --quant "$MODEL_QUANT" --url "$MODEL_URL" \
     --backbone-dest "$MODEL_PATH" --backbone-jobs "$R/j_basalt_bb.json" \
     --engram-dest "$ENGRAM_PATH" --engram-jobs "$R/j_basalt_eng.json" \
-    --engram-size-out "$R/engram_size.txt" "${WAVE_JOB_ARGS[@]}" > $R/fetch.log 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
+    --engram-size-out "$R/engram_size.txt" "${WAVE_JOB_ARGS[@]}" "${TC_JOB_ARGS[@]}" > $R/fetch.log 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
   ENGRAM_HEAD_SIZE=$(cat $R/engram_size.txt)
   if [ -n "${ENGRAM_PATH:-}" ] && [ "${ENGRAM_HEAD_SIZE:-0}" -gt 0 ]; then
     # Pre-create 0-block sparse Engram file so PleReader::open sees exact logical size during /load
@@ -410,6 +417,14 @@ if [ "$UNCENSOR" = 1 ]; then
   python3 -I $V/abliterate_basalt.py "$MODEL_PATH" /content/patch/abliteration-edit.npz "$D/abliterate" \
     --scale "$UNCENSOR_SCALE" > $R/patch.log 2>&1 \
     && st "abliteration applied (scale=$UNCENSOR_SCALE)" || { [ -n "$PID_TAIL" ] && kill $PID_TAIL 2>/dev/null || true; st "abliteration FAILED ($(tail -1 $R/patch.log 2>/dev/null))"; exit 1; }
+fi
+
+if [ -n "${ENGRAM_TRANSCODE_MODE:-}" ]; then
+  python3 $V/basalt_jobs.py --patch-engram-meta "$MODEL_PATH" \
+    --engram-dst-type "$ENGRAM_DST_TYPE" \
+    --engram-dst-type-id "$ENGRAM_DST_TYPE_ID" \
+    --engram-dst-row-bytes "$ENGRAM_DST_ROW_BYTES" > $R/engram_meta.log 2>&1 \
+    && st "engram meta patched (${ENGRAM_DST_TYPE}, 100% RAM)" || { st "engram meta patch FAILED ($(tail -1 $R/engram_meta.log 2>/dev/null))"; exit 1; }
 fi
 
 bash $V/serve.sh

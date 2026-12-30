@@ -49,6 +49,14 @@ QUANT_ALIASES = {
     "1214-iq1_m": "ud-iq1_m",
     "1214-ud-iq1_m": "ud-iq1_m",
     "1214_ud_iq1_m": "ud-iq1_m",
+    "stq-1.75": "stq-1.75",
+    "stq_1.75": "stq-1.75",
+    "stq1.75": "stq-1.75",
+    "stq-1.750": "stq-1.75",
+    "stq-1.750bpw": "stq-1.75",
+    "stq-1.75-v2": "stq-1.75",
+    "1214-stq-1.75": "stq-1.75",
+    "1214_stq_1.75": "stq-1.75",
     "1017-iq1_m": "1017-ud-iq1_m",
     "1017-ud-iq1_m": "1017-ud-iq1_m",
     "1017_ud_iq1_m": "1017-ud-iq1_m",
@@ -62,6 +70,7 @@ QUANT_ALIASES = {
 
 QUANT_DEFAULT_MODEL_ALIAS = {
     "ud-iq1_m": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
+    "stq-1.75": "DeepSeek-V4.1-Flash-1214-STQ-1.75",
     "ud-iq2_xxs": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
     "1017-ud-iq1_m": "DeepSeek-V4.1-Flash-1017-UD-IQ1_M",
     "mxfp4": "Mistral-5-Flash-Preview-MXFP4",
@@ -70,9 +79,9 @@ QUANT_DEFAULT_MODEL_ALIAS = {
 
 DEFAULT_QUANT = "ud-iq1_m"
 DEFAULT_MODEL_ALIAS = QUANT_DEFAULT_MODEL_ALIAS[DEFAULT_QUANT]
-DEEPSEEK_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom")
+DEEPSEEK_QUANTS = ("ud-iq1_m", "stq-1.75", "ud-iq2_xxs", "1017-ud-iq1_m", "custom")
 MISTRAL5_QUANTS = ("mxfp4", "custom")
-VALID_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "mxfp4", "custom")
+VALID_QUANTS = ("ud-iq1_m", "stq-1.75", "ud-iq2_xxs", "1017-ud-iq1_m", "mxfp4", "custom")
 VALID_DRAFT_EXPERTS = (0, 32, 64, 96, 128)
 VALID_KV_RESIDENTS = ("auto", "host", "0")
 VALID_ROUTING_MODES = ("exact", "balanced")
@@ -109,7 +118,7 @@ def model_value(text: str) -> str | None:
 
 
 def quant_value(text: str) -> str | None:
-    """Normalizes quantization preset names (ud-iq1_m, ud-iq2_xxs, 1017-ud-iq1_m, mxfp4, custom)."""
+    """Normalizes quantization preset names (ud-iq1_m, stq-1.75, ud-iq2_xxs, 1017-ud-iq1_m, mxfp4, custom)."""
     return QUANT_ALIASES.get(str(text).strip().lower())
 
 

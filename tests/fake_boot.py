@@ -29,7 +29,7 @@ def main():
     want = [
         "secrets/key", "vm/manifest.json", "vm/boot.sh", "vm/serve.sh", "vm/build.sh",
         "vm/patch_basalt.py", "vm/basalt_jobs.py", "vm/abliterate_basalt.py",
-        "vm/abliterate.c", "vm/pfetch.py", "vm/gate.py",
+        "vm/abliterate.c", "vm/engram_transcode.c", "vm/pfetch.py", "vm/gate.py",
     ]
     check = {
         "missing": [p for p in want if not os.path.exists(os.path.join(C, p))],

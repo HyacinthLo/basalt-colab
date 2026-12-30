@@ -202,4 +202,11 @@ if [ -f "$V/abliterate.c" ] && { [ ! -x "$D/abliterate" ] || { command -v gcc >/
   gcc -O3 -fopenmp -DABLITERATE_STANDALONE "$V/abliterate.c" -lm -o "$D/abliterate" \
     >> $R/build.txt 2>&1 || { st "standalone abliterate build FAILED"; exit 1; }
 fi
+if [ -f "$V/engram_transcode.c" ] && { [ ! -x "$D/engram_transcode" ] || { command -v gcc >/dev/null 2>&1 && [ "$V/engram_transcode.c" -nt "$D/engram_transcode" ]; }; }; then
+  gcc -O3 -march=native -fno-math-errno -fno-trapping-math -Wall -Wextra -Werror "$V/engram_transcode.c" -lm -o "$D/engram_transcode" \
+    >> $R/build.txt 2>&1 \
+    || gcc -O3 -Wall -Wextra -Werror "$V/engram_transcode.c" -lm -o "$D/engram_transcode" \
+    >> $R/build.txt 2>&1 \
+    || { st "standalone engram_transcode build FAILED"; exit 1; }
+fi
 st "basalt build done"

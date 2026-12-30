@@ -32,7 +32,8 @@ jobs:
         run: |
           gcc -O2 -Wall -Wextra -Werror -fopenmp -DABLITERATE_STANDALONE basalt_colab/vm/abliterate.c -lm -o /tmp/abliterate_ci
           gcc -O2 -Wall -Wextra -Werror -shared -fPIC basalt_colab/vm/basalt_vfile.c -ldl -o /tmp/basalt_vfile_ci.so
-          rm -f /tmp/abliterate_ci /tmp/basalt_vfile_ci.so
+          gcc -O2 -Wall -Wextra -Werror basalt_colab/vm/engram_transcode.c -lm -o /tmp/engram_transcode_ci
+          rm -f /tmp/abliterate_ci /tmp/basalt_vfile_ci.so /tmp/engram_transcode_ci
       - name: Shell syntax & ShellCheck (VM scripts)
         run: |
           bash -n basalt_colab/vm/*.sh
@@ -93,6 +94,7 @@ jobs:
               "basalt_colab/vm/abliterate_basalt.py",
               "basalt_colab/vm/abliterate.c",
               "basalt_colab/vm/basalt_vfile.c",
+              "basalt_colab/vm/engram_transcode.c",
               "basalt_colab/vm/pfetch.py",
               "basalt_colab/vm/gate.py",
               "basalt_colab/web/console.html",

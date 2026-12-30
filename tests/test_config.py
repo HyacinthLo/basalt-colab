@@ -1463,6 +1463,323 @@ class ConfigAndUnitTests(unittest.TestCase):
             for sym in required_syms:
                 self.assertIn(sym, wf_txt)
 
+    def test_stq175_preset_and_streaming_engram_transcode(self) -> None:
+        import hashlib
+        import http.server
+        import math
+        import random
+        import threading
+
+        m = manifest.load_manifest(self.p.vm_dir)
+        stq = m.pack("stq-1.75")
+        self.assertIsNotNone(stq)
+        assert stq is not None
+        self.assertIn("florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt", stq.url)
+        self.assertEqual(stq.model_alias, "DeepSeek-V4.1-Flash-1214-STQ-1.75")
+        u_stq, s_stq = m.abliteration_for("stq-1.75")
+        u_iq1, s_iq1 = m.abliteration_for("ud-iq1_m")
+        self.assertEqual((u_stq, s_stq), (u_iq1, s_iq1))
+
+        # Quant aliases, config validation, and BootOverrides
+        for alias in ("stq-1.75", "stq_1.75", "stq1.75", "1214-stq-1.75", "STQ-1.750BPW", "stq-1.75-v2"):
+            self.assertEqual(config.quant_value(alias), "stq-1.75")
+        base = config.Config()
+        applied = config.BootOverrides(quant="stq-1.75").apply_to(base, manifest=m)
+        self.assertEqual(applied.basalt.quant, "stq-1.75")
+        self.assertEqual(applied.basalt.model, "deepseek41")
+        with self.assertRaises(config.ConfigError):
+            config.BootOverrides(model="mistral5-flash", quant="stq-1.75").apply_to(base, manifest=m)
+
+        sys.path.insert(0, str(self.p.vm_dir))
+        try:
+            import basalt_jobs as bj  # type: ignore[import-not-found]
+
+            # 1. Policy selection for STQ-1.75 on Colab G4 (129.26 GiB bb, 150.21 GiB Q6_K Engram)
+            rows = 768_022_850
+            bb_bytes = int(129.26 * bj.GIB)
+            eng_bytes = rows * 210
+            q6k_meta = {"engram": {"type": "Q6_K", "type_id": 14, "row_bytes": 210, "row_values": 256, "rows": rows}}
+
+            tc_default = bj.choose_engram_transcode(bb_bytes, eng_bytes, 176.9, 95.6, q6k_meta, mode="auto", ctx=262144, max_running=0)
+            self.assertIsNotNone(tc_default)
+            assert tc_default is not None
+            self.assertEqual(tc_default["mode"], "q6k_to_q5k")
+            self.assertEqual((tc_default["dst_type"], tc_default["dst_type_id"], tc_default["dst_row_bytes"]), ("Q5_K", 13, 176))
+            self.assertEqual(tc_default["dst_bytes"], rows * 176)
+
+            plan_q5 = bj.plan_storage(bb_bytes, tc_default["dst_bytes"], 176.9, 220.0, vram_gib=95.6, ram_engram_reserve_gib=4.0)
+            self.assertEqual(plan_q5["stage_mode"], "ram+ram")
+            self.assertEqual(plan_q5["engram_tail_path"], "")
+
+            # Under 512K ctx, multi-slot concurrency, or tighter VM RAM (<176 GiB), auto falls back to 100%-RAM Q4_K (103 GiB)
+            tc_512k = bj.choose_engram_transcode(bb_bytes, eng_bytes, 176.9, 95.6, q6k_meta, mode="auto", ctx=524288, max_running=0)
+            self.assertIsNotNone(tc_512k)
+            assert tc_512k is not None
+            self.assertEqual(tc_512k["mode"], "q6k_to_q4k")
+            self.assertEqual(tc_512k["dst_bytes"], rows * 144)
+
+            tc_tight = bj.choose_engram_transcode(bb_bytes, eng_bytes, 175.0, 95.6, q6k_meta, mode="auto", ctx=262144, max_running=0)
+            self.assertIsNotNone(tc_tight)
+            assert tc_tight is not None
+            self.assertEqual(tc_tight["mode"], "q6k_to_q4k")
+
+            # mode="off", raw Q6_K fitting VM, or IQ4_NL pack -> None
+            self.assertIsNone(bj.choose_engram_transcode(bb_bytes, eng_bytes, 176.9, 95.6, q6k_meta, mode="off"))
+            self.assertIsNone(bj.choose_engram_transcode(bb_bytes, eng_bytes, 256.0, 95.6, q6k_meta, mode="auto"))
+            iq4_meta = {"engram": {"type": "IQ4_NL", "type_id": 20, "row_bytes": 144, "row_values": 256, "rows": rows}}
+            self.assertIsNone(bj.choose_engram_transcode(bb_bytes, rows * 144, 176.9, 95.6, iq4_meta, mode="auto"))
+
+            # 2. build_jobs() with transcode attaches row metadata and destination size
+            secs = [
+                {"name": "experts", "offset": 65536, "bytes": 4096},
+                {"name": "engram", "offset": 65536 + 4096, "bytes": 100 * 210},
+                {"name": "meta", "offset": 65536 + 4096 + 100 * 210, "bytes": 512},
+            ]
+            _, ej, tj = bj.build_jobs(
+                "https://example.invalid/m.basalt",
+                65536 + 4096 + 100 * 210 + 512,
+                secs,
+                "/mnt/ram/model.basalt",
+                "/mnt/ram/engram.bin",
+                engram_transcode=dict(bj.TRANSCODE_SPECS["q6k_to_q5k"], bin="/content/basalt/engram_transcode"),
+            )
+            self.assertEqual(tj, [])
+            self.assertEqual(len(ej), 1)
+            self.assertEqual(ej[0]["size"], 100 * 210)
+            self.assertEqual(ej[0]["dest_size"], 100 * 176)
+            self.assertEqual(ej[0]["transcode"]["mode"], "q6k_to_q5k")
+
+            # 3. patch_meta_engram() updates meta JSON in-place + refreshes header SHA-256
+            syn_rows = 64
+            syn_eng_bytes = syn_rows * 210
+            syn_meta_obj = {
+                "engram": {
+                    "type": "Q6_K",
+                    "type_id": 14,
+                    "row_bytes": 210,
+                    "row_values": 256,
+                    "rows": syn_rows,
+                    "bytes": syn_eng_bytes,
+                    "ple.layers": [1, 14],
+                }
+            }
+            meta_raw = json.dumps(syn_meta_obj, indent=2).encode("utf-8")
+            meta_off = bj.HEADER_BYTES
+            eng_off = meta_off + len(meta_raw)
+            total_sz = eng_off + syn_eng_bytes
+            hdr = bytearray(bj.HEADER_BYTES)
+            struct.pack_into("<8sIIQBB", hdr, 0, b"BASALTMF", 3, 2, total_sz, 0, 0)
+            struct.pack_into("<64sQQ32s", hdr, 64, b"meta", meta_off, len(meta_raw), hashlib.sha256(meta_raw).digest())
+            struct.pack_into("<64sQQ32s", hdr, 64 + 128, b"engram", eng_off, syn_eng_bytes, b"\x00" * 32)
+            pack_p = self.tmp / "syn_stq.basalt"
+            pack_p.write_bytes(bytes(hdr) + meta_raw + b"\x00" * syn_eng_bytes)
+
+            patched_rows, patched_bytes = bj.patch_meta_engram(str(pack_p), "Q5_K", 13, 176)
+            self.assertEqual((patched_rows, patched_bytes), (syn_rows, syn_rows * 176))
+            raw_after = pack_p.read_bytes()
+            self.assertEqual(len(raw_after), total_sz)
+            _, secs_after = bj.parse_header(raw_after[:bj.HEADER_BYTES])
+            meta_sec_after = next(s for s in secs_after if s["name"] == "meta")
+            meta_bytes_after = raw_after[meta_sec_after["offset"]:meta_sec_after["offset"] + meta_sec_after["bytes"]]
+            self.assertEqual(meta_sec_after["sha256"], hashlib.sha256(meta_bytes_after).hexdigest())
+            parsed_after = json.loads(meta_bytes_after.decode("utf-8"))
+            self.assertEqual(parsed_after["engram"]["type"], "Q5_K")
+            self.assertEqual(parsed_after["engram"]["type_id"], 13)
+            self.assertEqual(parsed_after["engram"]["row_bytes"], 176)
+            self.assertEqual(parsed_after["engram"]["bytes"], syn_rows * 176)
+            self.assertEqual(parsed_after["engram"]["ple.layers"], [1, 14])
+
+            # 4. On Linux with gcc, compile engram_transcode.c strictly and verify Q5_K & Q4_K numerical parity + guards
+            if sys.platform.startswith("linux") and shutil.which("gcc"):
+                et_bin = self.tmp / "engram_transcode"
+                rc = subprocess.run(
+                    ["gcc", "-O2", "-Wall", "-Wextra", "-Werror",
+                     str(self.p.vm_dir / "engram_transcode.c"), "-lm", "-o", str(et_bin)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(rc.returncode, 0, rc.stderr)
+
+                def _fp16(b: bytes) -> float:
+                    return float(struct.unpack("<e", b)[0])
+
+                def _dq_q6k(raw_blk: bytes) -> list[float]:
+                    ql, qh = raw_blk[0:128], raw_blk[128:192]
+                    sc = struct.unpack("<16b", raw_blk[192:208])
+                    d = _fp16(raw_blk[208:210])
+                    out = [0.0] * 256
+                    for n in range(0, 256, 128):
+                        ql_p, qh_p, sc_p = (n // 128) * 64, (n // 128) * 32, (n // 128) * 8
+                        for l_idx in range(32):
+                            is_ = l_idx // 16
+                            out[n + l_idx + 0] = d * sc[sc_p + is_ + 0] * (((ql[ql_p + l_idx] & 0xF) | (((qh[qh_p + l_idx] >> 0) & 3) << 4)) - 32)
+                            out[n + l_idx + 32] = d * sc[sc_p + is_ + 2] * (((ql[ql_p + l_idx + 32] & 0xF) | (((qh[qh_p + l_idx] >> 2) & 3) << 4)) - 32)
+                            out[n + l_idx + 64] = d * sc[sc_p + is_ + 4] * (((ql[ql_p + l_idx] >> 4) | (((qh[qh_p + l_idx] >> 4) & 3) << 4)) - 32)
+                            out[n + l_idx + 96] = d * sc[sc_p + is_ + 6] * (((ql[ql_p + l_idx + 32] >> 4) | (((qh[qh_p + l_idx] >> 6) & 3) << 4)) - 32)
+                    return out
+
+                def _get_sm(j: int, s: bytes) -> tuple[int, int]:
+                    if j < 4:
+                        return s[j] & 63, s[j + 4] & 63
+                    return (s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4)
+
+                def _dq_q5k(raw_blk: bytes) -> list[float]:
+                    d, dmin = _fp16(raw_blk[0:2]), _fp16(raw_blk[2:4])
+                    scales, qh, qs = raw_blk[4:16], raw_blk[16:48], raw_blk[48:176]
+                    out, is_, u1, u2 = [], 0, 1, 2
+                    for j in range(0, 256, 64):
+                        sc, mn = _get_sm(is_, scales)
+                        d1, m1 = d * sc, dmin * mn
+                        sc, mn = _get_sm(is_ + 1, scales)
+                        d2, m2 = d * sc, dmin * mn
+                        qoff = (j // 64) * 32
+                        for l_idx in range(32):
+                            out.append(d1 * ((qs[qoff + l_idx] & 0xF) + (16 if (qh[l_idx] & u1) else 0)) - m1)
+                        for l_idx in range(32):
+                            out.append(d2 * ((qs[qoff + l_idx] >> 4) + (16 if (qh[l_idx] & u2) else 0)) - m2)
+                        is_ += 2
+                        u1 <<= 2
+                        u2 <<= 2
+                    return out
+
+                def _dq_q4k(raw_blk: bytes) -> list[float]:
+                    d, dmin = _fp16(raw_blk[0:2]), _fp16(raw_blk[2:4])
+                    scales, qs = raw_blk[4:16], raw_blk[16:144]
+                    out, is_ = [], 0
+                    for j in range(0, 256, 64):
+                        sc, mn = _get_sm(is_, scales)
+                        d1, m1 = d * sc, dmin * mn
+                        sc, mn = _get_sm(is_ + 1, scales)
+                        d2, m2 = d * sc, dmin * mn
+                        qoff = (j // 64) * 32
+                        for l_idx in range(32):
+                            out.append(d1 * (qs[qoff + l_idx] & 0xF) - m1)
+                        for l_idx in range(32):
+                            out.append(d2 * (qs[qoff + l_idx] >> 4) - m2)
+                        is_ += 2
+                    return out
+
+                rng = random.Random(2026)
+                in_blks = bytearray()
+                # Row 0: all-zero block; Row 1: all-negative scales; Row 2: all-positive scales; Rows 3..31: mixed random
+                in_blks.extend(b"\x00" * 210)
+                for r_idx in range(1, 32):
+                    ql = bytes(rng.randrange(256) for _ in range(128))
+                    qh = bytes(rng.randrange(256) for _ in range(64))
+                    if r_idx == 1:
+                        sc_vals = [-rng.randint(1, 40) for _ in range(16)]
+                    elif r_idx == 2:
+                        sc_vals = [rng.randint(1, 40) for _ in range(16)]
+                    else:
+                        sc_vals = [rng.randint(-40, 40) for _ in range(16)]
+                    sc_bytes = struct.pack("<16b", *sc_vals)
+                    d_bytes = struct.pack("<e", 0.0025 * (1 + (r_idx % 5)))
+                    in_blks.extend(ql + qh + sc_bytes + d_bytes)
+
+                ref_rows = [_dq_q6k(bytes(in_blks[i * 210:(i + 1) * 210])) for i in range(32)]
+                for mode, rb, dq_fn, min_cos in (
+                    ("q6k_to_q5k", 176, _dq_q5k, 0.999),
+                    ("q6k_to_q4k", 144, _dq_q4k, 0.995),
+                ):
+                    out_f = self.tmp / f"out_{mode}.bin"
+                    sentinel = b"\xAA" * 64
+                    out_f.write_bytes(sentinel + b"\x00" * (32 * rb))
+                    r_ok = subprocess.run(
+                        [str(et_bin), "--mode", mode, "--rows", "32", "--out", str(out_f), "--offset", "64"],
+                        input=bytes(in_blks), capture_output=True, timeout=30,
+                    )
+                    self.assertEqual(r_ok.returncode, 0, r_ok.stderr.decode("utf-8", "replace"))
+                    out_data = out_f.read_bytes()
+                    self.assertEqual(out_data[:64], sentinel)
+                    payload = out_data[64:]
+                    self.assertEqual(len(payload), 32 * rb)
+                    # Row 0 all-zero must stay all-zero
+                    self.assertTrue(all(v == 0.0 for v in dq_fn(payload[:rb])))
+                    dot = na = nb = 0.0
+                    for i in range(1, 32):
+                        got = dq_fn(payload[i * rb:(i + 1) * rb])
+                        for x, y in zip(ref_rows[i], got, strict=True):
+                            dot += x * y
+                            na += x * x
+                            nb += y * y
+                    cos = dot / math.sqrt(na * nb)
+                    self.assertGreater(cos, min_cos, f"{mode} cosine={cos:.6f} < {min_cos}")
+
+                    # Truncated EOF and trailing bytes must fail non-zero
+                    r_eof = subprocess.run(
+                        [str(et_bin), "--mode", mode, "--rows", "32", "--out", str(out_f), "--offset", "64"],
+                        input=bytes(in_blks[:-1]), capture_output=True, timeout=30,
+                    )
+                    self.assertNotEqual(r_eof.returncode, 0)
+                    r_trail = subprocess.run(
+                        [str(et_bin), "--mode", mode, "--rows", "32", "--out", str(out_f), "--offset", "64"],
+                        input=bytes(in_blks) + b"\x00", capture_output=True, timeout=30,
+                    )
+                    self.assertNotEqual(r_trail.returncode, 0)
+
+                # 5. End-to-end pfetch.py + curl | engram_transcode over local HTTP Range server (multi-chunk)
+                if shutil.which("curl"):
+                    blob = b"\x00" * 1024 + bytes(in_blks) * 200  # 6,400 rows (~1.34 MiB -> 2 chunks with --chunk-mb 1)
+
+                    class _RangeHandler(http.server.BaseHTTPRequestHandler):
+                        def log_message(self, fmt: str, *args: object) -> None:
+                            return
+
+                        def do_GET(self) -> None:
+                            rng_hdr = self.headers.get("Range", "")
+                            m_rng = re.match(r"bytes=(\d+)-(\d+)", rng_hdr)
+                            if m_rng:
+                                a, b = int(m_rng.group(1)), int(m_rng.group(2))
+                                chunk = blob[a:b + 1]
+                                self.send_response(206)
+                                self.send_header("Content-Range", f"bytes {a}-{b}/{len(blob)}")
+                                self.send_header("Content-Length", str(len(chunk)))
+                                self.end_headers()
+                                self.wfile.write(chunk)
+                            else:
+                                self.send_response(200)
+                                self.send_header("Content-Length", str(len(blob)))
+                                self.end_headers()
+                                self.wfile.write(blob)
+
+                    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+                    port = srv.server_address[1]
+                    th = threading.Thread(target=srv.serve_forever, daemon=True)
+                    th.start()
+                    try:
+                        pf_out = self.tmp / "pfetch_q5k.bin"
+                        jobs_p = self.tmp / "pfetch_jobs.json"
+                        jobs_p.write_text(json.dumps([{
+                            "url": f"http://127.0.0.1:{port}/pack.basalt",
+                            "dest": str(pf_out),
+                            "dest_size": 6400 * 176,
+                            "src_off": 1024,
+                            "dest_off": 0,
+                            "size": 6400 * 210,
+                            "transcode": {
+                                "bin": str(et_bin),
+                                "mode": "q6k_to_q5k",
+                                "src_row_bytes": 210,
+                                "dst_row_bytes": 176,
+                            },
+                        }]), encoding="utf-8")
+                        r_pf = subprocess.run(
+                            [sys.executable, str(self.p.vm_dir / "pfetch.py"), str(jobs_p),
+                             "--workers", "2", "--chunk-mb", "1", "--tag", "test-tc"],
+                            capture_output=True, text=True, timeout=30,
+                        )
+                        self.assertEqual(r_pf.returncode, 0, r_pf.stdout + r_pf.stderr)
+                        pf_bytes = pf_out.read_bytes()
+                        self.assertEqual(len(pf_bytes), 6400 * 176)
+                        # Compare first 32 rows AND rows crossing the 1 MiB chunk boundary against direct transcode
+                        direct_32 = (self.tmp / "out_q6k_to_q5k.bin").read_bytes()[64:]
+                        self.assertEqual(pf_bytes[:32 * 176], direct_32)
+                        self.assertEqual(pf_bytes[199 * 32 * 176:], direct_32)
+                    finally:
+                        srv.shutdown()
+                        srv.server_close()
+        finally:
+            sys.path.remove(str(self.p.vm_dir))
+
 
 if __name__ == "__main__":
     unittest.main()
