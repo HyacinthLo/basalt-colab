@@ -153,6 +153,7 @@ jobs:
           strip /tmp/dist/bin/basalt /tmp/dist/abliterate || true
 
       - name: Artifact smoke gate (verify symbols, CLI & abliterate)
+        shell: bash
         run: |
           set -euo pipefail
           BIN=/tmp/dist/bin/basalt
