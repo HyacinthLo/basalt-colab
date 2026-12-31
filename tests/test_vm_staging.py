@@ -1555,6 +1555,35 @@ print(f"HEDGE_OK dt={{dt:.3f}}s")
             srv.shutdown()
             srv.server_close()
 
+    def test_boot_sh_hybrid_engram_python_one_liners(self) -> None:
+        """Regression: boot.sh ram+hybrid python3 -c helpers must parse cleanly and receive exported RAM_GIB."""
+        boot_sh = (self.p.vm_dir / "boot.sh").read_text(encoding="utf-8")
+        self.assertIn("export RAM_GIB=", boot_sh)
+
+        # Extract every single-quoted python3 -c '...' snippet in boot.sh and verify syntax + hybrid execution
+        snippets = re.findall(r"python3 -c '([^']+)'", boot_sh)
+        self.assertGreaterEqual(len(snippets), 6)
+        for code in snippets:
+            compile(code, "boot.sh", "exec")
+
+        eng_desc_code = next(c for c in snippets if "ENGRAM_HEAD_BYTES" in c)
+        est_ram_code = next(c for c in snippets if "RAM_NEEDED_GIB" in c)
+        env = dict(
+            os.environ,
+            ENGRAM_HEAD_BYTES=str(int(107.9 * (1 << 30))),
+            ENGRAM_TAIL_BYTES=str(int(42.3 * (1 << 30))),
+            RAM_GIB="176.9",
+            RAM_NEEDED_GIB="38.2",
+            ENGRAM_CACHE_MIB="1024",
+        )
+        r1 = subprocess.run([sys.executable, "-c", eng_desc_code], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(r1.stdout.strip(), "107.9GiB-RAM+42.3GiB-SSD(lazy)")
+
+        r2 = subprocess.run([sys.executable, "-c", est_ram_code], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertAlmostEqual(float(r2.stdout.strip()), 126.2, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

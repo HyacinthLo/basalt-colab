@@ -252,7 +252,7 @@ if [ "$MODEL_FAMILY" = "mistral5" ]; then
   exit 0
 fi
 
-RAM_GIB=$(awk '/MemTotal/ {printf "%.1f", $2/1048576}' /proc/meminfo)
+export RAM_GIB=$(awk '/MemTotal/ {printf "%.1f", $2/1048576}' /proc/meminfo)
 TMPFS_GIB=$(awk '/MemTotal/ {print int($2/1048576) - 6}' /proc/meminfo)
 DISK_FREE_GIB=$(df -BG --output=avail "$SSD_DIR" | tail -1 | tr -dc '0-9')
 VRAM_GIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | awk '{printf "%.1f", ($1>0?$1:98304)/1024}')
@@ -273,7 +273,7 @@ ENG_SPLIT_DESC="${ENGRAM_GIB}GiB"
 if [ -n "${ENGRAM_TRANSCODE_MODE:-}" ]; then
   ENG_SPLIT_DESC="${ENGRAM_GIB}GiB->${ENGRAM_DST_GIB}GiB(${ENGRAM_DST_TYPE} RAM)"
 elif [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
-  ENG_SPLIT_DESC=$(python3 -c 'import os; print(f"{int(os.environ[\"ENGRAM_HEAD_BYTES\"])/1073741824:.1f}GiB-RAM+{int(os.environ[\"ENGRAM_TAIL_BYTES\"])/1073741824:.1f}GiB-SSD(lazy)")')
+  ENG_SPLIT_DESC=$(python3 -c 'import os; h = int(os.environ["ENGRAM_HEAD_BYTES"]) / 1073741824; t = int(os.environ["ENGRAM_TAIL_BYTES"]) / 1073741824; print(f"{h:.1f}GiB-RAM+{t:.1f}GiB-SSD(lazy)")')
 fi
 st "storage plan mode=$STAGE_MODE bb=${BACKBONE_GIB}GiB eng=${ENG_SPLIT_DESC} ram_budget=${RAM_BUDGET}GiB parallel_tail=${PARALLEL_TAIL} ssd_dir=$SSD_DIR (vm ram=${RAM_GIB}GiB disk=${DISK_FREE_GIB}GiB vram=${VRAM_GIB}GiB)"
 
@@ -291,7 +291,7 @@ if [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
   export BASALT_ENGRAM_LAZY_OPEN=1
   export BASALT_ENGRAM_LAYOUT=/mnt/ram/engram_layout.txt
   rm -f "$BASALT_ENGRAM_LAYOUT" /mnt/ram/engram_*.bin "$R/j_basalt_eng_tail.json" "$R/j_basalt_eng_tail_extra.json"
-  EST_RAM_AVAIL_GIB=$(python3 -c 'import os; print(max(0.0, float(os.environ["RAM_GIB"]) - float(os.environ.get("RAM_NEEDED_GIB") or 0) - 11.5 - float(os.environ["ENGRAM_CACHE_MIB"])/1024.0))')
+  EST_RAM_AVAIL_GIB=$(RAM_GIB="$RAM_GIB" python3 -c 'import os; print(max(0.0, float(os.environ["RAM_GIB"]) - float(os.environ.get("RAM_NEEDED_GIB") or 0) - 11.5 - float(os.environ["ENGRAM_CACHE_MIB"]) / 1024.0))')
   PLAN_EXTRA_ARGS=(--engram-plan-out "$R/engram_plan.json" --est-ram-avail-gib "$EST_RAM_AVAIL_GIB")
   [ "${PARALLEL_TAIL:-0}" = 0 ] && PLAN_EXTRA_ARGS+=(--no-initial-ssd)
   python3 "$V/basalt_jobs.py" --quant "$MODEL_QUANT" --url "$MODEL_URL" \
@@ -300,7 +300,7 @@ if [ -n "${ENGRAM_TAIL_PATH:-}" ]; then
     --engram-dest "$ENGRAM_PATH" --engram-jobs "$R/j_basalt_eng.json" \
     --engram-tail-dest "$ENGRAM_TAIL_PATH" --engram-head-bytes "${ENGRAM_HEAD_BYTES:-0}" \
     --engram-tail-jobs "$R/j_basalt_eng_tail.json" \
-    --engram-size-out "$R/engram_size.txt" "${PLAN_EXTRA_ARGS[@]}" > "$R/fetch.log" 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
+    --engram-size-out "$R/engram_size.txt" "${PLAN_EXTRA_ARGS[@]}" > "$R/fetch.log" 2>&1 || { st "basalt_jobs FAILED ($(tail -3 "$R/fetch.log" 2>/dev/null | tr '\n' ' '))"; exit 1; }
   ENGRAM_TOTAL_SIZE=$(cat "$R/engram_size.txt")
   truncate -s "$ENGRAM_TOTAL_SIZE" "$ENGRAM_TAIL_PATH"
 else
@@ -312,7 +312,7 @@ else
     --header-cache "$R/header.bin" --meta-cache "$R/meta.json" \
     --backbone-dest "$MODEL_PATH" --backbone-jobs "$R/j_basalt_bb.json" \
     --engram-dest "$ENGRAM_PATH" --engram-jobs "$R/j_basalt_eng.json" \
-    --engram-size-out "$R/engram_size.txt" "${TC_JOB_ARGS[@]}" > "$R/fetch.log" 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
+    --engram-size-out "$R/engram_size.txt" "${TC_JOB_ARGS[@]}" > "$R/fetch.log" 2>&1 || { st "basalt_jobs FAILED ($(tail -3 "$R/fetch.log" 2>/dev/null | tr '\n' ' '))"; exit 1; }
   ENGRAM_HEAD_SIZE=$(cat "$R/engram_size.txt")
   if [ -n "${ENGRAM_PATH:-}" ] && [ "${ENGRAM_HEAD_SIZE:-0}" -gt 0 ]; then
     # Pre-create 0-block sparse Engram file so PleReader::open sees exact logical size during /load
