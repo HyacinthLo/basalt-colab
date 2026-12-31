@@ -180,6 +180,8 @@ def dsh_patch_yaml(ep: ClientEndpoint) -> str:
         "        apiKeyEnv: BASALT_API_KEY",
         "        api: openai-completions",
         f"        baseURL: {ep.openai_base_url}",
+        "        timeoutMs: 1800000",
+        "        streamIdleTimeoutMs: 600000",
         f"        defaultInput: {modalities}",
         "        compat:",
         "          supportsDeveloperRole: false",

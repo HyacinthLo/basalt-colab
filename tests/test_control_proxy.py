@@ -1,6 +1,7 @@
 """Cross-platform tests for colab.control_proxy routing isolation, preflight fail-fast, and billing-safe teardown."""
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import os
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from basalt_colab import colab, config, diagnostics, lifecycle, manifest, mcp, paths, proxy, usage  # noqa: E402
+from basalt_colab import colab, config, console, diagnostics, lifecycle, manifest, mcp, paths, proxy, usage  # noqa: E402
 
 
 def _unused_loopback_port() -> int:
@@ -256,6 +257,103 @@ class ControlProxyTests(unittest.TestCase):
         m_mcp.assert_called_once()
         self.assertEqual(m_mcp.call_args.kwargs.get("proxy_url"), "")
         m_usage.assert_called_once_with(control_proxy="")
+
+    def test_console_etag_cache_control_gzip_and_head(self) -> None:
+        cfg = config.Config()
+        config.save_config(cfg, self.p)
+        m = manifest.load_manifest(self.p.vm_dir)
+        logger = colab.Logger(self.p, echo=False)
+        ledger = usage.UsageLedger(self.p.usage_file)
+        mgr = lifecycle.Manager(self.p, cfg, m, ledger, logger)
+
+        srv = proxy.ProxyServer(("127.0.0.1", 0), proxy.Handler)
+        srv.paths = self.p
+        srv.mgr = mgr
+        th = threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True)
+        th.start()
+        raw_expected = console.render_console_html()
+        try:
+            # 1. Uncompressed GET /_console returns ETag, Cache-Control, Vary
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+            conn.request("GET", "/_console", headers={"Accept-Encoding": "identity"})
+            r1 = conn.getresponse()
+            b1 = r1.read()
+            conn.close()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(b1, raw_expected)
+            etag = r1.getheader("ETag") or ""
+            self.assertTrue(etag.startswith('W/"') and etag.endswith('"'), etag)
+            self.assertEqual(r1.getheader("Cache-Control"), proxy.CONSOLE_CACHE_CONTROL)
+            self.assertEqual(r1.getheader("Vary"), "Accept-Encoding")
+            self.assertIsNone(r1.getheader("Content-Encoding"))
+
+            # 2. Gzip GET /_console returns pre-compressed payload
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+            conn.request("GET", "/_console", headers={"Accept-Encoding": "gzip, deflate, br"})
+            r2 = conn.getresponse()
+            b2 = r2.read()
+            conn.close()
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(r2.getheader("Content-Encoding"), "gzip")
+            self.assertLess(len(b2), len(raw_expected) // 2)
+            self.assertEqual(gzip.decompress(b2), raw_expected)
+
+            # 3. gzip;q=0 stays uncompressed
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+            conn.request("GET", "/_console", headers={"Accept-Encoding": "gzip;q=0"})
+            r3 = conn.getresponse()
+            b3 = r3.read()
+            conn.close()
+            self.assertEqual(r3.status, 200)
+            self.assertIsNone(r3.getheader("Content-Encoding"))
+            self.assertEqual(b3, raw_expected)
+
+            # 4. If-None-Match (weak, strong, and comma-separated) returns 304 with empty body
+            strong_etag = etag[2:]
+            for inm in (etag, strong_etag, f'"other", {etag}', "*"):
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+                conn.request("GET", "/_console", headers={"If-None-Match": inm, "Accept-Encoding": "gzip"})
+                r4 = conn.getresponse()
+                b4 = r4.read()
+                conn.close()
+                self.assertEqual(r4.status, 304, inm)
+                self.assertEqual(b4, b"", inm)
+                self.assertEqual(r4.getheader("ETag"), etag)
+                self.assertEqual(r4.getheader("Cache-Control"), proxy.CONSOLE_CACHE_CONTROL)
+
+            # 5. HEAD /_console works without body
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+            conn.request("HEAD", "/_console", headers={"Accept-Encoding": "gzip"})
+            r5 = conn.getresponse()
+            b5 = r5.read()
+            conn.close()
+            self.assertEqual(r5.status, 200)
+            self.assertEqual(b5, b"")
+            self.assertEqual(r5.getheader("Content-Encoding"), "gzip")
+            self.assertEqual(int(r5.getheader("Content-Length") or "0"), len(b2))
+
+            # 6. GET / while GPU is off uses Cache-Control: no-cache (not max-age) + ETag 304
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+            conn.request("GET", "/", headers={"Accept-Encoding": "gzip"})
+            r6 = conn.getresponse()
+            b6 = r6.read()
+            conn.close()
+            self.assertEqual(r6.status, 200)
+            self.assertEqual(r6.getheader("Cache-Control"), "no-cache")
+            self.assertEqual(gzip.decompress(b6), raw_expected)
+
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=10)
+            conn.request("GET", "/", headers={"If-None-Match": etag})
+            r7 = conn.getresponse()
+            b7 = r7.read()
+            conn.close()
+            self.assertEqual(r7.status, 304)
+            self.assertEqual(b7, b"")
+        finally:
+            mgr.closing = True
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=3)
 
 
 if __name__ == "__main__":
