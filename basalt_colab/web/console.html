@@ -75,7 +75,7 @@
   <div class="card">
     <h2>basalt-colab · Authentication</h2>
     <p class="sub">Enter your local API key (from <code>basalt-colab status</code> or <code>basalt-colab console</code>). Stored only in browser <code>localStorage</code>.</p>
-    <input id="keyInput" type="password" placeholder="sk-ds41-..." autocomplete="off">
+    <input id="keyInput" type="password" placeholder="sk-basalt-..." autocomplete="off">
     <div class="row" style="margin-top:12px">
       <button class="primary" onclick="saveKey()">Connect</button>
     </div>
@@ -162,7 +162,7 @@
       <div class="kv-item">
         <div class="k">Local API Key</div>
         <div class="v">
-          <span id="epKeyMask">sk-ds41-••••••••</span>
+          <span id="epKeyMask">sk-basalt-••••••••</span>
           <span class="row">
             <button class="sm" id="btnRevealKey" onclick="toggleRevealKey()">Show</button>
             <button class="sm" onclick="copyRaw(apiKey, this)">Copy</button>
@@ -219,11 +219,12 @@
           </select>
         </span>
         <span class="qgroup">Profile:
-          <button class="sm" data-prof="exact" onclick="applyProfile('exact')" title="Engine default (1 slot; set max_running 2..64 for concurrency) · lossless exact routing">Exact</button>
+          <button class="sm" data-prof="exact" onclick="applyProfile('exact')" title="Default: 4 concurrent slots · 1M context · lossless exact routing">Exact</button>
           <button class="sm" data-prof="solo" onclick="applyProfile('solo')" title="1 slot · max VRAM experts (400 MiB reserve) · lossless exact routing">Solo</button>
-          <button class="sm" data-prof="balanced" onclick="applyProfile('balanced')" title="Engine default (1 slot) · opt-in lossy routing (route-prior 0.1 + tail-skip 5)">Balanced (lossy)</button>
+          <button class="sm" data-prof="balanced" onclick="applyProfile('balanced')" title="4 concurrent slots · opt-in lossy routing (route-prior 0.1 + tail-skip 5)">Balanced (lossy)</button>
         </span>
         <span class="qgroup">Effort (live):
+          <button class="sm" data-effort="none" onclick="setTomlField('effort', '&quot;none&quot;')" title="Disable thinking on deepseek41 (maps to low on mistral5)">none</button>
           <button class="sm" data-effort="low" onclick="setTomlField('effort', '&quot;low&quot;')">low</button>
           <button class="sm" data-effort="high" onclick="setTomlField('effort', '&quot;high&quot;')">high</button>
           <button class="sm" data-effort="max" onclick="setTomlField('effort', '&quot;max&quot;')">max</button>
@@ -609,9 +610,9 @@ function setTomlField(key, rawVal) {
 
 let configMeta = {
   profiles: {
-    "exact":    { max_running: 0, routing_mode: "exact",    vram_reserve_mib: 450 },
+    "exact":    { max_running: 4, routing_mode: "exact",    vram_reserve_mib: 450 },
     "solo":     { max_running: 1, routing_mode: "exact",    vram_reserve_mib: 400 },
-    "balanced": { max_running: 0, routing_mode: "balanced", vram_reserve_mib: 450 },
+    "balanced": { max_running: 4, routing_mode: "balanced", vram_reserve_mib: 450 },
   },
   models: ["deepseek41", "mistral5"],
   quants: ["stq-1.75", "ud-iq1_m", "mxfp4", "custom"],

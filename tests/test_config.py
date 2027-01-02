@@ -172,16 +172,29 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(chat_def["model"], config.DEFAULT_MODEL_ALIAS)
         self.assertNotIn("reasoning_effort", chat_def)
 
-        # Non-default configured effort ("low", "50", "max") injects into OpenAI chat & responses
+        # Non-default configured effort ("low", "none", "max") injects into OpenAI chat, responses & thinking-enabled messages
         cfg.basalt.effort = "low"
         chat = json.loads(proxy.rewrite_request(json.dumps({"model": "claude-haiku-4-5", "messages": []}).encode(), cfg))
         self.assertEqual((chat["model"], chat["reasoning_effort"]), (config.DEFAULT_MODEL_ALIAS, "low"))
         resp = json.loads(proxy.rewrite_request(json.dumps({"model": "gpt-5", "input": "hi"}).encode(), cfg, "/v1/responses"))
         self.assertEqual((resp["model"], resp["reasoning"]), (config.DEFAULT_MODEL_ALIAS, {"effort": "low"}))
         self.assertNotIn("reasoning_effort", resp)
+        # Unasked Anthropic helper calls stay non-thinking (no forced output_config.effort)
         anth = json.loads(proxy.rewrite_request(json.dumps({"model": "claude-sonnet-4-5", "messages": []}).encode(), cfg, "/v1/messages"))
         self.assertEqual(anth["model"], config.DEFAULT_MODEL_ALIAS)
         self.assertNotIn("reasoning_effort", anth)
+        self.assertNotIn("output_config", anth)
+        # Thinking-enabled Anthropic requests receive configured effort via output_config.effort
+        anth_th = json.loads(proxy.rewrite_request(
+            json.dumps({"model": "claude-sonnet-4-5", "thinking": {"type": "enabled"}, "messages": []}).encode(), cfg, "/v1/messages",
+        ))
+        self.assertEqual(anth_th["output_config"]["effort"], "low")
+        # Configured effort = "none" disables thinking across Chat, Responses, and Anthropic Messages on DeepSeek V4.1
+        cfg.basalt.effort = "none"
+        chat_none = json.loads(proxy.rewrite_request(json.dumps({"model": "x", "messages": []}).encode(), cfg))
+        self.assertEqual(chat_none["reasoning_effort"], "none")
+        anth_none = json.loads(proxy.rewrite_request(json.dumps({"model": "claude", "messages": []}).encode(), cfg, "/v1/messages"))
+        self.assertEqual(anth_none["thinking"], {"type": "disabled"})
         comp = json.loads(proxy.rewrite_request(json.dumps({"model": "gpt-3.5-turbo-instruct", "prompt": "hi"}).encode(), cfg, "/v1/completions"))
         self.assertEqual(comp["model"], config.DEFAULT_MODEL_ALIAS)
         self.assertNotIn("reasoning_effort", comp)
@@ -247,24 +260,25 @@ class ConfigAndUnitTests(unittest.TestCase):
 
     def test_profiles(self) -> None:
         cfg = config.Config()
-        self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib, cfg.basalt.engram_cache_mib),
-                         (0, "exact", 450, 4096))
-        self.assertIn("262K×auto", cfg.describe_engine())
+        self.assertEqual(cfg.colab.session, "basalt-colab")
+        self.assertEqual((cfg.basalt.max_context, cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib, cfg.basalt.engram_cache_mib),
+                         (1048576, 4, "exact", 450, 4096))
+        self.assertIn("1M×4", cfg.describe_engine())
         self.assertIn("route exact", cfg.describe_engine())
-        partial = config.parse_toml("[basalt]\nquant = 'ud-iq1_m'\n")
-        self.assertEqual((partial.basalt.quant, partial.basalt.routing_mode, partial.basalt.vram_reserve_mib, partial.basalt.pool_workers),
-                         ("ud-iq1_m", "exact", 450, 0))
+        partial = config.parse_toml("[basalt]\nquant = 'ud-iq1_m'\neffort = 'off'\n")
+        self.assertEqual((partial.basalt.quant, partial.basalt.routing_mode, partial.basalt.vram_reserve_mib, partial.basalt.pool_workers, partial.basalt.effort),
+                         ("ud-iq1_m", "exact", 450, 0, "none"))
         cfg.apply_profile("solo")
         self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (1, "exact", 400))
-        self.assertIn("262K×1", cfg.describe_engine())
+        self.assertIn("1M×1", cfg.describe_engine())
         # Legacy alias solo-fast maps to lossless solo
         cfg.apply_profile("balanced")
-        self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (0, "balanced", 450))
+        self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (4, "balanced", 450))
         self.assertIn("route balanced (lossy)", cfg.describe_engine())
         cfg.apply_profile("solo-fast")
         self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (1, "exact", 400))
         cfg.apply_profile("exact")
-        self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (0, "exact", 450))
+        self.assertEqual((cfg.basalt.max_running, cfg.basalt.routing_mode, cfg.basalt.vram_reserve_mib), (4, "exact", 450))
         with self.assertRaises(config.ConfigError):
             cfg.apply_profile("unknown")
 
@@ -792,20 +806,28 @@ class ConfigAndUnitTests(unittest.TestCase):
         with self.assertRaises(config.ConfigError):
             config.set_config_value(base, "kv", "int8")
 
-        # Proxy effort normalization preserves native medium on Mistral 5 and maps numeric/xhigh cleanly
+        # Proxy effort normalization aligns with Mistral 5 Flash official tiers (low/high/max; no medium/none)
         raw_med = json.dumps({"model": "gpt-4o", "reasoning_effort": "medium", "messages": []}).encode()
         rewritten_med = json.loads(proxy.rewrite_request(raw_med, m5_cfg, "/v1/chat/completions"))
         self.assertEqual(rewritten_med["model"], "Mistral-5-Flash-Preview-MXFP4")
-        self.assertEqual(rewritten_med["reasoning_effort"], "medium")
-        for num, expected in (("30", "low"), ("50", "medium"), ("80", "high"), ("95", "max"), ("xhigh", "max")):
+        self.assertEqual(rewritten_med["reasoning_effort"], "high")
+        for num, expected in (("minimal", "low"), ("30", "low"), ("50", "low"), ("75", "high"), ("95", "max"), ("xhigh", "max"), ("ultra", "max")):
             raw_req = json.dumps({"model": "gpt-4o", "reasoning_effort": num, "messages": []}).encode()
             rewritten = json.loads(proxy.rewrite_request(raw_req, m5_cfg, "/v1/chat/completions"))
             self.assertEqual(rewritten["reasoning_effort"], expected)
+        m5_none_cfg = m5_cfg.clone()
+        m5_none_cfg.basalt.effort = "none"
+        rewritten_m5_none = json.loads(proxy.rewrite_request(json.dumps({"model": "gpt-4o", "messages": []}).encode(), m5_none_cfg))
+        self.assertEqual(rewritten_m5_none["reasoning_effort"], "low")
 
-        # Client config names & notes reflect Mistral 5 Flash (no hardcoded DeepSeek-V4.1)
-        ep = clients.ClientEndpoint.from_config(m5_cfg, "sk-test", port=18080, paths=self.p)
+        # Client config names, effort tiers & notes reflect Mistral 5 Flash (no hardcoded DeepSeek-V4.1)
+        ep = clients.ClientEndpoint.from_config(m5_none_cfg, "sk-basalt-test", port=18080, paths=self.p)
         oc = clients.opencode_config_dict(ep)
         self.assertIn("Mistral-5-Flash", oc["provider"]["basalt"]["name"])
+        self.assertEqual(oc["provider"]["basalt"]["models"][ep.model]["options"]["reasoningEffort"], "low")
+        dsh_m5 = clients.dsh_patch_yaml(ep)
+        self.assertIn("reasoning: low", dsh_m5)
+        self.assertNotIn("off: none", dsh_m5)
         self.assertIn("Mistral-5-Flash", clients.codex_config_toml(ep))
         oa = clients.client_bundle(ep, "openai")
         self.assertIn("Mistral-5-Flash-Preview-MXFP4", oa["notes"])
@@ -833,6 +855,32 @@ class ConfigAndUnitTests(unittest.TestCase):
         html = console.render_console_html()
         self.assertIn(b'id="qModel"', html)
         self.assertIn(b"onQuickModelChange", html)
+        self.assertIn(b"sk-basalt-", html)
+        self.assertNotIn(b"sk-ds41-", html)
+
+        # /v1/models reasoning metadata reflects model-specific official effort tiers
+        import types
+        fake_h = object.__new__(proxy.Handler)
+        fake_h.server = types.SimpleNamespace(mgr=types.SimpleNamespace(cfg=m5_none_cfg))
+        m5_models = fake_h.models_payload()["data"][0]
+        self.assertEqual(m5_models["reasoning"]["supported_efforts"], ["max", "high", "low"])
+        self.assertEqual((m5_models["reasoning"]["default_effort"], m5_models["reasoning"]["default_enabled"]), ("low", True))
+        ds_none_cfg = config.Config()
+        ds_none_cfg.basalt.effort = "none"
+        fake_h.server = types.SimpleNamespace(mgr=types.SimpleNamespace(cfg=ds_none_cfg))
+        ds_models = fake_h.models_payload()["data"][0]
+        self.assertEqual(ds_models["reasoning"]["supported_efforts"], ["max", "high", "low", "none"])
+        self.assertEqual((ds_models["reasoning"]["default_effort"], ds_models["reasoning"]["default_enabled"]), ("none", False))
+
+        # Newly generated API keys use model-agnostic sk-basalt- prefix
+        from basalt_colab import tui
+        fresh_p = paths.Paths(self.tmp / "fresh_cfg", self.tmp / "fresh_state", self.p.vm_dir)
+        fresh_p.ensure_dirs()
+        fresh_p.ssh_key.write_text("dummy", encoding="utf-8")
+        with mock.patch.object(tui, "find_tool", return_value="/usr/bin/true"), \
+             mock.patch.object(tui, "colab_usage", return_value=(100.0, "")):
+            tui.ensure_setup(fresh_p, config.Config(), m)
+        self.assertTrue(fresh_p.key_file.read_text(encoding="utf-8").strip().startswith("sk-basalt-"))
 
     def test_manifest_and_ci_build_contracts(self) -> None:
         raw = json.loads((self.p.vm_dir / "manifest.json").read_text(encoding="utf-8"))

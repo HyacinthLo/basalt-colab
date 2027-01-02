@@ -50,8 +50,8 @@ def write_opencode_config(paths: Paths, cfg: Config, port: int | None = None) ->
     atomic_write_text(paths.opencode_file, json.dumps(doc, indent=2) + "\n")
 
 
-# Official DeepSeek API compatibility aliases (api-docs.deepseek.com/api/create-message):
-# DeepSeek-V4.1 natively accepts none | low (50) | high (75, default) | max (100) | 1..100.
+# Official DeepSeek API compatibility aliases (api-docs.deepseek.com/guides/thinking_mode):
+# DeepSeek V4.1 natively accepts none | low (50) | high (75, default) | max (100) | 1..100.
 DEEPSEEK_EFFORT_ALIASES: dict[str, str] = {
     "minimal": "low",
     "medium": "high",
@@ -60,8 +60,13 @@ DEEPSEEK_EFFORT_ALIASES: dict[str, str] = {
 }
 
 
+# Official Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview) native levels: low | high (default) | max.
+# No native medium or none (thinking cannot be disabled; none/off maps to lowest level low in Basalt).
 MISTRAL5_EFFORT_ALIASES: dict[str, str] = {
+    "minimal": "low",
+    "medium": "high",
     "xhigh": "max",
+    "ultra": "max",
     "maximum": "max",
     "extreme": "max",
     "default": "high",
@@ -77,10 +82,19 @@ def _normalize_effort(val: Any, *, mistral5: bool = False) -> Any:
             return mapped
         if mistral5 and t.isdigit():
             n = int(t)
-            return "low" if n <= 40 else ("medium" if n <= 70 else ("high" if n <= 90 else "max"))
+            return "low" if n <= 60 else ("high" if n <= 85 else "max")
     elif mistral5 and isinstance(val, int) and not isinstance(val, bool):
-        return "low" if val <= 40 else ("medium" if val <= 70 else ("high" if val <= 90 else "max"))
+        return "low" if val <= 60 else ("high" if val <= 85 else "max")
     return val
+
+
+def _effective_default_effort(effort: Any, *, mistral5: bool = False) -> str:
+    eff = str(_normalize_effort(effort, mistral5=mistral5)).strip().lower()
+    if eff == "off":
+        eff = "none"
+    if mistral5 and eff == "none":
+        return "low"
+    return eff
 
 
 def rewrite_request(body: bytes, cfg: Config, path: str = "/v1/chat/completions") -> bytes:
@@ -98,7 +112,7 @@ def rewrite_request(body: bytes, cfg: Config, path: str = "/v1/chat/completions"
         req["model"] = target_model
         changed = True
 
-    # Normalize compatibility effort aliases (e.g. Codex default "medium" -> "high"; numeric -> low/high/max on Mistral 5).
+    # Normalize compatibility effort aliases (e.g. medium -> high; numeric -> low/high/max on Mistral 5).
     if path in ("/v1/chat/completions", "/apply-template"):
         if "reasoning_effort" in req:
             norm = _normalize_effort(req["reasoning_effort"], mistral5=is_m5)
@@ -126,8 +140,8 @@ def rewrite_request(body: bytes, cfg: Config, path: str = "/v1/chat/completions"
                 req["output_config"] = dict(oc, effort=norm)
                 changed = True
 
-    # Both DeepSeek-V4.1 and Mistral 5 default to "high"; only inject when user configured a non-default effort.
-    effort = str(_normalize_effort(cfg.basalt.effort, mistral5=is_m5)).strip().lower()
+    # Both DeepSeek V4.1 and Mistral 5 default to "high"; only inject when user configured a non-default effort.
+    effort = _effective_default_effort(cfg.basalt.effort, mistral5=is_m5)
     if effort != "high":
         if path in ("/v1/chat/completions", "/apply-template") and req.get("reasoning_effort") is None:
             req["reasoning_effort"] = effort
@@ -140,6 +154,19 @@ def rewrite_request(body: bytes, cfg: Config, path: str = "/v1/chat/completions"
             elif isinstance(reasoning, dict) and reasoning.get("effort") is None:
                 req["reasoning"] = dict(reasoning, effort=effort)
                 changed = True
+        elif path in ("/v1/messages", "/v1/messages/count_tokens"):
+            thinking = req.get("thinking")
+            oc = req.get("output_config")
+            has_oc_effort = isinstance(oc, dict) and oc.get("effort") is not None
+            if effort == "none":
+                if thinking is None and not has_oc_effort:
+                    req["thinking"] = {"type": "disabled"}
+                    changed = True
+            elif not has_oc_effort:
+                thinking_on = isinstance(thinking, dict) and thinking.get("type") not in (None, "disabled") and not thinking.get("budget_tokens")
+                if thinking_on or isinstance(oc, dict):
+                    req["output_config"] = dict(oc, effort=effort) if isinstance(oc, dict) else {"effort": effort}
+                    changed = True
     return json.dumps(req).encode() if changed else body
 
 
@@ -668,20 +695,23 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
 
     def models_payload(self) -> dict[str, Any]:
         cfg = self.server.mgr.cfg
+        is_m5 = cfg.basalt.is_mistral5
+        eff = _effective_default_effort(cfg.basalt.effort, mistral5=is_m5)
+        supported = ["max", "high", "low"] if is_m5 else ["max", "high", "low", "none"]
         entry = {
             "id": cfg.basalt.effective_model_alias,
             "object": "model",
             "owned_by": "basalt",
             "created": 0,
             "quant": cfg.basalt.quant,
-            "reasoning_effort": str(cfg.basalt.effort),
+            "reasoning_effort": eff,
             "context_length": cfg.basalt.max_context,
             "max_model_len": cfg.basalt.max_context,
             "image_input": cfg.basalt.vision != "off",
             "reasoning": {
-                "default_enabled": True,
-                "default_effort": str(cfg.basalt.effort),
-                "supported_efforts": ["max", "high", "low", "none"],
+                "default_enabled": eff != "none",
+                "default_effort": eff,
+                "supported_efforts": supported,
             },
         }
         return {"object": "list", "data": [entry], "models": [entry]}

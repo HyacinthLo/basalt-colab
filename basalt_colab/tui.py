@@ -181,7 +181,7 @@ def ensure_setup(paths: Paths, cfg: Config, manifest: Manifest) -> float:
     if not paths.key_file.exists():
         fd = os.open(str(paths.key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
         with os.fdopen(fd, "wb") as f:
-            f.write(("sk-ds41-" + secrets.token_hex(24) + "\n").encode())
+            f.write(("sk-basalt-" + secrets.token_hex(24) + "\n").encode())
     if not paths.ssh_key.exists():
         rc, out = run_cmd([find_tool("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-C", "basalt-colab", "-f", str(paths.ssh_key)], 30)
         if rc:
@@ -418,7 +418,7 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
         new.basalt.pack_url = ""
     new.basalt.max_context = pick("Context/slot", "32K..1M (shared KV pool)", short_context(cfg.basalt.max_context), context_value)
     new.basalt.max_running = int(
-        pick("Max running", "0=default (1) or 1..64 slots", cfg.basalt.max_running, lambda t: int(t) if t.isdigit() and 0 <= int(t) <= 64 else None)
+        pick("Max running", "1..64 slots (default 4; 0=engine default 1)", cfg.basalt.max_running, lambda t: int(t) if t.isdigit() and 0 <= int(t) <= 64 else None)
     )
     if new.basalt.is_mistral5:
         new.basalt.routing_mode = "exact"
@@ -432,7 +432,7 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
         if new.basalt.kv_resident == "host":
             new.basalt.kv_resident = "auto"
     new.basalt.answer_room = pick("Answer room", "auto (anti-trunc) or 0..65536", cfg.basalt.answer_room, answer_room_value)
-    new.basalt.effort = pick("Effort", "1-100, low, high, max (live)", cfg.basalt.effort, effort_value)
+    new.basalt.effort = pick("Effort", "none, low, high, max, or 1-100 (live)", cfg.basalt.effort, effort_value)
     new.colab.idle_min = float(pick("Idle stop", "minutes 1-120 (live)", f"{cfg.colab.idle_min:g}", lambda t: _parse_num(t, 1, 120)))
     new.colab.max_hours = float(pick("Hard stop", "hours 1-24 (live)", f"{cfg.colab.max_hours:g}", lambda t: _parse_num(t, 1, 24)))
     new.basalt.uncensor = bool(pick("Uncensored", "mrfakename in-place abliteration, y/n", "y" if cfg.basalt.uncensor else "n", _parse_yes_no))

@@ -84,9 +84,9 @@ ROUTING_MODE_FLAGS: dict[str, dict[str, Any]] = {
     "balanced": {"route-prior": 0.1, "route-tail-skip": 5},
 }
 PERFORMANCE_PROFILES: dict[str, dict[str, Any]] = {
-    "exact": {"max_running": 0, "routing_mode": "exact", "vram_reserve_mib": 450},
+    "exact": {"max_running": 4, "routing_mode": "exact", "vram_reserve_mib": 450},
     "solo": {"max_running": 1, "routing_mode": "exact", "vram_reserve_mib": 400},
-    "balanced": {"max_running": 0, "routing_mode": "balanced", "vram_reserve_mib": 450},
+    "balanced": {"max_running": 4, "routing_mode": "balanced", "vram_reserve_mib": 450},
 }
 HOT_FIELDS = frozenset({
     "colab.idle_min",
@@ -171,8 +171,10 @@ def short_context(n: int) -> str:
 
 
 def effort_value(text: str | int) -> str | None:
-    """Validates reasoning effort: 1-100, low, high, or max."""
+    """Validates reasoning effort: none, low, high, max, or 1-100."""
     t = str(text).strip().lower()
+    if t in ("off", "none"):
+        return "none"
     if t in ("low", "high", "max"):
         return t
     if t.isdigit() and 1 <= int(t) <= 100:
@@ -207,7 +209,7 @@ def _parse_bool(val: Any) -> bool:
 
 @dataclass(slots=True)
 class ColabConfig:
-    session: str = "basalt-ds41"
+    session: str = "basalt-colab"
     idle_min: float = 30.0
     max_hours: float = 6.0
     min_balance: float = 5.0
@@ -264,8 +266,8 @@ class BasaltConfig:
     pack_url: str = ""
     ref: str = ""
     model_alias: str = ""
-    max_context: int = 262144
-    max_running: int = 0
+    max_context: int = 1048576
+    max_running: int = 4
     kv: str = "fp8"
     kv_resident: str = "auto"
     vision: str = "dynamic"
@@ -533,6 +535,8 @@ class Config:
         kvr_parsed = kv_resident_value(kvr_in)
         if kvr_parsed is None:
             raise ConfigError(f"basalt.kv_resident must be one of {VALID_KV_RESIDENTS}, got {kvr_in!r}")
+        eff_in = b_raw.get("effort", db.effort)
+        eff_parsed = effort_value(eff_in)
         basalt = BasaltConfig(
             model=m_parsed,
             quant=q_parsed,
@@ -555,7 +559,7 @@ class Config:
             answer_room=ar_parsed,
             uncensor=_parse_bool(b_raw.get("uncensor", db.uncensor)),
             uncensor_scale=float(b_raw.get("uncensor_scale", db.uncensor_scale)),
-            effort=str(b_raw.get("effort", db.effort)).strip().lower(),
+            effort=eff_parsed if eff_parsed is not None else str(eff_in).strip().lower(),
             workers=int(b_raw.get("workers", db.workers)),
             sampling=sampling,
         )
@@ -667,7 +671,7 @@ def validate_config(cfg: Config) -> None:
     if not (0.0 <= b.uncensor_scale <= 2.0):
         raise ConfigError("basalt.uncensor_scale must be between 0.0 and 2.0")
     if effort_value(b.effort) is None:
-        raise ConfigError(f"basalt.effort must be 1-100, low, high, or max; got {b.effort!r}")
+        raise ConfigError(f"basalt.effort must be none, low, high, max, or 1-100; got {b.effort!r}")
     if not (4 <= b.workers <= 128):
         raise ConfigError("basalt.workers must be 4..128")
 

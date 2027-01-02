@@ -224,13 +224,13 @@ def render_serve_config(env: Mapping[str, str]) -> dict[str, Any]:
     is_m5 = fam == "mistral5"
     ar = env.get("ANSWER_ROOM", "auto")
     spec = int(env.get("SPEC_MAX", "6"))
-    max_running = int(env.get("MAX_RUNNING", "0"))
+    max_running = int(env.get("MAX_RUNNING", "4"))
     kvr = env.get("KV_RESIDENT", "auto").strip().lower()
     model: dict[str, Any] = {
         "model": env.get("MODEL_PATH", "/mnt/ram/model.basalt"),
         "alias": env.get("MODEL_ALIAS", "DeepSeek-V4.1-Flash-1214-STQ-1.75"),
         "gpu": "0",
-        "max-context": int(env.get("CTX", "262144")),
+        "max-context": int(env.get("CTX", "1048576")),
         "kv": env.get("KV_TYPE", "fp8"),
         "vision": env.get("VISION_MODE", "dynamic"),
         "spec": spec,

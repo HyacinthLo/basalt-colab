@@ -77,13 +77,13 @@ class ClientEndpoint:
         )
 
 
-def dsh_effort_default(effort: str) -> str:
-    """Maps Basalt effort (low|high|max|1-100) to DeepSeek-V4.1's native levels: off, low (=50), high (=75), max (=100)."""
+def dsh_effort_default(effort: str, *, mistral5: bool = False) -> str:
+    """Maps Basalt effort (none|low|high|max|1-100) to native tiers (off/low/high/max on DeepSeek; low/high/max on Mistral 5)."""
     e = str(effort).strip().lower()
     if e in ("low", "high", "max"):
         return e
     if e in ("none", "off"):
-        return "off"
+        return "low" if mistral5 else "off"
     if e.isdigit():
         n = int(e)
         if n <= 60:
@@ -133,14 +133,15 @@ def opencode_config_dict(ep: ClientEndpoint, *, key_mode: str = "env") -> dict[s
         api_key_val = "{env:OPENAI_API_KEY}"
     is_m5 = "mistral" in ep.model.lower()
     display_family = "Mistral-5-Flash-Preview" if is_m5 else "DeepSeek-V4.1-Flash"
+    oc_effort = dsh_effort_default(ep.effort, mistral5=True) if is_m5 else str(ep.effort)
     models = {
         ep.model: dict(
             {
-                "name": f"{display_family} {ep.quant.upper()} (Basalt, effort {ep.effort})",
+                "name": f"{display_family} {ep.quant.upper()} (Basalt, effort {oc_effort})",
                 "tool_call": True,
                 "reasoning": True,
                 "interleaved": {"field": "reasoning_content"},
-                "options": {"reasoningEffort": str(ep.effort)},
+                "options": {"reasoningEffort": oc_effort},
                 "limit": {"context": ep.max_context, "output": 32768},
             },
             **image,
@@ -168,8 +169,14 @@ def opencode_config_dict(ep: ClientEndpoint, *, key_mode: str = "env") -> dict[s
 
 def dsh_patch_yaml(ep: ClientEndpoint) -> str:
     """Generates a Cordis patch YAML block for DeepSeek Harness ($DSH_HOME/profiles/web/cordis.patch.yml)."""
+    is_m5 = "mistral" in ep.model.lower()
     modalities = "[text, image]" if ep.vision_enabled else "[text]"
-    reasoning_default = dsh_effort_default(ep.effort)
+    reasoning_default = dsh_effort_default(ep.effort, mistral5=is_m5)
+    effort_lines = (
+        ["              low: low", "              high: high", "              max: max"]
+        if is_m5
+        else ["              off: none", "              low: low", "              high: high", "              max: max"]
+    )
     lines = [
         "# Add to $DSH_HOME/profiles/web/cordis.patch.yml (default ~/.dsh/profiles/web/cordis.patch.yml)",
         "# Note: if you already have an `llm-pi-ai` entry, merge `basalt-colab` under its `providers:` map.",
@@ -191,10 +198,7 @@ def dsh_patch_yaml(ep: ClientEndpoint) -> str:
         f"            contextWindow: {ep.max_context}",
         "            maxTokens: 32768",
         "            reasoningEfforts:",
-        "              off: none",
-        "              low: low",
-        "              high: high",
-        "              max: max",
+        *effort_lines,
     ]
     return "\n".join(lines) + "\n"
 
@@ -250,11 +254,13 @@ def client_bundle(ep: ClientEndpoint, client: str) -> dict[str, Any]:
 
     env_pairs: tuple[tuple[str, str], ...]
     if c == "dsh":
+        is_m5 = "mistral" in ep.model.lower()
+        dsh_eff_desc = "Mistral 5 Flash efforts (low/high/max)" if is_m5 else "DeepSeek V4.1 efforts (off/low/high/max)"
         env_pairs = (("BASALT_API_KEY", ep.api_key),)
         return {
             "id": "dsh",
             "label": "DeepSeek Harness",
-            "subtitle": "OpenAI-compatible `llm-pi-ai` provider with DeepSeek-V4.1 efforts (off/low/high/max) & Dynamic Vision",
+            "subtitle": f"OpenAI-compatible `llm-pi-ai` provider with {dsh_eff_desc} & Dynamic Vision",
             "file_hint": "~/.dsh/profiles/web/cordis.patch.yml (or $DSH_HOME/profiles/<profile>/cordis.patch.yml)",
             "snippet_lang": "yaml",
             "snippet": dsh_patch_yaml(ep),

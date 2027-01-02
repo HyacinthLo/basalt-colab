@@ -1,6 +1,6 @@
 #!/bin/bash
 # Starts basalt serve detached on $PORT (18081) with native Basalt v0.12.0 v2 schema:
-#   - native shared KV pool (max-running defaults to 1; set 2..64 for concurrent slots; CTX up to 1,048,576)
+#   - native shared KV pool (max-running defaults to 4; set 1 for solo peak or 2..64 for concurrency; CTX defaults to 1,048,576)
 #   - elastic FP8/FP16/INT8 KV, default Host RAM KV on Mistral 5 Flash, Dynamic Vision, 32 GiB Disk Conversation Cache
 set -uo pipefail
 S=/content/src/basalt
@@ -10,8 +10,8 @@ BIN="$S/bin/basalt"
 [ -x "$BIN" ] || BIN="$S/build/bin/basalt"
 export MODEL_FAMILY=${MODEL_FAMILY:-deepseek41}
 export PORT=${PORT:-18081}
-export CTX=${CTX:-262144}
-export MAX_RUNNING=${MAX_RUNNING:-0}
+export CTX=${CTX:-1048576}
+export MAX_RUNNING=${MAX_RUNNING:-4}
 export KV_TYPE=${KV_TYPE:-fp8}
 export KV_RESIDENT=${KV_RESIDENT:-auto}
 export VISION_MODE=${VISION_MODE:-dynamic}

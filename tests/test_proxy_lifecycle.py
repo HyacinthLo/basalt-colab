@@ -292,7 +292,7 @@ class ProxyLifecycleTests(unittest.TestCase):
         self.assertEqual(check["missing"], [])
         self.assertEqual(check["crlf"], [])
         self.assertEqual((check["env"]["CTX"], check["env"]["MAX_RUNNING"], check["env"]["KV_TYPE"], check["env"]["VISION_MODE"]),
-                         ("262144", "0", "fp8", "dynamic"))
+                         ("1048576", "4", "fp8", "dynamic"))
 
         # Once READY, GET / proxies natively to Basalt Web UI while GET /_console stays Control Console!
         warm_root = c.req(method="GET", path="/", auth=False)
@@ -348,7 +348,7 @@ class ProxyLifecycleTests(unittest.TestCase):
         c = Case(self)
         # doctor & config show/path work before starting; ask refuses to silently wake G4 when proxy is off
         self.assertEqual(c.cli("doctor").returncode, 0)
-        self.assertIn("max_context = 262144", c.cli("config", "show").stdout)
+        self.assertIn("max_context = 1048576", c.cli("config", "show").stdout)
         self.assertIn("config.toml", c.cli("config", "path").stdout)
         r_ask_off = c.cli("ask", "hello")
         self.assertNotEqual(r_ask_off.returncode, 0)
@@ -372,7 +372,7 @@ class ProxyLifecycleTests(unittest.TestCase):
         self.assertEqual((cfg_post["applied"]["effort"], cfg_post["restart_required"]), ("max", False))
         self.assertEqual(json.loads(c.req(body={"model": MODEL_ID, "messages": [{"role": "user", "content": "hi"}]}).raw)["effort"], "max")
 
-        cold_toml = new_toml.replace("max_running = 0", "max_running = 3")
+        cold_toml = new_toml.replace("max_running = 4", "max_running = 3")
         cold_post = json.loads(c.req(path="/_control/config", body={"toml": cold_toml}).raw)
         self.assertTrue(cold_post["restart_required"])
         self.assertIn("basalt.max_running", cold_post["cold_changed"])

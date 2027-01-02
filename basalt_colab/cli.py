@@ -627,9 +627,9 @@ def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--quant", help="stq-1.75 (1214 STQ default) | ud-iq1_m (1214 fast boot) | mxfp4 | custom")
     p.add_argument("--pack-url", dest="pack_url", help="override .basalt URL (required for custom)")
     p.add_argument("--kv-resident", dest="kv_resident", help="auto (host RAM on mistral5) | host | 0 (VRAM)")
-    p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")
+    p.add_argument("--profile", help="exact (default: 4 slots, lossless) | solo (1 slot, lossless) | balanced (4 slots, opt-in lossy)")
     p.add_argument("--routing-mode", dest="routing_mode", help="exact (default, lossless) | balanced (opt-in lossy)")
-    p.add_argument("--max-running", dest="max_running", type=int, help="max concurrent slots (0=default 1, 1-64)")
+    p.add_argument("--max-running", dest="max_running", type=int, help="max concurrent slots (default 4; 1=solo, 0=engine default 1, 1-64)")
     p.add_argument("--uncensor-scale", dest="uncensor_scale", type=float, help="refusal-removal multiplier (0.0-2.0)")
     p.add_argument("--alloc-backend", dest="alloc_backend", help="auto (default: MCP first + CLI fallback) | mcp | cli")
     p.add_argument(

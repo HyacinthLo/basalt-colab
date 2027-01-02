@@ -405,17 +405,19 @@ def choose_engram_transcode(
     meta,
     *,
     mode='auto',
-    ctx=262144,
-    max_running=0,
+    ctx=1048576,
+    max_running=4,
 ):
     """Selects streaming Q6_K -> Q5_K / Q4_K Engram transcode when raw Q6_K would spill onto slow SSD.
 
     On Colab G4 (96 GiB VRAM + 176.9 GiB RAM), STQ-1.75 (129.26 GiB backbone, 150.21 GiB Q6_K Engram)
     places 252/384 experts on GPU (84.4 GiB) and 132/384 in RAM (37.5 GiB + 2.2 GiB model.basalt),
     leaving ~130.1 GiB RAM free after /load with ENGRAM_CACHE_MIB=0. Transcoding Q6_K -> Q5_K
-    (125.89 GiB, cos=0.9993 / 28.4 dB) fits 100% in RAM with ~4.25 GiB free post-boot (~3.75 GiB
-    after 13.2K prefill, 0 swap, 0 SSD — cutting 13.2K cold prefill from 12.40s to 2.74s); Q4_K
-    (103.00 GiB) serves as automatic 100%-RAM fallback on smaller VMs or larger ctx / multi-slot KV.
+    (125.89 GiB, cos=0.9993 / 28.4 dB) fits 100% in RAM with ~4.25 GiB free post-boot at 262K x 1
+    (cutting 13.2K cold prefill from 12.40s to 2.74s). DeepSeek-V4.1 FP8 KV lives in VRAM
+    (0.97 GiB @ 1M), so Host RAM growth scales modestly with ctx/slot checkpoint & staging buffers;
+    Q4_K (103.00 GiB, ~27 GiB free RAM) serves as the automatic 100%-RAM choice at >=512K / 1M or
+    multi-slot concurrency (including 1M x 4), avoiding SSD spill.
     """
     m = (mode or 'auto').strip().lower()
     if m in ('off', '0', 'none', 'false') or int(engram_bytes) <= 0:
@@ -440,7 +442,7 @@ def choose_engram_transcode(
     if m == 'auto' and (ram_needed_gib + eng_gib) <= (float(ram_total_gib) - 8.0):
         return None  # raw Q6_K already fits 100% in RAM
 
-    extra_gib = max(0.0, (int(ctx) - 262144) / 262144.0 * 6.0) + max(0, int(max_running) - 1) * 2.0
+    extra_gib = max(0.0, (int(ctx) - 262144) / 262144.0 * 1.5) + max(0, int(max_running) - 1) * 2.0
 
     def _pack_choice(key):
         spec = dict(TRANSCODE_SPECS[key])
@@ -823,8 +825,8 @@ def main():
     ap.add_argument('--disk-free-gib', type=float, default=220.0)
     ap.add_argument('--vram-gib', type=float, default=96.0)
     ap.add_argument('--ram-budget', type=int, default=0)
-    ap.add_argument('--ctx', type=int, default=262144)
-    ap.add_argument('--max-running', type=int, default=0)
+    ap.add_argument('--ctx', type=int, default=1048576)
+    ap.add_argument('--max-running', type=int, default=4)
     ap.add_argument('--engram-transcode', default='auto',
                     help='Streaming Q6_K -> Q5_K/Q4_K full-RAM Engram transcode policy (auto|q5k|q4k|off)')
     ap.add_argument('--engram-transcode-mode', default='',

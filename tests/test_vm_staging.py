@@ -447,12 +447,20 @@ class VmStagingTests(unittest.TestCase):
             self.assertEqual(plan_q5["stage_mode"], "ram+ram")
             self.assertEqual(plan_q5["engram_tail_path"], "")
 
-            # Under 512K ctx, multi-slot concurrency, or tighter VM RAM (<176 GiB), auto falls back to 100%-RAM Q4_K (103 GiB)
-            tc_512k = bj.choose_engram_transcode(bb_bytes, eng_bytes, 176.9, 95.6, q6k_meta, mode="auto", ctx=524288, max_running=0)
+            # Under 512K ctx, default 1M x 4, multi-slot concurrency, or tighter VM RAM (<176 GiB), auto selects 100%-RAM Q4_K (103 GiB)
+            tc_512k = bj.choose_engram_transcode(bb_bytes, eng_bytes, 176.9, 95.6, q6k_meta, mode="auto", ctx=524288, max_running=1)
             self.assertIsNotNone(tc_512k)
             assert tc_512k is not None
             self.assertEqual(tc_512k["mode"], "q6k_to_q4k")
             self.assertEqual(tc_512k["dst_bytes"], rows * 144)
+
+            tc_1m_4 = bj.choose_engram_transcode(bb_bytes, eng_bytes, 176.9, 95.6, q6k_meta, mode="auto", ctx=1048576, max_running=4)
+            self.assertIsNotNone(tc_1m_4)
+            assert tc_1m_4 is not None
+            self.assertEqual(tc_1m_4["mode"], "q6k_to_q4k")
+            plan_q4 = bj.plan_storage(bb_bytes, tc_1m_4["dst_bytes"], 176.9, 220.0, vram_gib=95.6, ram_engram_reserve_gib=4.0)
+            self.assertEqual(plan_q4["stage_mode"], "ram+ram")
+            self.assertEqual(plan_q4["engram_tail_path"], "")
 
             tc_tight = bj.choose_engram_transcode(bb_bytes, eng_bytes, 175.0, 95.6, q6k_meta, mode="auto", ctx=262144, max_running=0)
             self.assertIsNotNone(tc_tight)
