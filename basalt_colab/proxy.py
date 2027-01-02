@@ -35,8 +35,10 @@ from basalt_colab.proc import Logger, read_api_key, read_bytes, redact, release_
 from basalt_colab.usage import UsageLedger
 
 MAX_BODY = 64 << 20
-SSE_KEEPALIVE_S = 15.0  # Emit SSE comment heartbeats well under Cloudflare's 100s origin read timeout.
-CONSOLE_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=86400"
+SSE_KEEPALIVE_S = 15.0  # Mid-stream & post-boot SSE heartbeat interval (well under Cloudflare's 100s timeout).
+SSE_PREHEADER_KEEPALIVE_S = 50.0  # Delay synthetic HTTP 200 SSE headers so slow 4xx/429/503 & native headers pass intact.
+SSE_STREAM_PATHS = frozenset({"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"})
+CONSOLE_CACHE_CONTROL = "public, no-cache"  # Cacheable with mandatory ETag revalidation (0-byte 304, zero post-upgrade skew).
 HOP = {
     "connection", "keep-alive", "proxy-connection", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade", "content-length",
@@ -610,7 +612,7 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
             return
         self.send_header("Access-Control-Allow-Origin", "*")
         if preflight:
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
             asked = self.headers.get("Access-Control-Request-Headers")
             self.send_header(
                 "Access-Control-Allow-Headers",
@@ -660,6 +662,7 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
         self.send_cors()
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
@@ -765,6 +768,7 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
             return self.send_console(head_only=True, cacheable=False)
         self.send_response(405)
         self.send_header("Allow", "GET, POST, OPTIONS")
+        self.send_cors()
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -856,11 +860,13 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
 
     def held(self, body: bytes) -> None:
         mgr = self.server.mgr
+        path = urllib.parse.urlsplit(self.path).path
         stream = False
-        try:
-            stream = bool(json.loads(body).get("stream")) if body else False
-        except (ValueError, AttributeError):
-            pass
+        if body and path in SSE_STREAM_PATHS:
+            try:
+                stream = bool(json.loads(body).get("stream"))
+            except (ValueError, AttributeError):
+                pass
         if mgr.enter():
             try:
                 return self.forward(body, want_sse=stream)
@@ -897,6 +903,59 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
         finally:
             mgr.leave()
 
+    def _wait_upstream_headers(
+        self,
+        c: http.client.HTTPConnection,
+        *,
+        sse: bool,
+        want_sse: bool,
+        aborted: list[bool],
+        abort_r: socket.socket,
+    ) -> tuple[bool, bool]:
+        """Wait for upstream response headers, emitting SSE keepalives before proxy timeouts.
+
+        Returns (sse_open, client_aborted). Uses SSE_PREHEADER_KEEPALIVE_S before headers so
+        normal 4xx/429/503 statuses and upstream headers (X-Request-Id, X-Basalt-Image-Session)
+        pass through intact, then switches to SSE_KEEPALIVE_S once SSE is open. Registers abort_r
+        alongside c.sock so client disconnects wake immediately (<1 ms) on Linux epoll and Windows.
+        """
+        sock = c.sock
+        if not (sse or want_sse) or sock is None:
+            return sse, aborted[0]
+        if (sse and SSE_KEEPALIVE_S <= 0) or (not sse and SSE_PREHEADER_KEEPALIVE_S <= 0):
+            return sse, aborted[0]
+        wait_deadline = time.monotonic() + UPSTREAM_TIMEOUT
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(abort_r, selectors.EVENT_READ, "abort")
+                sel.register(sock, selectors.EVENT_READ, "upstream")
+                while not aborted[0]:
+                    rem = wait_deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("upstream response header timeout")
+                    step = SSE_KEEPALIVE_S if sse else SSE_PREHEADER_KEEPALIVE_S
+                    if step <= 0:
+                        step = rem
+                    events = sel.select(timeout=min(step, rem))
+                    if events:
+                        if aborted[0] or any(key.data == "abort" for key, _ in events):
+                            return sse, True
+                        break
+                    if aborted[0]:
+                        return sse, True
+                    try:
+                        if not sse:
+                            self.start_chunked("text/event-stream")
+                            sse = True
+                        self.chunk(b": keepalive\n\n")
+                    except OSError:
+                        return sse, True
+        except (OSError, ValueError):
+            if aborted[0]:
+                return sse, True
+            raise
+        return sse, aborted[0]
+
     def forward(self, body: bytes | None, sse: bool = False, want_sse: bool = False) -> None:
         mgr = self.server.mgr
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
@@ -904,6 +963,15 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
         cur_conn: list[http.client.HTTPConnection | None] = [None]
         aborted = [False]
         wake_r, wake_w = socket.socketpair()
+        abort_r, abort_w = socket.socketpair()
+
+        def signal_abort() -> None:
+            aborted[0] = True
+            try:
+                abort_w.send(b"\x01")
+            except OSError:
+                pass
+            abort_upstream(cur_conn[0])
 
         def watch_client() -> None:
             sock = self.connection
@@ -917,13 +985,11 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
                                 return
                             try:
                                 if sock.recv(1, socket.MSG_PEEK) == b"":
-                                    aborted[0] = True
-                                    abort_upstream(cur_conn[0])
+                                    signal_abort()
                                     return
                                 return
                             except (ConnectionError, TimeoutError):
-                                aborted[0] = True
-                                abort_upstream(cur_conn[0])
+                                signal_abort()
                                 return
             except (OSError, ValueError):
                 return
@@ -933,7 +999,8 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
                 except OSError:
                     pass
 
-        threading.Thread(target=watch_client, daemon=True).start()
+        watch_th = threading.Thread(target=watch_client, daemon=True)
+        watch_th.start()
         conn: http.client.HTTPConnection | None = None
         try:
             for attempt in range(2):
@@ -945,38 +1012,10 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
                 cur_conn[0] = c
                 try:
                     c.request(self.command, self.path, body=body, headers=headers)
-                    sock = c.sock
-                    if (sse or want_sse) and sock is not None and SSE_KEEPALIVE_S > 0:
-                        wait_deadline = time.monotonic() + UPSTREAM_TIMEOUT
-                        try:
-                            with selectors.DefaultSelector() as sel:
-                                sel.register(sock, selectors.EVENT_READ)
-                                while not aborted[0]:
-                                    rem = wait_deadline - time.monotonic()
-                                    if rem <= 0:
-                                        raise TimeoutError("upstream response header timeout")
-                                    if sel.select(timeout=min(SSE_KEEPALIVE_S, rem)):
-                                        break
-                                    if aborted[0]:
-                                        self.close_connection = True
-                                        c.close()
-                                        return
-                                    try:
-                                        if not sse:
-                                            self.start_chunked("text/event-stream")
-                                            sse = True
-                                        self.chunk(b": keepalive\n\n")
-                                    except OSError:
-                                        self.close_connection = True
-                                        c.close()
-                                        return
-                        except ValueError:
-                            if aborted[0]:
-                                self.close_connection = True
-                                c.close()
-                                return
-                            raise
-                    if aborted[0]:
+                    sse, client_aborted = self._wait_upstream_headers(
+                        c, sse=sse, want_sse=want_sse, aborted=aborted, abort_r=abort_r,
+                    )
+                    if client_aborted:
                         self.close_connection = True
                         c.close()
                         return
@@ -1005,14 +1044,20 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
                 return
             self.send_response(resp.status, resp.reason)
             has_acao = False
+            has_xab = False
             for k, v in resp.getheaders():
-                if k.lower() not in HOP:
-                    if k.lower() == "access-control-allow-origin":
+                kl = k.lower()
+                if kl not in HOP:
+                    if kl == "access-control-allow-origin":
                         has_acao = True
+                    elif kl == "x-accel-buffering":
+                        has_xab = True
                     self.send_header(k, v)
             if not has_acao:
                 self.send_cors()
             is_sse_resp = "text/event-stream" in (resp.getheader("Content-Type") or "").lower()
+            if is_sse_resp and not has_xab:
+                self.send_header("X-Accel-Buffering", "no")
             n = resp.getheader("Content-Length")
             if self.command == "HEAD":
                 if n is not None and not resp.chunked:
@@ -1022,7 +1067,7 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
             if n is not None and not resp.chunked:
                 self.send_header("Content-Length", n)
                 self.end_headers()
-                self.pipe(resp, False)
+                self.pipe(resp, False, aborted=aborted)
             else:
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
@@ -1041,10 +1086,12 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
                 wake_w.send(b"\x01")
             except OSError:
                 pass
-            try:
-                wake_w.close()
-            except OSError:
-                pass
+            watch_th.join(timeout=1.0)
+            for s in (wake_w, abort_r, abort_w):
+                try:
+                    s.close()
+                except OSError:
+                    pass
             if conn is not None:
                 conn.close()
 
@@ -1059,6 +1106,9 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
     ) -> None:
         if not (chunked and sse_keepalive and SSE_KEEPALIVE_S > 0):
             while True:
+                if aborted is not None and aborted[0]:
+                    self.close_connection = True
+                    return
                 data = resp.read1(65536) if chunked else resp.read(65536)
                 if not data:
                     break
@@ -1066,6 +1116,9 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
                     self.chunk(data)
                 else:
                     self.wfile.write(data)
+            if aborted is not None and aborted[0]:
+                self.close_connection = True
+                return
             if chunked:
                 self.wfile.write(b"0\r\n\r\n")
             return
@@ -1097,7 +1150,7 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
                         if hb:
                             try:
                                 self.chunk(hb)
-                                last_write[0] = now
+                                last_write[0] = time.monotonic()
                                 tail[0] = (t + hb)[-4:]
                             except OSError:
                                 client_err[0] = True
@@ -1115,20 +1168,24 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
         ka_thread.start()
         try:
             while True:
+                if aborted is not None and aborted[0]:
+                    break
                 data = resp.read1(65536)
                 if not data:
                     break
                 with write_lock:
+                    if client_err[0] or (aborted is not None and aborted[0]):
+                        break
                     self.chunk(data)
                     last_write[0] = time.monotonic()
                     tail[0] = (tail[0] + data)[-4:]
         finally:
             ka_stop.set()
             ka_thread.join(timeout=2.0)
-        if client_err[0]:
-            self.close_connection = True
-            return
         with write_lock:
+            if client_err[0] or (aborted is not None and aborted[0]):
+                self.close_connection = True
+                return
             self.wfile.write(b"0\r\n\r\n")
 
 

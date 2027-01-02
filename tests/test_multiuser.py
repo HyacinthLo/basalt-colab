@@ -300,8 +300,11 @@ class MultiUserControlTests(unittest.TestCase):
 
     def test_sse_keepalive_prefill_midstream_and_fast_error(self) -> None:
         import http.server
+        import socket
         import socketserver
         import time
+
+        up_stop = threading.Event()
 
         class _MockUpstream(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -321,10 +324,36 @@ class MultiUserControlTests(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(err)
                     return
-                if mode == "slow_prefill":
-                    time.sleep(0.32)
+                if mode == "delayed_429":
+                    time.sleep(0.16)
+                    err = json.dumps({"error": {"message": "queue full"}}).encode()
+                    self.send_response(429)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Retry-After", "5")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                if mode == "count_tokens_slow":
+                    time.sleep(0.40)
+                    out = json.dumps({"input_tokens": 42}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
+                if mode == "disconnect_wait":
+                    up_stop.wait(5.0)
+                    return
+                if mode == "moderate_headers":
+                    time.sleep(0.16)
+                elif mode == "slow_prefill":
+                    time.sleep(0.42)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
+                self.send_header("X-Request-Id", "req-upstream-123")
+                self.send_header("X-Basalt-Image-Session", "img-sess-9")
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
 
@@ -332,22 +361,22 @@ class MultiUserControlTests(unittest.TestCase):
                     self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                     self.wfile.flush()
 
-                if mode == "slow_prefill":
+                if mode in ("slow_prefill", "moderate_headers"):
                     send_chunk(b'data: {"ok":1}\n\n')
                     send_chunk(b"data: [DONE]\n\n")
                 elif mode == "mid_pause":
                     send_chunk(b'data: {"p":1}\n\n')
-                    time.sleep(0.32)
+                    time.sleep(0.24)
                     send_chunk(b'data: {"p":2}\n\n')
                     send_chunk(b"data: [DONE]\n\n")
                 elif mode == "partial_line":
                     send_chunk(b'data: {"part":')
-                    time.sleep(0.28)
+                    time.sleep(0.22)
                     send_chunk(b'"ok"}\n\n')
                     send_chunk(b"data: [DONE]\n\n")
                 elif mode == "multiline_event":
                     send_chunk(b"event: content_block_delta\n")
-                    time.sleep(0.32)
+                    time.sleep(0.24)
                     send_chunk(b'data: {"delta":"ok"}\n\n')
                     send_chunk(b"data: [DONE]\n\n")
                 self.wfile.write(b"0\r\n\r\n")
@@ -356,47 +385,117 @@ class MultiUserControlTests(unittest.TestCase):
         up = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _MockUpstream)
         up_th = threading.Thread(target=up.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         up_th.start()
-        self.addCleanup(lambda: (up.shutdown(), up.server_close(), up_th.join(timeout=2)))
+        self.addCleanup(lambda: (up_stop.set(), up.shutdown(), up.server_close(), up_th.join(timeout=2)))
 
         with self.mgr.cond:
             self.mgr.state = lifecycle.VmState.READY
             self.mgr.tunnel_ok = True
             self.mgr.port = up.server_address[1]
 
-        with mock.patch.object(proxy, "SSE_KEEPALIVE_S", 0.1):
-            # 1. Slow prefill (> SSE_KEEPALIVE_S): emits SSE keepalive before first token
-            st1, body1 = self._req("POST", "/v1/chat/completions", {"stream": True, "mode": "slow_prefill"})
+        def _raw_post(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, str], str]:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            hdrs = {
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            }
+            conn.request("POST", path, body=json.dumps(payload).encode(), headers=hdrs)
+            r = conn.getresponse()
+            raw = r.read().decode("utf-8", "replace")
+            res_hdrs = {k.lower(): v for k, v in r.getheaders()}
+            conn.close()
+            return r.status, res_hdrs, raw
+
+        with (
+            mock.patch.object(proxy, "SSE_KEEPALIVE_S", 0.08),
+            mock.patch.object(proxy, "SSE_PREHEADER_KEEPALIVE_S", 0.28),
+        ):
+            # 1. Very slow prefill (> SSE_PREHEADER_KEEPALIVE_S): emits synthetic SSE + X-Accel-Buffering: no + keepalive
+            st1, h1, body1 = _raw_post("/v1/chat/completions", {"stream": True, "mode": "slow_prefill"})
             self.assertEqual(st1, 200)
-            self.assertIn(": keepalive\n\n", str(body1))
-            self.assertIn('data: {"ok":1}\n\n', str(body1))
-            self.assertIn("data: [DONE]\n\n", str(body1))
+            self.assertEqual(h1.get("x-accel-buffering"), "no")
+            self.assertIn(": keepalive\n\n", body1)
+            self.assertIn('data: {"ok":1}\n\n', body1)
+            self.assertIn("data: [DONE]\n\n", body1)
 
-            # 2. Mid-stream pause (> SSE_KEEPALIVE_S): emits keepalive between complete SSE frames
-            st2, body2 = self._req("POST", "/v1/chat/completions", {"stream": True, "mode": "mid_pause"})
+            # 2. Moderate header delay (SSE_KEEPALIVE_S < dt < SSE_PREHEADER_KEEPALIVE_S):
+            #    MUST preserve native upstream headers (X-Request-Id, X-Basalt-Image-Session) + add X-Accel-Buffering: no
+            st_mh, h_mh, body_mh = _raw_post("/v1/chat/completions", {"stream": True, "mode": "moderate_headers"})
+            self.assertEqual(st_mh, 200)
+            self.assertEqual(h_mh.get("x-request-id"), "req-upstream-123")
+            self.assertEqual(h_mh.get("x-basalt-image-session"), "img-sess-9")
+            self.assertEqual(h_mh.get("x-accel-buffering"), "no")
+            self.assertNotIn(": keepalive", body_mh)
+            self.assertIn('data: {"ok":1}\n\n', body_mh)
+
+            # 3. Delayed 429 (SSE_KEEPALIVE_S < dt < SSE_PREHEADER_KEEPALIVE_S): preserves HTTP 429 & Retry-After
+            st_429, h_429, body_429 = _raw_post("/v1/chat/completions", {"stream": True, "mode": "delayed_429"})
+            self.assertEqual(st_429, 429)
+            self.assertEqual(h_429.get("retry-after"), "5")
+            self.assertEqual(json.loads(body_429), {"error": {"message": "queue full"}})
+
+            # 4. Non-SSE endpoint (/v1/messages/count_tokens) is NOT hijacked into SSE even with stream=True
+            st_ct, h_ct, body_ct = _raw_post("/v1/messages/count_tokens", {"stream": True, "mode": "count_tokens_slow"})
+            self.assertEqual(st_ct, 200)
+            self.assertIn("application/json", h_ct.get("content-type", ""))
+            self.assertEqual(json.loads(body_ct), {"input_tokens": 42})
+
+            # 5. Mid-stream pause (> SSE_KEEPALIVE_S): emits keepalive between complete SSE frames
+            st2, h2, body2 = _raw_post("/v1/chat/completions", {"stream": True, "mode": "mid_pause"})
             self.assertEqual(st2, 200)
-            self.assertIn(": keepalive\n\n", str(body2))
-            self.assertIn('data: {"p":1}\n\n', str(body2))
-            self.assertIn('data: {"p":2}\n\n', str(body2))
+            self.assertEqual(h2.get("x-accel-buffering"), "no")
+            self.assertIn(": keepalive\n\n", body2)
+            self.assertIn('data: {"p":1}\n\n', body2)
+            self.assertIn('data: {"p":2}\n\n', body2)
 
-            # 3. Pause mid-line (no trailing newline yet): MUST NOT corrupt the in-flight JSON line
-            st3, body3 = self._req("POST", "/v1/chat/completions", {"stream": True, "mode": "partial_line"})
+            # 6. Pause mid-line (no trailing newline yet): MUST NOT corrupt the in-flight JSON line
+            st3, _, body3 = _raw_post("/v1/chat/completions", {"stream": True, "mode": "partial_line"})
             self.assertEqual(st3, 200)
-            self.assertNotIn(": keepalive", str(body3))
-            self.assertIn('data: {"part":"ok"}\n\n', str(body3))
+            self.assertNotIn(": keepalive", body3)
+            self.assertIn('data: {"part":"ok"}\n\n', body3)
 
-            # 4. Multi-line SSE event split after event: line: emits single-line `: keepalive\n`
+            # 7. Multi-line SSE event split after event: line: emits single-line `: keepalive\n`
             #    WITHOUT inserting a blank line `\n\n` that would prematurely dispatch an empty event.
-            st4m, body4m = self._req("POST", "/v1/messages", {"stream": True, "mode": "multiline_event"})
+            st4m, _, body4m = _raw_post("/v1/messages", {"stream": True, "mode": "multiline_event"})
             self.assertEqual(st4m, 200)
-            body4m_s = str(body4m)
-            self.assertIn("event: content_block_delta\n: keepalive\n", body4m_s)
-            self.assertNotIn("event: content_block_delta\n: keepalive\n\n", body4m_s)
-            self.assertIn('data: {"delta":"ok"}\n\n', body4m_s)
+            self.assertIn("event: content_block_delta\n: keepalive\n", body4m)
+            self.assertNotIn("event: content_block_delta\n: keepalive\n\n", body4m)
+            self.assertIn('data: {"delta":"ok"}\n\n', body4m)
 
-            # 5. Fast 400 error (< SSE_KEEPALIVE_S): preserves native HTTP 400 status & JSON body
-            st4, body4 = self._req("POST", "/v1/chat/completions", {"stream": True, "mode": "fast_400"})
+            # 8. Fast 400 error: preserves native HTTP 400 status & JSON body
+            st4, _, body4 = _raw_post("/v1/chat/completions", {"stream": True, "mode": "fast_400"})
             self.assertEqual(st4, 400)
-            self.assertEqual(body4, {"error": {"message": "bad request"}})
+            self.assertEqual(json.loads(body4), {"error": {"message": "bad request"}})
+
+        # 9. Client disconnect during Phase A wakes immediately via abort_r (NOT waiting SSE_PREHEADER_KEEPALIVE_S)
+        with mock.patch.object(proxy, "SSE_PREHEADER_KEEPALIVE_S", 10.0):
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            payload_b = json.dumps({"stream": True, "mode": "disconnect_wait"}).encode()
+            req_b = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Authorization: Bearer {self.api_key}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload_b)}\r\n\r\n"
+            ).encode() + payload_b
+            s.sendall(req_b)
+            # Wait briefly for proxy to enter Phase A (mgr.active > 0), then hang up immediately
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with self.mgr.cond:
+                    if self.mgr.active > 0:
+                        break
+                time.sleep(0.02)
+            self.assertGreater(self.mgr.active, 0)
+            t_close = time.monotonic()
+            s.close()
+            while time.monotonic() - t_close < 2.0:
+                with self.mgr.cond:
+                    if self.mgr.active == 0:
+                        break
+                time.sleep(0.02)
+            release_dt = time.monotonic() - t_close
+            self.assertEqual(self.mgr.active, 0)
+            self.assertLess(release_dt, 1.5, f"Phase A disconnect took {release_dt:.2f}s (epoll stall!)")
 
 
 if __name__ == "__main__":

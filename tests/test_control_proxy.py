@@ -283,6 +283,7 @@ class ControlProxyTests(unittest.TestCase):
             self.assertEqual(b1, raw_expected)
             etag = r1.getheader("ETag") or ""
             self.assertTrue(etag.startswith('W/"') and etag.endswith('"'), etag)
+            self.assertEqual(proxy.CONSOLE_CACHE_CONTROL, "public, no-cache")
             self.assertEqual(r1.getheader("Cache-Control"), proxy.CONSOLE_CACHE_CONTROL)
             self.assertEqual(r1.getheader("Vary"), "Accept-Encoding")
             self.assertIsNone(r1.getheader("Content-Encoding"))
