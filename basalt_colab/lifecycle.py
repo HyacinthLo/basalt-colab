@@ -82,7 +82,6 @@ STEPS = (
     ("stage0", r"stage0: ", "fast local NVMe scratch detected"),
     ("plan", r"storage plan mode=", "storage layout planned"),
     ("patch", r"abliteration edit fetched", "abliteration edit downloaded"),
-    ("engram_tail", r"engram tail done", "Engram SSD tail downloaded (parallel)"),
     ("model", r"backbone fetched \([^)]+\)", "model backbone downloaded"),
     ("flash_stage", r"flash staged \(", "Mistral 5 Flash staged (vfile/NVMe)"),
     ("build", r"basalt built", "Basalt built / ready"),
@@ -90,9 +89,7 @@ STEPS = (
     ("engram_meta", r"engram meta patched ", "Engram meta prepared for full-RAM transcode"),
     ("loaded", r"weights loaded", "model loaded onto GPU + RAM"),
     ("pinned", r"pin: ", "backbone storage punched & reclaimed"),
-    ("engram_finalize", r"engram finalize ", "Engram RAM windows sized"),
-    ("engram", r"engram (?:RAM windows )?done", "Engram table loaded"),
-    ("engram_delta", r"engram tail delta done", "Engram SSD delta downloaded"),
+    ("engram", r"engram done", "Engram table loaded"),
     ("warm", r"first token", "warmup answer done"),
 )
 LATER = (

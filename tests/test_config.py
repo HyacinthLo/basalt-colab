@@ -660,14 +660,13 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertNotIn("ENABLE_WAVE", boot_sh)
 
     def test_alloc_error_regexes_pacing_and_sessions(self) -> None:
-        # 6) lifecycle.STEPS matches ram+ram and hybrid multi-window timeline lines
+        # 6) lifecycle.STEPS matches strict ram+ram timeline lines
         from basalt_colab import allocator, clients, diagnostics, lifecycle
         step_pats = {k: pat for k, pat, _ in lifecycle.STEPS}
         self.assertRegex("1s 00:00:01 stage0: selected fast local scratch /mnt/nvme/basalt_scratch", step_pats["stage0"])
-        self.assertRegex("45s 00:00:45 engram finalize (avail=88.0 GiB): ram=82.94 GiB (2 win)", step_pats["engram_finalize"])
-        self.assertRegex("70s 00:01:10 engram RAM windows done", step_pats["engram"])
         self.assertRegex("70s 00:01:10 engram done (/mnt/ram/engram.bin)", step_pats["engram"])
-        self.assertRegex("85s 00:01:25 engram tail delta done (/content/engram_tail.bin)", step_pats["engram_delta"])
+        for removed in ("engram_tail", "engram_finalize", "engram_delta"):
+            self.assertNotIn(removed, step_pats)
 
         # Regression: random Colab notebook hashes containing hex status codes must NOT false-match
         self.assertIsNone(diagnostics.PERMANENT_ALLOC_ERR_RE.search(
@@ -877,7 +876,8 @@ class ConfigAndUnitTests(unittest.TestCase):
         fresh_p = paths.Paths(self.tmp / "fresh_cfg", self.tmp / "fresh_state", self.p.vm_dir)
         fresh_p.ensure_dirs()
         fresh_p.ssh_key.write_text("dummy", encoding="utf-8")
-        with mock.patch.object(tui, "find_tool", return_value="/usr/bin/true"), \
+        with mock.patch.object(tui, "find_tool", return_value=str(fresh_p.ssh_key)), \
+             mock.patch.object(tui, "colab_present", return_value=True), \
              mock.patch.object(tui, "colab_usage", return_value=(100.0, "")):
             tui.ensure_setup(fresh_p, config.Config(), m)
         self.assertTrue(fresh_p.key_file.read_text(encoding="utf-8").strip().startswith("sk-basalt-"))

@@ -109,8 +109,8 @@ class VmStagingTests(unittest.TestCase):
             for i, (name, soff, sbytes) in enumerate(sections):
                 struct.pack_into("<64sQQ", hdr, 64 + i * 128, name.encode(), soff, sbytes)
             fb, parsed = bj.parse_header(bytes(hdr))
-            bb_jobs, eng_jobs, tail_jobs = bj.build_jobs("https://example.test/m.basalt", fb, parsed, "/mnt/ram/model.basalt", "/mnt/ram/engram.bin")
-            self.assertEqual((len(eng_jobs), len(tail_jobs)), (1, 0))
+            bb_jobs, eng_jobs = bj.build_jobs("https://example.test/m.basalt", fb, parsed, "/mnt/ram/model.basalt", "/mnt/ram/engram.bin")
+            self.assertEqual(len(eng_jobs), 1)
             self.assertEqual(sum(j["size"] for j in bb_jobs), 65536 + 4096 + 1048576 + 262144 + 65536 + 4194304)
 
             # Single-file BASALTMF v3 (e.g. DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt) parses cleanly; multi-part v3 fails fast
@@ -124,19 +124,6 @@ class VmStagingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bj.parse_header(bytes(hdr_v3_multi))
 
-
-            # Split Engram build_jobs produces contiguous head + tail summing to total engram
-            _, head_j, split_tail_j = bj.build_jobs(
-                "https://example.test/m.basalt", fb, parsed,
-                "/mnt/ram/model.basalt", "/mnt/ram/engram.bin",
-                engram_tail_dest="/content/engram_tail.bin", engram_head_bytes=12582912,
-            )
-            self.assertEqual((len(head_j), len(split_tail_j)), (1, 1))
-            self.assertEqual(head_j[0]["src_off"], 8388608)
-            self.assertEqual(head_j[0]["size"], 12582912)
-            self.assertEqual(split_tail_j[0]["src_off"], 8388608 + 12582912)
-            self.assertEqual(head_j[0]["size"] + split_tail_j[0]["size"], 16777216)
-
             if sys.platform.startswith("linux"):
                 pf = self.tmp / "punch.basalt"
                 with pf.open("wb") as f:
@@ -144,43 +131,32 @@ class VmStagingTests(unittest.TestCase):
                     f.seek(1179648)
                     f.write(b"\xAA" * 262144)
                 self.assertEqual(bj.punch_sections(str(pf), {"dspark/gguf"}), 262144)
-                ok_p, before_b, after_b, rc_p, _ = bj.test_punch_support(str(self.tmp))
-                self.assertTrue(ok_p, f"punch probe failed: before={before_b} after={after_b} rc={rc_p}")
 
-            # Storage planner across real Colab G4 specs (95.6 GiB VRAM, 176.9 GiB RAM, 236 GiB disk)
+            # Storage planner enforces strict 100% VRAM+RAM full residency on Colab G4 (95.6 GiB VRAM, 176.9 GiB RAM)
             GIB = 1024 ** 3
-            p_iq1 = bj.plan_storage(int(139.1 * GIB), int(103.0 * GIB), ram_total_gib=176.9, disk_free_gib=236.0, vram_gib=95.6)
-            self.assertEqual((p_iq1["stage_mode"], p_iq1["model_path"], p_iq1["engram_path"], p_iq1["engram_tail_path"]),
-                             ("ram+ram", "/mnt/ram/model.basalt", "/mnt/ram/engram.bin", ""))
-            self.assertEqual(p_iq1["engram_tail_bytes"], 0)
+            p_iq1 = bj.plan_storage(int(139.1 * GIB), int(103.0 * GIB), ram_total_gib=176.9, vram_gib=95.6)
+            self.assertEqual((p_iq1["stage_mode"], p_iq1["model_path"], p_iq1["engram_path"], p_iq1["punch_file"]),
+                             ("ram+ram", "/mnt/ram/model.basalt", "/mnt/ram/engram.bin", "/mnt/ram/model.basalt"))
 
-            p_iq2 = bj.plan_storage(int(162.85 * GIB), int(103.0 * GIB), ram_total_gib=176.9, disk_free_gib=236.0, vram_gib=95.6)
-            self.assertEqual((p_iq2["stage_mode"], p_iq2["model_path"], p_iq2["engram_path"], p_iq2["engram_tail_path"], p_iq2["parallel_tail"]),
-                             ("ram+hybrid", "/mnt/ram/model.basalt", "/mnt/ram/engram.bin", "/content/engram_tail.bin", True))
-            self.assertEqual(p_iq2["engram_head_bytes"] % 4096, 0)
-            self.assertGreaterEqual(p_iq2["engram_head_bytes"], int(75 * GIB))
-            self.assertLessEqual(p_iq2["engram_tail_bytes"], int(28 * GIB))
-            self.assertEqual(p_iq2["engram_head_bytes"] + p_iq2["engram_tail_bytes"], int(103.0 * GIB))
+            # Zero-Engram pack fitting VRAM+RAM succeeds cleanly with empty engram_path
+            p_noeng = bj.plan_storage(int(139.1 * GIB), 0, ram_total_gib=176.9, vram_gib=95.6)
+            self.assertEqual((p_noeng["stage_mode"], p_noeng["engram_path"]), ("ram+ram", ""))
 
-            # Larger custom pack (> tmpfs, <= VRAM+RAM zero-SSD-expert cap) stays on ssd+hybrid
-            p_ssd = bj.plan_storage(
-                int(205.0 * GIB), int(103.0 * GIB), ram_total_gib=176.9, disk_free_gib=236.0, vram_gib=95.6,
-            )
-            self.assertEqual(
-                (p_ssd["stage_mode"], p_ssd["model_path"], p_ssd["engram_path"], p_ssd["engram_tail_path"], p_ssd["parallel_tail"]),
-                ("ssd+hybrid", "/content/model.basalt", "/mnt/ram/engram.bin", "/content/engram_tail.bin", False),
-            )
+            # Any pack that would spill Engram or backbone to Colab's slow virtual disk MUST fail fast
+            with self.assertRaisesRegex(RuntimeError, "hybrid/SSD spillover is disabled"):
+                bj.plan_storage(int(162.85 * GIB), int(103.0 * GIB), ram_total_gib=176.9, vram_gib=95.6)
+            with self.assertRaisesRegex(RuntimeError, "disk spillover is disabled"):
+                bj.plan_storage(int(205.0 * GIB), int(103.0 * GIB), ram_total_gib=176.9, vram_gib=95.6)
+            with self.assertRaisesRegex(RuntimeError, "disk spillover is disabled"):
+                bj.plan_storage(int(294.2 * GIB), int(104.4 * GIB), ram_total_gib=176.9, vram_gib=95.6)
 
-            # Zero-Engram pack build_jobs returns empty engram lists cleanly
+            # Zero-Engram pack build_jobs returns empty engram list cleanly
             noeng_secs = [s for s in parsed if s["name"] != "engram"]
-            bb_ne, eng_ne, tail_ne = bj.build_jobs(
+            bb_ne, eng_ne = bj.build_jobs(
                 "https://example.test/m.basalt", fb, noeng_secs, "/mnt/ram/model.basalt", "",
             )
-            self.assertEqual((len(eng_ne), len(tail_ne)), (0, 0))
+            self.assertEqual(len(eng_ne), 0)
             self.assertEqual(sum(j["size"] for j in bb_ne), 65536 + 4096 + 1048576 + 262144 + 65536 + 4194304)
-
-            with self.assertRaises(RuntimeError):
-                bj.plan_storage(int(294.2 * GIB), int(104.4 * GIB), ram_total_gib=176.9, disk_free_gib=236.0, vram_gib=95.6)
 
         finally:
             sys.path.remove(str(self.p.vm_dir))
@@ -252,152 +228,83 @@ class VmStagingTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_stage0_and_multiwindow_engram_planner(self) -> None:
-        sys.path.insert(0, str(self.p.vm_dir))
-        try:
-            bj = importlib.import_module("basalt_jobs")
-            GIB = bj.GIB
+    def test_strict_vram_ram_only_contracts(self) -> None:
+        GIB = 1024 ** 3
+        rows = 768_022_850
+        bb_bytes = int(129.26 * GIB)
+        eng_bytes = rows * 210
+        meta_raw = json.dumps(
+            {"engram": {"type": "Q6_K", "type_id": 14, "row_bytes": 210, "row_values": 256, "rows": rows}},
+        ).encode("utf-8")
+        hdr = bytearray(65536)
+        meta_off = 65536
+        exp_off = meta_off + len(meta_raw)
+        exp_bytes = bb_bytes - 65536 - len(meta_raw)
+        eng_off = exp_off + exp_bytes
+        total_bytes = eng_off + eng_bytes
+        struct.pack_into("<8sIIQBB", hdr, 0, b"BASALTMF", 3, 3, total_bytes, 0, 0)
+        struct.pack_into("<64sQQ", hdr, 64, b"meta", meta_off, len(meta_raw))
+        struct.pack_into("<64sQQ", hdr, 64 + 128, b"experts", exp_off, exp_bytes)
+        struct.pack_into("<64sQQ", hdr, 64 + 256, b"engram", eng_off, eng_bytes)
+        hdr_cache = self.tmp / "hdr.bin"
+        meta_cache = self.tmp / "meta.json"
+        hdr_cache.write_bytes(bytes(hdr))
+        meta_cache.write_bytes(meta_raw)
 
-            def make_meta(row_bytes: int) -> tuple[dict, int]:
-                # Exact DeepSeek-V4.1-Flash 48-head shape: 2 layers x 3 orders (2/3/4-gram) x 8 heads (~16M rows/head)
-                per_head = 16_000_476
-                offsets = [i * per_head for i in range(48)]
-                vocabs = [per_head] * 48
-                total_rows = 48 * per_head
-                total_bytes = total_rows * row_bytes
-                meta = {
-                    "engram": {
-                        "rows": total_rows,
-                        "row_bytes": row_bytes,
-                        "bytes": total_bytes,
-                        "ple.layers": [1, 14],
-                        "ple.ngram_size": 4,
-                        "ple.heads_per_ngram": 8,
-                        "ple.head_offsets": offsets,
-                        "ple.head_vocab_sizes": vocabs,
-                    }
-                }
-                return meta, total_bytes
+        # CLI --plan succeeds in pure ram+ram with automatic Q4_K transcode at 1M x 4
+        r_ok = subprocess.run(
+            [
+                sys.executable, str(self.p.vm_dir / "basalt_jobs.py"), "--plan",
+                "--quant", "stq-1.75", "--url", "https://example.invalid/stq.basalt",
+                "--header-cache", str(hdr_cache), "--meta-cache", str(meta_cache),
+                "--ram-total-gib", "176.9", "--vram-gib", "95.6",
+                "--ctx", "1048576", "--max-running", "4", "--engram-transcode", "auto",
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn("export STAGE_MODE=ram+ram", r_ok.stdout)
+        self.assertIn("export ENGRAM_PATH=/mnt/ram/engram.bin", r_ok.stdout)
+        self.assertIn("export ENGRAM_TRANSCODE_MODE=q6k_to_q4k", r_ok.stdout)
+        self.assertNotIn("ENGRAM_TAIL_PATH", r_ok.stdout)
+        self.assertNotIn("PARALLEL_TAIL", r_ok.stdout)
 
-            # 1) Hybrid custom pack (IQ4_NL 144 B/row, ~103.0 GiB):
-            meta_iq2, eng_iq2 = make_meta(144)
-            info_iq2 = bj.extract_engram_subtables(meta_iq2, eng_iq2)
-            self.assertIsNotNone(info_iq2)
-            self.assertEqual(len(info_iq2["subtables"]), 6)
+        # CLI --plan fails fast (rc=2) when --engram-transcode off would spill raw Q6_K Engram to disk
+        r_fail = subprocess.run(
+            [
+                sys.executable, str(self.p.vm_dir / "basalt_jobs.py"), "--plan",
+                "--quant", "stq-1.75", "--url", "https://example.invalid/stq.basalt",
+                "--header-cache", str(hdr_cache), "--meta-cache", str(meta_cache),
+                "--ram-total-gib", "176.9", "--vram-gib", "95.6",
+                "--ctx", "1048576", "--max-running", "4", "--engram-transcode", "off",
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(r_fail.returncode, 2)
+        self.assertIn("hybrid/SSD spillover is disabled", r_fail.stderr)
 
-            # With 91.5 GiB available (86.5 GiB budget after 5 GiB reserve):
-            # 2 RAM windows cover 100% Layer 1 + 100% Layer 14 3/4-gram; only Layer 14 2-gram (~17.2 GiB) stays on SSD.
-            p_xxs_hi = bj.plan_engram_windows(eng_iq2, avail_ram_gib=91.5, engram_info=info_iq2, reserve_gib=5.0)
-            self.assertEqual(len(p_xxs_hi["ram_windows"]), 2)
-            w0, w1 = p_xxs_hi["ram_windows"]
-            self.assertEqual(w0[0], 0)
-            self.assertEqual(w1[1], eng_iq2)
-            self.assertEqual(p_xxs_hi["cache_skip_rows"], [])  # both 4-grams 100% in RAM
-            self.assertEqual(len(p_xxs_hi["ssd_ranges"]), 1)
-            s_lo, s_hi = p_xxs_hi["ssd_ranges"][0]
-            # +4096 B boundary overlap at BOTH interior window edges!
-            self.assertEqual(s_lo, w0[1] - 4096)
-            self.assertEqual(s_hi, w1[0] + 4096)
-            self.assertLess(p_xxs_hi["ssd_bytes"], int(18.0 * GIB))
-
-            # With 88.0 GiB available (83.0 GiB budget): still 2 RAM windows (partial contiguous extension into L14 3-gram)
-            p_xxs_mid = bj.plan_engram_windows(eng_iq2, avail_ram_gib=88.0, engram_info=info_iq2, reserve_gib=5.0)
-            self.assertEqual(len(p_xxs_mid["ram_windows"]), 2)
-            self.assertLessEqual(p_xxs_mid["ram_bytes"], int(83.0 * GIB))
-            self.assertGreaterEqual(p_xxs_mid["ram_bytes"], int(82.5 * GIB))
-            self.assertEqual(p_xxs_mid["cache_skip_rows"], [])
-
-            # 2) Tight RAM (54.0 GiB available on larger 176 B/row custom pack):
-            # 1 RAM window covers 100% Layer 1 3/4-gram (~42 GiB), keeping ~12 GiB headroom,
-            # 2 sparse SSD ranges with +4096 B interior overlap, and Layer 14 4-gram added to cache_skip_rows.
-            meta_q5, eng_q5 = make_meta(176)
-            info_q5 = bj.extract_engram_subtables(meta_q5, eng_q5)
-            self.assertIsNotNone(info_q5)
-            p_q5 = bj.plan_engram_windows(eng_q5, avail_ram_gib=54.0, engram_info=info_q5, reserve_gib=5.0)
-            self.assertEqual(len(p_q5["ram_windows"]), 1)
-            q_lo, q_hi = p_q5["ram_windows"][0]
-            l1_3g = next(s for s in info_q5["subtables"] if s["layer"] == 1 and s["ngram"] == 3)
-            l1_4g = next(s for s in info_q5["subtables"] if s["layer"] == 1 and s["ngram"] == 4)
-            l14_4g = next(s for s in info_q5["subtables"] if s["layer"] == 14 and s["ngram"] == 4)
-            self.assertLessEqual(q_lo, l1_3g["byte_lo"])
-            self.assertGreaterEqual(q_hi, l1_4g["byte_hi"])
-            self.assertLess(p_q5["ram_bytes"], int(43.0 * GIB))  # did not eat dynamic headroom into 2-gram
-            self.assertEqual(len(p_q5["ssd_ranges"]), 2)
-            self.assertEqual(p_q5["ssd_ranges"][0], (0, q_lo + 4096))
-            self.assertEqual(p_q5["ssd_ranges"][1], (q_hi - 4096, eng_q5))
-            self.assertEqual(p_q5["cache_skip_rows"], [(l14_4g["row_lo"], l14_4g["row_hi"])])
-
-            # 3) 100%-RAM fit and missing-meta fallback
-            p_full = bj.plan_engram_windows(eng_iq2, avail_ram_gib=112.0, engram_info=info_iq2, reserve_gib=5.0)
-            self.assertEqual(p_full["ram_windows"], [(0, eng_iq2)])
-            self.assertEqual(p_full["ssd_ranges"], [])
-            self.assertEqual(p_full["cache_skip_rows"], [])
-
-            p_fallback = bj.plan_engram_windows(eng_iq2, avail_ram_gib=60.0, engram_info=None, reserve_gib=5.0)
-            self.assertEqual(len(p_fallback["ram_windows"]), 1)
-            self.assertEqual(p_fallback["ram_windows"][0][0], 0)
-            self.assertEqual(p_fallback["ssd_ranges"][0][0], p_fallback["ram_windows"][0][1] - 4096)
-
-            # 4) finalize_engram_layout & --finalize-engram CLI: generous RAM (0 delta) vs tight RAM (exact delta)
-            plan_doc = {
-                "url": "https://example.test/iq2.basalt",
-                "eng_offset": 100 * GIB,
-                "eng_bytes": eng_iq2,
-                "engram_info": info_iq2,
-                "initial_ssd_ranges": [list(r) for r in p_xxs_mid["ssd_ranges"]],
-            }
-            fin_ok = bj.finalize_engram_layout(plan_doc, mem_avail_gib=91.5, ram_dir="/mnt/ram", ssd_file="/content/engram_tail.bin")
-            self.assertEqual(fin_ok["ssd_extra_jobs"], [])
-            self.assertEqual(len(fin_ok["ram_jobs"]), 2)
-            self.assertIn("ssd /content/engram_tail.bin\n", fin_ok["layout_text"])
-            self.assertIn("ram /mnt/ram/engram_0.bin 0 ", fin_ok["layout_text"])
-
-            fin_tight = bj.finalize_engram_layout(plan_doc, mem_avail_gib=74.0, ram_dir="/mnt/ram", ssd_file="/content/engram_tail.bin")
-            self.assertGreater(len(fin_tight["ssd_extra_jobs"]), 0)
-            # Initial SSD ranges + extra delta must cover 100% of final_ssd_ranges!
-            covered = bj._merge_ranges([tuple(r) for r in plan_doc["initial_ssd_ranges"]] + fin_tight["ssd_extra_ranges"])
-            self.assertEqual(bj.subtract_ranges(fin_tight["plan"]["ssd_ranges"], covered), [])
-
-            plan_path = self.tmp / "engram_plan.json"
-            layout_out = self.tmp / "engram_layout.txt"
-            ram_jobs_out = self.tmp / "ram_jobs.json"
-            extra_jobs_out = self.tmp / "extra_jobs.json"
-            plan_path.write_text(json.dumps(plan_doc), encoding="utf-8")
-            r_fin = subprocess.run(
-                [
-                    sys.executable, str(self.p.vm_dir / "basalt_jobs.py"), "--finalize-engram",
-                    "--plan-json", str(plan_path), "--mem-avail-gib", "54.0",
-                    "--ram-dir", "/mnt/ram", "--ssd-file", "/mnt/nvme/basalt_scratch/engram_tail.bin",
-                    "--layout-out", str(layout_out), "--ram-jobs-out", str(ram_jobs_out),
-                    "--ssd-extra-jobs-out", str(extra_jobs_out),
-                ],
-                capture_output=True, text=True, timeout=15,
-            )
-            self.assertEqual(r_fin.returncode, 0, r_fin.stderr)
-            self.assertIn("ssd /mnt/nvme/basalt_scratch/engram_tail.bin", layout_out.read_text(encoding="utf-8"))
-            self.assertIn("cache_skip ", layout_out.read_text(encoding="utf-8"))
-
-            # 5) Stage 0 custom --ssd-dir in plan_storage + shell script contracts
-            p_nvme = bj.plan_storage(
-                int(162.85 * GIB), int(103.0 * GIB),
-                ram_total_gib=176.9, disk_free_gib=300.0, vram_gib=95.6,
-                ssd_dir="/mnt/nvme/basalt_scratch",
-            )
-            self.assertEqual(p_nvme["engram_tail_path"], "/mnt/nvme/basalt_scratch/engram_tail.bin")
-
-            boot_sh = (self.p.vm_dir / "boot.sh").read_text(encoding="utf-8")
-            serve_sh = (self.p.vm_dir / "serve.sh").read_text(encoding="utf-8")
-            self.assertIn("stage0: selected fast local scratch", boot_sh)
-            self.assertIn("--finalize-engram", boot_sh)
-            self.assertIn("BASALT_ENGRAM_LAZY_OPEN=1", boot_sh)
-            self.assertIn("BASALT_ENGRAM_LAYOUT", serve_sh)
-            self.assertIn("BASALT_ENGRAM_INFLIGHT", serve_sh)
-            self.assertNotIn("BASALT_WAVE_FETCH_CMD", boot_sh)
-            self.assertNotIn("BASALT_WAVE_FETCH_CMD", serve_sh)
-            self.assertNotIn("BASALT_ENGRAM_TAIL_FILE", serve_sh)
-
-        finally:
-            sys.path.remove(str(self.p.vm_dir))
+        # Shell script contracts: Stage 0 + pure RAM mmap Engram preserved; all hybrid/SSD spill paths removed
+        boot_sh = (self.p.vm_dir / "boot.sh").read_text(encoding="utf-8")
+        serve_sh = (self.p.vm_dir / "serve.sh").read_text(encoding="utf-8")
+        self.assertIn("stage0: selected fast local scratch", boot_sh)
+        self.assertIn("BASALT_ENGRAM_MMAP=1", serve_sh)
+        self.assertIn("BASALT_ENGRAM_CACHE_MIB=0", serve_sh)
+        for forbidden in (
+            "ram+hybrid",
+            "ram+ssd",
+            "ssd+hybrid",
+            "ssd+ssd",
+            "ENGRAM_TAIL_PATH",
+            "PARALLEL_TAIL",
+            "--finalize-engram",
+            "BASALT_ENGRAM_LAZY_OPEN",
+            "BASALT_ENGRAM_LAYOUT",
+            "BASALT_ENGRAM_INFLIGHT",
+            "BASALT_WAVE_FETCH_CMD",
+            "BASALT_ENGRAM_TAIL_FILE",
+        ):
+            self.assertNotIn(forbidden, boot_sh, f"boot.sh still contains {forbidden}")
+            self.assertNotIn(forbidden, serve_sh, f"serve.sh still contains {forbidden}")
 
     def test_stq175_preset_and_streaming_engram_transcode(self) -> None:
         import hashlib
@@ -443,11 +350,11 @@ class VmStagingTests(unittest.TestCase):
             self.assertEqual((tc_default["dst_type"], tc_default["dst_type_id"], tc_default["dst_row_bytes"]), ("Q5_K", 13, 176))
             self.assertEqual(tc_default["dst_bytes"], rows * 176)
 
-            plan_q5 = bj.plan_storage(bb_bytes, tc_default["dst_bytes"], 176.9, 220.0, vram_gib=95.6, ram_engram_reserve_gib=4.0)
-            self.assertEqual(plan_q5["stage_mode"], "ram+ram")
-            self.assertEqual(plan_q5["engram_tail_path"], "")
+            plan_q5 = bj.plan_storage(bb_bytes, tc_default["dst_bytes"], 176.9, vram_gib=95.6, ram_engram_reserve_gib=4.0)
+            self.assertEqual((plan_q5["stage_mode"], plan_q5["model_path"], plan_q5["engram_path"]),
+                             ("ram+ram", "/mnt/ram/model.basalt", "/mnt/ram/engram.bin"))
 
-            # Under 512K ctx, default 1M x 4, multi-slot concurrency, or tighter VM RAM (<176 GiB), auto selects 100%-RAM Q4_K (103 GiB)
+            # Under 512K ctx, default 1M x 4, high concurrency (1M x 16), or tighter VM RAM (<176 GiB), auto selects 100%-RAM Q4_K (103 GiB)
             tc_512k = bj.choose_engram_transcode(bb_bytes, eng_bytes, 176.9, 95.6, q6k_meta, mode="auto", ctx=524288, max_running=1)
             self.assertIsNotNone(tc_512k)
             assert tc_512k is not None
@@ -458,18 +365,26 @@ class VmStagingTests(unittest.TestCase):
             self.assertIsNotNone(tc_1m_4)
             assert tc_1m_4 is not None
             self.assertEqual(tc_1m_4["mode"], "q6k_to_q4k")
-            plan_q4 = bj.plan_storage(bb_bytes, tc_1m_4["dst_bytes"], 176.9, 220.0, vram_gib=95.6, ram_engram_reserve_gib=4.0)
-            self.assertEqual(plan_q4["stage_mode"], "ram+ram")
-            self.assertEqual(plan_q4["engram_tail_path"], "")
+            plan_q4 = bj.plan_storage(bb_bytes, tc_1m_4["dst_bytes"], 176.9, vram_gib=95.6, ram_engram_reserve_gib=4.0)
+            self.assertEqual((plan_q4["stage_mode"], plan_q4["engram_path"]), ("ram+ram", "/mnt/ram/engram.bin"))
+
+            tc_1m_16 = bj.choose_engram_transcode(bb_bytes, eng_bytes, 176.9, 95.6, q6k_meta, mode="auto", ctx=1048576, max_running=16)
+            self.assertIsNotNone(tc_1m_16)
+            assert tc_1m_16 is not None
+            self.assertEqual(tc_1m_16["mode"], "q6k_to_q4k")
 
             tc_tight = bj.choose_engram_transcode(bb_bytes, eng_bytes, 175.0, 95.6, q6k_meta, mode="auto", ctx=262144, max_running=0)
             self.assertIsNotNone(tc_tight)
             assert tc_tight is not None
             self.assertEqual(tc_tight["mode"], "q6k_to_q4k")
 
-            # mode="off", raw Q6_K fitting VM, or IQ4_NL pack -> None
+            # mode="off" returns None and causes plan_storage to fail fast on 176.9 GiB G4; 256 GiB VM fits raw Q6_K in RAM
             self.assertIsNone(bj.choose_engram_transcode(bb_bytes, eng_bytes, 176.9, 95.6, q6k_meta, mode="off"))
+            with self.assertRaisesRegex(RuntimeError, "hybrid/SSD spillover is disabled"):
+                bj.plan_storage(bb_bytes, eng_bytes, 176.9, vram_gib=95.6)
             self.assertIsNone(bj.choose_engram_transcode(bb_bytes, eng_bytes, 256.0, 95.6, q6k_meta, mode="auto"))
+            plan_256 = bj.plan_storage(bb_bytes, eng_bytes, 256.0, vram_gib=95.6)
+            self.assertEqual(plan_256["stage_mode"], "ram+ram")
             iq4_meta = {"engram": {"type": "IQ4_NL", "type_id": 20, "row_bytes": 144, "row_values": 256, "rows": rows}}
             self.assertIsNone(bj.choose_engram_transcode(bb_bytes, rows * 144, 176.9, 95.6, iq4_meta, mode="auto"))
 
@@ -479,7 +394,7 @@ class VmStagingTests(unittest.TestCase):
                 {"name": "engram", "offset": 65536 + 4096, "bytes": 100 * 210},
                 {"name": "meta", "offset": 65536 + 4096 + 100 * 210, "bytes": 512},
             ]
-            _, ej, tj = bj.build_jobs(
+            _, ej = bj.build_jobs(
                 "https://example.invalid/m.basalt",
                 65536 + 4096 + 100 * 210 + 512,
                 secs,
@@ -487,7 +402,6 @@ class VmStagingTests(unittest.TestCase):
                 "/mnt/ram/engram.bin",
                 engram_transcode=dict(bj.TRANSCODE_SPECS["q6k_to_q5k"], bin="/content/basalt/engram_transcode"),
             )
-            self.assertEqual(tj, [])
             self.assertEqual(len(ej), 1)
             self.assertEqual(ej[0]["size"], 100 * 210)
             self.assertEqual(ej[0]["dest_size"], 100 * 176)
