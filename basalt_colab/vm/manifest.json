@@ -1,11 +1,11 @@
 {
   "basalt_repo": "https://github.com/HyacinthLo/basalt.git",
-  "basalt_tag": "v0.12.0",
+  "basalt_tag": "v0.12.0-r2",
   "basalt_ref": "fork/mistral5-flash",
-  "basalt_commit": "7c9e9c9585a38920315cea5dbb75a4dfceb5a6ad",
+  "basalt_commit": "fffb9063f7da7601ced62449c26def3fa313d7c0",
   "basalt_models": "deepseek41,mistral5",
-  "prebuilt_url": "https://github.com/HyacinthLo/basalt-colab/releases/download/prebuilt-v0.12.0/basalt-v0.12.0-sm120-linux-x64.tar.gz",
-  "prebuilt_sha256": "528329884ec06627ebe69c0672de9a596de0ac8e9888029368668397952fa226",
+  "prebuilt_url": "",
+  "prebuilt_sha256": "",
   "default_model": "deepseek41",
   "models": {
     "deepseek41": {
@@ -52,7 +52,7 @@
           "label": "mxfp4 (Mistral 5 Flash)",
           "size_gb": 228,
           "estimated_speed_tok_s": 119.3,
-          "description": "Mistral 5 Flash 422B MXFP4 · Basalt v0.12.0 unified engine · Host RAM KV + Dynamic Vision + in-place abliteration, 100% VRAM+RAM resident (~117-119 tok/s conv/prose, ~532 tok/s struct, 7.4-7.9K tok/s prefill)"
+          "description": "Mistral 5 Flash 422B MXFP4 · Basalt unified fork engine · Elastic multi-slot Host RAM KV + shared GPU CLOCK pool + Dynamic Vision + in-place abliteration, 100% VRAM+RAM resident (~117-119 tok/s conv/prose, ~532 tok/s struct, 7.4-7.9K tok/s prefill)"
         }
       }
     }

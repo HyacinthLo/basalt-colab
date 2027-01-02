@@ -166,8 +166,8 @@ jobs:
           for sym in \
             BASALT_ENGRAM_MMAP \
             BASALT_ENGRAM_CACHE_MIB \
-            BASALT_ENGRAM_LAZY_OPEN \
             BASALT_ENGRAM_INFLIGHT \
+            BASALT_PUNCH_FILE \
             BASALT_LOADER_STREAM_ORDER; do
             grep -a -q "$sym" "$BIN" || { echo "MISSING patch symbol: $sym" >&2; exit 1; }
           done
@@ -181,6 +181,7 @@ jobs:
             *,mistral5,*)
               grep -a -q "mistral5" "$BIN" || { echo "MISSING model symbol: mistral5" >&2; exit 1; }
               grep -a -q "kv-resident" "$BIN" || { echo "MISSING feature symbol: kv-resident" >&2; exit 1; }
+              grep -a -q "host-mapped-elastic" "$BIN" || { echo "MISSING feature symbol: host-mapped-elastic" >&2; exit 1; }
               ;;
           esac
 

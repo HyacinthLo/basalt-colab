@@ -58,9 +58,10 @@ if [ -n "$PREBUILT_URL" ] && [ -z "${BASALT_REF:-}" ]; then
       && "$S/bin/basalt" --help >/dev/null 2>&1 \
       && grep -a -q "BASALT_ENGRAM_MMAP" "$S/bin/basalt" \
       && grep -a -q "BASALT_ENGRAM_CACHE_MIB" "$S/bin/basalt" \
-      && grep -a -q "BASALT_ENGRAM_LAZY_OPEN" "$S/bin/basalt" \
       && grep -a -q "BASALT_ENGRAM_INFLIGHT" "$S/bin/basalt" \
-      && grep -a -q "BASALT_LOADER_STREAM_ORDER" "$S/bin/basalt"; then
+      && grep -a -q "BASALT_PUNCH_FILE" "$S/bin/basalt" \
+      && grep -a -q "BASALT_LOADER_STREAM_ORDER" "$S/bin/basalt" \
+      && grep -a -q "host-mapped-elastic" "$S/bin/basalt"; then
       PREBUILT_OK=1
       st "basalt prebuilt binary ready"
     else

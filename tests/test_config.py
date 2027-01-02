@@ -31,7 +31,7 @@ class ConfigAndUnitTests(unittest.TestCase):
 
     def test_manifest_and_vm_files_in_sync(self) -> None:
         m = manifest.load_manifest(self.p.vm_dir)
-        self.assertEqual(m.basalt_tag, "v0.12.0")
+        self.assertEqual(m.basalt_tag, "v0.12.0-r2")
         self.assertEqual(m.basalt_models, "deepseek41,mistral5")
         self.assertEqual(m.pack_model_id, config.DEFAULT_MODEL_ALIAS)
         self.assertEqual(m.pack_model_id, "DeepSeek-V4.1-Flash-1214-STQ-1.75")
@@ -649,8 +649,12 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertIn('"$S/uv.lock" "$MISSING_REQ"', build_sh)
         self.assertIn('-r "$MISSING_REQ"', build_sh)
         self.assertNotIn('-r "$S/requirements.txt"', build_sh)
-        self.assertIn('grep -a -q "BASALT_ENGRAM_LAZY_OPEN"', build_sh)
+        self.assertIn('grep -a -q "BASALT_ENGRAM_MMAP"', build_sh)
         self.assertIn('grep -a -q "BASALT_ENGRAM_INFLIGHT"', build_sh)
+        self.assertIn('grep -a -q "BASALT_PUNCH_FILE"', build_sh)
+        self.assertIn('grep -a -q "host-mapped-elastic"', build_sh)
+        self.assertNotIn("BASALT_ENGRAM_LAZY_OPEN", build_sh)
+        self.assertNotIn("BASALT_ENGRAM_LAYOUT", build_sh)
         self.assertNotIn("BASALT_WAVE_FETCH_CMD", build_sh)
         self.assertNotIn("BASALT_ENGRAM_TAIL_FILE", build_sh)
         self.assertIn("abliterate.c.sha256", build_sh)
@@ -910,18 +914,24 @@ class ConfigAndUnitTests(unittest.TestCase):
         required_syms = (
             "BASALT_ENGRAM_MMAP",
             "BASALT_ENGRAM_CACHE_MIB",
-            "BASALT_ENGRAM_LAZY_OPEN",
             "BASALT_ENGRAM_INFLIGHT",
+            "BASALT_PUNCH_FILE",
             "BASALT_LOADER_STREAM_ORDER",
+            "host-mapped-elastic",
         )
         for sym in required_syms:
             self.assertIn(sym, build_sh)
+
+        patch_txt = (self.p.vm_dir / "patch_basalt.py").read_text(encoding="utf-8")
+        for dead in ("BASALT_ENGRAM_LAZY_OPEN", "BASALT_ENGRAM_LAYOUT", "ram_windows", "skip_ranges"):
+            self.assertNotIn(dead, patch_txt)
 
         wf_path = self.p.vm_dir.parent.parent / ".github" / "workflows" / "build-basalt-prebuilt.yml"
         if wf_path.is_file():
             wf_txt = wf_path.read_text(encoding="utf-8")
             self.assertIn('";".join(', wf_txt)
             self.assertIn("abliterate.c.sha256", wf_txt)
+            self.assertNotIn("BASALT_ENGRAM_LAZY_OPEN", wf_txt)
             self.assertNotIn("BASALT_ENGRAM_TAIL_FILE", wf_txt)
             self.assertNotIn("BASALT_WAVE_FETCH_CMD", wf_txt)
             for sym in required_syms:

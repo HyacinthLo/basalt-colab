@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Surgical Colab G4 patches for Basalt v0.12.0+ (BASALT_COLAB_PATCH).
+"""Surgical Colab G4 patches for Basalt (BASALT_COLAB_PATCH).
 
-Applies cleanly to both upstream jesdga95/basalt v0.12.0 and the unified
-HyacinthLo/basalt fork/mistral5-flash branch (v0.12.0 + Mistral 5 Flash 422B).
+Applies cleanly to both upstream jesdga95/basalt main (post-v0.12.0) and the unified
+HyacinthLo/basalt fork/mistral5-flash branch (upstream main + Mistral 5 Flash 422B).
 All patches except parallel cudaHostRegister are inert unless gated by their
 BASALT_* environment variables, so a single `-DBASALT_MODELS=deepseek41,mistral5`
-binary serves both DeepSeek-V4.1-Flash and Mistral 5 Flash cleanly.
+binary serves both DeepSeek V4.1 Flash and Mistral 5 Flash cleanly.
 
 Patches:
   1. src/models/deepseek41/model.cpp (BASALT_COLAB_ENGRAM_ENV):
@@ -16,13 +16,12 @@ Patches:
      in read_usable() and fails fast if experts spill to file while BASALT_PUNCH_FILE is active.
   3. src/core/loader.cpp (BASALT_COLAB_PUNCH_ON_READ):
      Two-wave barriered execution (Wave 1 VRAM -> punch, Wave 2 RAM -> punch) with
-     inward-4K FALLOC_FL_PUNCH_HOLE on BASALT_PUNCH_FILE.
+     inward-4K FALLOC_FL_PUNCH_HOLE on BASALT_PUNCH_FILE, plus BASALT_LOADER_STREAM_ORDER=1.
   4. serve/service_load.py (BASALT_COLAB_PUNCH_GUARD):
      Refuses unload and engine respawn once BASALT_PUNCH_FILE has punched tmpfs weights.
   5. src/ngram/ple_reader.cpp (BASALT_COLAB_ENGRAM_MMAP):
-     Zero-copy mmap() (skipping redundant DirectFile/io_uring when full-table mmap succeeds),
-     BASALT_ENGRAM_LAZY_OPEN=1, multi-window BASALT_ENGRAM_LAYOUT (ram + sparse ssd), and
-     unified RowCache::insert() cache_skip filter.
+     Zero-copy full-table tmpfs mmap() (skipping DirectFile/io_uring/slab/worker when covered,
+     with lock-free issue() copies and no ram_bytes() double-counting).
   6. src/core/ram_load.cpp (BASALT_COLAB_RAM_PARALLEL_PIN):
      4-thread parallel cudaHostRegister across layer spans when unlimited.
 
@@ -469,7 +468,7 @@ def patch_service_load(src):
 
 
 def patch_ple_reader(src):
-    """PleReader zero-copy mmap(), lazy open, multi-window RAM+SSD layout, and RowCache skip filter."""
+    """PleReader zero-copy full-table tmpfs mmap() fast path (skips DirectFile/io_uring/slab/worker)."""
     patch_file(
         src,
         'src/ngram/ple_reader.cpp',
@@ -477,138 +476,35 @@ def patch_ple_reader(src):
         [
             (
                 '#include <cstring>',
-                '#include <cstdlib>\n#include <cstring>\n#include <fstream>\n#include <sstream>\n#ifdef __linux__\n#include <fcntl.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <unistd.h>\n#endif',
-            ),
-            (
-                '''    uint64_t sets = 0;
-    uint64_t used = 0;''',
-                '''    uint64_t sets = 0;
-    uint64_t used = 0;
-    std::vector<std::pair<uint32_t, uint32_t>> skip_ranges; // BASALT_COLAB_ENGRAM_MMAP: skip cold 4-gram admission''',
-            ),
-            (
-                '''    const uint8_t* find(uint32_t row) { return touch(row, nullptr); }
-    void insert(uint32_t row, const uint8_t* bytes) { touch(row, bytes); }''',
-                '''    const uint8_t* find(uint32_t row) { return touch(row, nullptr); }
-    void insert(uint32_t row, const uint8_t* bytes) {
-        for (const auto& r : skip_ranges) {
-            if (row >= r.first && row < r.second) return;
-        }
-        touch(row, bytes);
-    }''',
+                '#include <cstdlib>\n#include <cstring>\n#ifdef __linux__\n#include <fcntl.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <unistd.h>\n#endif',
             ),
             (
                 '''struct PleReader::Impl {
     DirectFile file;''',
                 '''struct PleReader::Impl {
-    struct RamWindow {
-        const uint8_t* ptr = nullptr;
-        uint64_t lo = 0;
-        uint64_t hi = 0;
-        uint64_t len = 0;
-    };
     DirectFile file;
     const uint8_t* mmap_head = nullptr;   // BASALT_COLAB_ENGRAM_MMAP: full-table tmpfs mmap
     uint64_t mmap_head_bytes = 0;
-    std::vector<RamWindow> ram_windows;   // multi-window RAM mmap regions [lo, hi)
-    bool lazy_pending = false;            // BASALT_ENGRAM_LAZY_OPEN: defer file/mmap until first issue()
-    std::string open_path;
-    std::string layout_path;
 
-    void unmap_windows() {
+    void unmap_head() {
 #ifdef __linux__
         if (mmap_head != nullptr) {
             (void) ::munmap((void*) mmap_head, (size_t) mmap_head_bytes);
             mmap_head = nullptr;
             mmap_head_bytes = 0;
         }
-        for (const auto& w : ram_windows) {
-            if (w.ptr != nullptr && w.len > 0) (void) ::munmap((void*) w.ptr, (size_t) w.len);
-        }
 #endif
-        ram_windows.clear();
-    }
-
-    bool ensure_opened(std::string& err) {
-        if (!lazy_pending) return true;
-        unmap_windows();
-        cache.skip_ranges.clear();
-        std::string ssd_path;
-        struct PendingRam { std::string path; uint64_t lo; uint64_t hi; };
-        std::vector<PendingRam> pending_ram;
-        if (!layout_path.empty()) {
-            std::ifstream in(layout_path);
-            if (!in.is_open()) {
-                err = "PleReader: cannot open BASALT_ENGRAM_LAYOUT " + layout_path;
-                return false;
-            }
-            std::string line;
-            while (std::getline(in, line)) {
-                if (line.empty() || line[0] == '#') continue;
-                std::istringstream iss(line);
-                std::string kind;
-                if (!(iss >> kind)) continue;
-                if (kind == "ssd") {
-                    iss >> ssd_path;
-                } else if (kind == "ram") {
-                    PendingRam pr{};
-                    if (iss >> pr.path >> pr.lo >> pr.hi && pr.hi > pr.lo) pending_ram.push_back(std::move(pr));
-                } else if (kind == "cache_skip") {
-                    uint32_t rlo = 0, rhi = 0;
-                    if (iss >> rlo >> rhi && rhi > rlo) cache.skip_ranges.emplace_back(rlo, rhi);
-                }
-            }
-        }
-        const std::string backing = !layout_path.empty() ? ssd_path : open_path;
-        if (!backing.empty()) {
-            if (!file.open(backing, err, 0, platform::FileCache::BypassOnLinux)) return false;
-            const uint64_t fsize = file.size();
-            if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
-                err = "PleReader: the table extends past the end of " + backing;
-                file.close();
-                return false;
-            }
-        }
-#ifdef __linux__
-        for (const auto& pr : pending_ram) {
-            const uint64_t want = pr.hi - pr.lo;
-            const int mfd = ::open(pr.path.c_str(), O_RDONLY | O_CLOEXEC);
-            struct stat mst{};
-            if (mfd < 0 || ::fstat(mfd, &mst) != 0 || (uint64_t) mst.st_size < want) {
-                if (mfd >= 0) ::close(mfd);
-                unmap_windows();
-                file.close();
-                err = "PleReader: cannot map RAM window " + pr.path;
-                return false;
-            }
-            void* mp = ::mmap(nullptr, (size_t) want, PROT_READ, MAP_SHARED, mfd, 0);
-            ::close(mfd);
-            if (mp == MAP_FAILED) {
-                unmap_windows();
-                file.close();
-                err = "PleReader: mmap failed for " + pr.path;
-                return false;
-            }
-            (void) ::madvise(mp, (size_t) want, MADV_RANDOM);
-            ram_windows.push_back(RamWindow{(const uint8_t*) mp, pr.lo, pr.hi, want});
-        }
-#endif
-        if (!file.is_open() && ram_windows.empty()) {
-            err = "PleReader: lazy layout configured neither ssd nor ram windows";
-            return false;
-        }
-        lazy_pending = false;
-        return true;
     }''',
             ),
             (
                 '''    double keepalive_due(double now) const {
         if (keep_us <= 0 || !error.empty() || last_issue_us <= 0 || now - last_issue_us > keep_window_us) return -1;''',
                 '''    double keepalive_due(double now) const {
-        if (lazy_pending || !file.is_open() || keep_us <= 0 || !error.empty() || last_issue_us <= 0 || now - last_issue_us > keep_window_us) return -1;''',
+        if (!file.is_open() || keep_us <= 0 || !error.empty() || last_issue_us <= 0 || now - last_issue_us > keep_window_us) return -1;''',
             ),
             (
-                '''    if (!impl_->file.open(path, err, 0, platform::FileCache::BypassOnLinux, backing_fd)) return false;
+                '''    // the table is a section of the model file, which the expert source maps and the loaders read
+    if (!impl_->file.open(path, err, 0, platform::FileCache::BypassOnLinux, backing_fd)) return false;
     impl_->row_bytes = row_bytes;
     const uint64_t fsize = impl_->file.size();
     if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
@@ -617,126 +513,92 @@ def patch_ple_reader(src):
         return false;
     }''',
                 '''    impl_->row_bytes = row_bytes;
-    impl_->open_path = path;
-    impl_->layout_path.clear();
-    impl_->lazy_pending = false;
-    const char* lazy_env = std::getenv("BASALT_ENGRAM_LAZY_OPEN");
-    const char* layout_env = std::getenv("BASALT_ENGRAM_LAYOUT");
-    const bool want_lazy = (lazy_env && std::strcmp(lazy_env, "1") == 0);
-    if (want_lazy) {
-        if (layout_env && *layout_env) impl_->layout_path = layout_env;
-        impl_->lazy_pending = true;
-    } else {
 #ifdef __linux__
-        // Map full tmpfs table directly and skip redundant DirectFile + 512-entry io_uring init when covered.
-        {
-            const char* mm_env = std::getenv("BASALT_ENGRAM_MMAP");
-            const bool want_mm = (table_offset == 0) &&
-                ((mm_env && std::strcmp(mm_env, "1") == 0) ||
-                 ((!mm_env || std::strcmp(mm_env, "0") != 0) && path.rfind("/mnt/ram/", 0) == 0));
-            if (want_mm) {
-                const int mfd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-                struct stat mst{};
-                if (mfd >= 0 && ::fstat(mfd, &mst) == 0 && mst.st_size > 0) {
-                    const uint64_t fsize = (uint64_t) mst.st_size;
-                    if (n_rows <= fsize / (uint64_t) row_bytes) {
-                        void* mp = ::mmap(nullptr, (size_t) fsize, PROT_READ, MAP_SHARED, mfd, 0);
-                        if (mp != MAP_FAILED) {
-                            impl_->mmap_head = (const uint8_t*) mp;
-                            impl_->mmap_head_bytes = fsize;
-                            (void) ::madvise(mp, (size_t) fsize, MADV_RANDOM);
-                        }
+    // Map full tmpfs table read-only and skip DirectFile/io_uring/slab/worker init.
+    // Keep ram_mode=false so ram_bytes() does not double-count tmpfs shmem in ExpertTier's host budget.
+    {
+        const char* mm_env = std::getenv("BASALT_ENGRAM_MMAP");
+        const bool want_mm = (table_offset == 0) &&
+            ((mm_env && std::strcmp(mm_env, "1") == 0) ||
+             ((!mm_env || std::strcmp(mm_env, "0") != 0) && path.rfind("/mnt/ram/", 0) == 0));
+        if (want_mm) {
+            const int mfd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            struct stat mst{};
+            if (mfd >= 0 && ::fstat(mfd, &mst) == 0 && mst.st_size > 0) {
+                const uint64_t fsize = (uint64_t) mst.st_size;
+                if (n_rows <= fsize / (uint64_t) row_bytes) {
+                    void* mp = ::mmap(nullptr, (size_t) fsize, PROT_READ, MAP_SHARED, mfd, 0);
+                    if (mp != MAP_FAILED) {
+                        impl_->mmap_head = (const uint8_t*) mp;
+                        impl_->mmap_head_bytes = fsize;
+                        (void) ::madvise(mp, (size_t) fsize, MADV_RANDOM);
                     }
                 }
-                if (mfd >= 0) ::close(mfd);
             }
+            if (mfd >= 0) ::close(mfd);
         }
+    }
+    if (impl_->mmap_head != nullptr) {
+        impl_->table_offset = 0;
+        impl_->n_rows = n_rows;
+        impl_->error.clear();
+        reset_stats();
+        return true;
+    }
 #endif
-        if (impl_->mmap_head == nullptr) {
-            if (!impl_->file.open(path, err, 0, platform::FileCache::BypassOnLinux, backing_fd)) return false;
-            const uint64_t fsize = impl_->file.size();
-            if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
-                err = "PleReader: the table extends past the end of " + path;
-                close();
-                return false;
-            }
-        }
+    // the table is a section of the model file, which the expert source maps and the loaders read
+    if (!impl_->file.open(path, err, 0, platform::FileCache::BypassOnLinux, backing_fd)) return false;
+    const uint64_t fsize = impl_->file.size();
+    if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
+        err = "PleReader: the table extends past the end of " + path;
+        close();
+        return false;
     }''',
             ),
             (
                 '''    m.file.close();
     m.mapped_data = nullptr;
     m.ram_mode = false;''',
-                '''    m.unmap_windows();
-    m.lazy_pending = false;
-    m.cache.skip_ranges.clear();
+                '''    m.unmap_head();
     m.file.close();
     m.mapped_data = nullptr;
     m.ram_mode = false;''',
             ),
             (
                 '''bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(); }''',
-                '''bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open() || impl_->lazy_pending || impl_->mmap_head != nullptr || !impl_->ram_windows.empty(); }''',
+                '''bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open() || impl_->mmap_head != nullptr; }''',
             ),
             (
-                '''    const uint32_t rb = m.row_bytes;
-    for (size_t i = 0; i < n; ++i) {''',
-                '''    if (m.lazy_pending) {
-        std::string lerr;
-        if (!m.ensure_opened(lerr)) {
-            if (m.error.empty()) m.error = lerr.empty() ? "PleReader: lazy open failed" : lerr;
-            m.tickets[id].pending = 0;
-            lk.unlock();
-            m.signal_done();
-            return Ticket{id};
+                '''    if (m.ram_mode) {
+        const uint32_t rb = m.row_bytes;
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t* dst = out_raw + i * rb;
+            if (rows[i] >= m.n_rows) std::memset(dst, 0, rb);
+            else std::memcpy(dst, m.mapped_data + (uint64_t) rows[i] * rb, rb);
         }
-    }
-    const uint32_t rb = m.row_bytes;
-    for (size_t i = 0; i < n; ++i) {''',
-            ),
-            (
-                '''        if (const uint8_t* hit = m.cache.find(rows[i])) {
-            std::memcpy(dst, hit, rb);
-            ++m.stats.cache_hits;
-            continue;
-        }
-        const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;''',
-                '''        const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
-        if (m.mmap_head != nullptr && at + rb <= m.mmap_head_bytes) {
-            std::memcpy(dst, m.mmap_head + at, rb);
-            ++m.stats.cache_hits;
-            continue;
-        }
-        bool win_hit = false;
-        for (const auto& w : m.ram_windows) {
-            if (at >= w.lo && at + rb <= w.hi) {
-                std::memcpy(dst, w.ptr + (at - w.lo), rb);
-                ++m.stats.cache_hits;
-                win_hit = true;
-                break;
-            }
-        }
-        if (win_hit) continue;
-        if (const uint8_t* hit = m.cache.find(rows[i])) {
-            std::memcpy(dst, hit, rb);
-            ++m.stats.cache_hits;
-            continue;
-        }''',
-            ),
-            (
-                '''    // the ticket is known before its reads are planned; it completes once every page it counts is read
-    m.tickets[id].pending = 1;
-    lk.unlock();''',
-                '''    if (!m.file.is_open()) {
-        if (m.error.empty()) m.error = "PleReader: row missed RAM windows with no SSD backing";
+        std::lock_guard<std::mutex> lk(m.mu);
+        const uint32_t id = m.next_ticket++;
+        if (m.next_ticket == 0) m.next_ticket = 1;
+        m.stats.requests += n;
         m.tickets[id].pending = 0;
-        lk.unlock();
-        m.signal_done();
         return Ticket{id};
-    }
-    // the ticket is known before its reads are planned; it completes once every page it counts is read
-    m.tickets[id].pending = 1;
-    lk.unlock();''',
+    }''',
+                '''    if (m.ram_mode || m.mmap_head != nullptr) {
+        const uint8_t* src = m.ram_mode ? m.mapped_data : m.mmap_head;
+        const uint32_t rb = m.row_bytes;
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t* dst = out_raw + i * rb;
+            if (rows[i] >= m.n_rows) std::memset(dst, 0, rb);
+            else std::memcpy(dst, src + (uint64_t) rows[i] * rb, rb);
+        }
+        std::lock_guard<std::mutex> lk(m.mu);
+        const uint32_t id = m.next_ticket++;
+        if (m.next_ticket == 0) m.next_ticket = 1;
+        m.stats.requests += n;
+        if (!m.ram_mode) m.stats.cache_hits += n;
+        m.tickets[id].pending = 0;
+        return Ticket{id};
+    }''',
             ),
         ],
     )
