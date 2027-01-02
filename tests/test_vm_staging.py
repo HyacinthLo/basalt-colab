@@ -1477,6 +1477,16 @@ print(f"HEDGE_OK dt={{dt:.3f}}s")
             srv.shutdown()
             srv.server_close()
 
+    def test_vm_shell_python_one_liners_compile(self) -> None:
+        """Regression (#26): every single-quoted python3 -c snippet in VM shell scripts must compile cleanly."""
+        total = 0
+        for sh_path in sorted(self.p.vm_dir.glob("*.sh")):
+            text = sh_path.read_text(encoding="utf-8")
+            for idx, code in enumerate(re.findall(r"python3 -c '([^']+)'", text)):
+                compile(code, f"{sh_path.name}#{idx}", "exec")
+                total += 1
+        self.assertGreaterEqual(total, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -281,7 +281,7 @@ python3 "$V/basalt_jobs.py" --quant "$MODEL_QUANT" --url "$MODEL_URL" \
   --header-cache "$R/header.bin" --meta-cache "$R/meta.json" \
   --backbone-dest "$MODEL_PATH" --backbone-jobs "$R/j_basalt_bb.json" \
   --engram-dest "$ENGRAM_PATH" --engram-jobs "$R/j_basalt_eng.json" \
-  --engram-size-out "$R/engram_size.txt" "${TC_JOB_ARGS[@]}" > "$R/fetch.log" 2>&1 || { st "basalt_jobs FAILED"; exit 1; }
+  --engram-size-out "$R/engram_size.txt" "${TC_JOB_ARGS[@]}" > "$R/fetch.log" 2>&1 || { st "basalt_jobs FAILED ($(tail -3 "$R/fetch.log" 2>/dev/null | tr '\n' ' '))"; exit 1; }
 ENGRAM_TOTAL_SIZE=$(cat "$R/engram_size.txt")
 if [ -n "${ENGRAM_PATH:-}" ] && [ "${ENGRAM_TOTAL_SIZE:-0}" -gt 0 ]; then
   # Pre-create 0-block sparse Engram file in /mnt/ram so PleReader::open sees exact logical size during /load
