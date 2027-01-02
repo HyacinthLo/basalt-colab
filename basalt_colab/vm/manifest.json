@@ -2,7 +2,7 @@
   "basalt_repo": "https://github.com/HyacinthLo/basalt.git",
   "basalt_tag": "v0.12.0-r2",
   "basalt_ref": "fork/mistral5-flash",
-  "basalt_commit": "fffb9063f7da7601ced62449c26def3fa313d7c0",
+  "basalt_commit": "a5d6042c3cdde13e5c0713dcc1c3e2ab96986889",
   "basalt_models": "deepseek41,mistral5",
   "prebuilt_url": "",
   "prebuilt_sha256": "",
